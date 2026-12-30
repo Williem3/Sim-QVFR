@@ -498,6 +498,26 @@ inline std::string volume_form_key(const VolumeInputBase& vi, bool buffer) {
     return key;
 }
 
+// The form's key without the move limit (D3D12's line gate: a limit that follows the frame time is no change of state).
+inline std::string volume_state_key(const VolumeInputBase& vi, bool buffer) {
+    VolumeInputBase s;  // (only the fields the form's text reads: no copy of the records or numbers)
+    s.numbers = vi.numbers, s.offset = vi.offset, s.stride = vi.stride, s.columnMajor = vi.columnMajor;
+    s.beforeHanded = vi.beforeHanded, s.nearest = vi.nearest;
+    return volume_form_key(s, buffer);
+}
+// A per-view line's gate (D3D12): the first call logs; after that a changed key logs at most once a second (a change
+// inside the second is logged once it has passed: none is lost, none floods).
+struct LineGate {
+    std::string key;
+    unsigned long long atMs = 0;
+    bool said = false;
+};
+inline bool line_due(LineGate& g, const std::string& key, unsigned long long nowMs) {
+    if (g.said && (key == g.key || nowMs - g.atMs < 1000)) return false;
+    g.said = true, g.key = key, g.atMs = nowMs;
+    return true;
+}
+
 // The late probe's read-back (the pairing row and a view's validity row, 256 texels x 4 floats each) counted.
 struct LateCounts {
     int paired = 0, jumped = 0, unpaired = 0, noInverse = 0, general = 0, throughParent = 0;

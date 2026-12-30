@@ -133,6 +133,9 @@ struct Vol {
     const char* saidWhy = nullptr;
     ULONGLONG saidAt = 0;
     bool upSaid = false;
+    bool currentSaidOk = false;  // (the current block's verdict last logged, when, and the changes since)
+    ULONGLONG currentSaidAt = 0;
+    uint32_t currentFlips = 0;
     LONGLONG frameAt = 0;  // (the last frame's QPC time; the smoothed frame time; the move limit last said)
     float frameS = 0, moveSaid = 0;
     uint32_t secMask = 0xffffffffu;  // (the second's line without the log key: its counts that weren't zero)
@@ -250,20 +253,21 @@ void check_rows(const float* slot, uint32_t inverseRow) {
     }
     const float* inv = slot + 4 + 4 * inverseRow;
     const float* cur = inv + 16;
-    double worst = 0, pr[4][4] = {};
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j)
-            for (int k = 0; k < 4; ++k) pr[i][j] += static_cast<double>(inv[i * 4 + k]) * cur[k * 4 + j];
-    const double s = pr[3][3];
-    for (int i = 0; i < 4 && s != 0; ++i)
-        for (int j = 0; j < 4; ++j) worst = std::max(worst, std::fabs(pr[i][j] / s - (i == j ? 1.0 : 0.0)));
-    const bool ok = s != 0 && std::isfinite(worst) && worst < 1e-3;
-    if (ok != vol.currentOk || !vol.currentSaid)
+    // (each element against the float rounding its own terms carry: positions far from the origin round more)
+    double ratio = 0, worst = 0;
+    const bool ok = obj_current_check(inv, cur, &ratio, &worst);
+    if (ok != vol.currentOk) ++vol.currentFlips;
+    const ULONGLONG ms = GetTickCount64();
+    // (the first verdict and a change at once; changes after that at most once a second, with their count)
+    if (!vol.currentSaid || (ok != vol.currentSaidOk && ms - vol.currentSaidAt >= 1000)) {
         logf(
             "d3d12 multiview: object motion: the resolve's current block (rows %u-%u) x its inverse block = the "
-            "identity within %.3g -> %s",
-            inverseRow + 4, inverseRow + 7, worst,
-            ok ? "taken as the view-projection of now" : "NOT the view-projection of now: the volumes off");
+            "identity within %.3g (%.2f of its rounding bound) -> %s (%u changes since the last line)",
+            inverseRow + 4, inverseRow + 7, worst, ratio,
+            ok ? "taken as the view-projection of now" : "NOT the view-projection of now: the volumes off",
+            vol.currentFlips);
+        vol.currentSaidOk = ok, vol.currentSaidAt = ms, vol.currentFlips = 0;
+    }
     vol.currentOk = ok, vol.currentSaid = true;
 }
 
@@ -939,7 +943,9 @@ void set_object_motion(bool on) {
 }
 
 uint32_t object_motion_dump(uint64_t dump) {
-    const uint32_t stamp = static_cast<uint32_t>(impl::frames.load(std::memory_order_relaxed) + 1);
+    // (the frame already ended: its route copy is the picture the paced generator dumps at the game's frame end; the
+    // counter has moved past it by then. Dumps of start 18 paired the next frame's blocks: one frame late.)
+    const uint32_t stamp = static_cast<uint32_t>(impl::frames.load(std::memory_order_relaxed));
     std::lock_guard<std::mutex> lock(impl::vol.lock);
     if (!impl::vol.fence) {
         logf(

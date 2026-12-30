@@ -22,6 +22,7 @@
 #include "engine/d3d12_multiview.h"
 #include "engine/periphery_mip.h"
 #include "engine/multiview/logic_object_motion.h"
+#include "engine/vectors_volumes.h"
 #include "engine/multiview/object_motion_tests.h"
 #include "engine/multiview/object_volumes.h"
 #include "engine/multiview/object_volumes_tests.h"
@@ -1286,6 +1287,130 @@ void move_limit() {
     control("move_limit", !(defaultLimit < 25), line);
 }
 
+// The resolve's current block x inverse block judged against the rounding its float inputs hold: a camera's
+// view-projection (row vectors, reversed depth, off-centre) stored as floats, its inverse made in double and stored as
+// floats, as a game's are. At the origin, 1.2, 5 and 15 km: the right block passes; the frame before's at speed (90
+// frames a second), the other eye's (6.4 cm) and a moved row fail, each with how far it lies from the limit (x the
+// limit; 1 at it). Control: the fixed 1e-3 limit tried before refuses the right block far out.
+struct VpPair {
+    float inv[16], cur[16];
+};
+VpPair vp_at(double x, double z, double yawDeg) {
+    const double a = yawDeg * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
+    double view[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1};  // (rows: the camera's axes transposed)
+    const double t[3] = {x, 1.2, z};
+    for (int j = 0; j < 3; ++j) view[12 + j] = -(t[0] * view[j] + t[1] * view[4 + j] + t[2] * view[8 + j]);
+    const double n = 0.05, sx = 1 / 1.25, sy = 1 / 1.05;
+    const double proj[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0.1, -0.02, 0, 1, 0, 0, n, 0};
+    double m[16] = {};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k) m[i * 4 + j] += view[i * 4 + k] * proj[k * 4 + j];
+    double aug[4][8] = {};  // (the inverse in double: Gauss-Jordan)
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) aug[i][j] = m[i * 4 + j], aug[i][4 + j] = i == j ? 1 : 0;
+    for (int col = 0; col < 4; ++col) {
+        int piv = col;
+        for (int r = col + 1; r < 4; ++r)
+            if (std::fabs(aug[r][col]) > std::fabs(aug[piv][col])) piv = r;
+        for (int j = 0; j < 8; ++j) std::swap(aug[col][j], aug[piv][j]);
+        const double d = aug[col][col];
+        for (int j = 0; j < 8; ++j) aug[col][j] /= d;
+        for (int r = 0; r < 4; ++r)
+            if (r != col) {
+                const double f = aug[r][col];
+                for (int j = 0; j < 8; ++j) aug[r][j] -= f * aug[col][j];
+            }
+    }
+    VpPair v;
+    for (int i = 0; i < 16; ++i)
+        v.cur[i] = static_cast<float>(m[i]), v.inv[i] = static_cast<float>(aug[i / 4][4 + i % 4]);
+    return v;
+}
+void current_block_rounding() {
+    std::string line;
+    bool ok = true;
+    double rightAt15 = 0;
+    const double yaw = 37, ca = std::cos(yaw * 3.14159265358979 / 180), sa = std::sin(yaw * 3.14159265358979 / 180);
+    for (double dist : {0.0, 1200.0, 5000.0, 15000.0}) {
+        const double x = dist * 0.6, z = dist * 0.8;
+        const VpPair now = vp_at(x, z, yaw);
+        double right = 0, w = 0;
+        const bool pass = mv::obj_current_check(now.inv, now.cur, &right, &w);
+        if (dist == 15000.0) rightAt15 = w;
+        double refusedFrom = -1;  // (the slowest speed whose frame-before block is refused)
+        std::string speeds;
+        for (double mps : {0.01, 0.05, 0.2, 1.0, 10.0, 90.0}) {
+            const double step = mps / 90;  // (along the camera's forward: +z of its axes)
+            const VpPair before = vp_at(x - step * sa, z - step * ca, yaw);
+            double r = 0;
+            const bool taken = mv::obj_current_check(now.inv, before.cur, &r);
+            char t[64];
+            std::snprintf(t, sizeof(t), " %.2g m/s %.3g", mps, r);
+            speeds += t;
+            if (!taken && refusedFrom < 0) refusedFrom = mps;
+            // (refused from 10 m/s at every distance, from 1 m/s within 1.2 km; slower ones said, not hidden: at
+            // 15 km a 1 m/s step, 1.1 cm, lies inside the rounding the inputs hold)
+            if (mps >= 10.0 || (mps >= 1.0 && dist <= 1200.0)) ok = ok && !taken;
+        }
+        const VpPair other = vp_at(x + 0.064 * ca, z - 0.064 * sa, yaw);  // (6.4 cm along the camera's right)
+        double ro = 0, rr = 0;
+        const bool otherTaken = mv::obj_current_check(now.inv, other.cur, &ro);
+        float moved[16];
+        std::memcpy(moved, now.cur, sizeof(moved));
+        for (int j = 0; j < 4; ++j) std::swap(moved[4 + j], moved[8 + j]);
+        const bool movedTaken = mv::obj_current_check(now.inv, moved, &rr);
+        ok = ok && pass && !otherTaken && !movedTaken;
+        char t[480];
+        std::snprintf(t, sizeof(t),
+                      "%s%.0f m: right %.3g of the limit (residual %.2g); the frame before at%s x the limit (refused "
+                      "from %.2g m/s); the other eye %.3g x; a moved row %.3g x",
+                      line.empty() ? "" : "; ", dist, right, w, speeds.c_str(), refusedFrom, ro, rr);
+        line += t;
+    }
+    gate("current_block_rounding", ok, line);
+    char t[160];
+    std::snprintf(t, sizeof(t), "the fixed 1e-3 limit at 15 km: the right block's residual %.3g: %s", rightAt15,
+                  rightAt15 >= 1e-3 ? "refused" : "taken");
+    control("current_block_rounding", rightAt15 >= 1e-3, t);
+}
+
+// The D3D12 volumes' two per-view lines over a minute at 90 frames a second (simulated clock), the move limit
+// following the frame time every frame and the late probe's pairing coming and going: a handful of lines, the first at
+// once and a real change of the form at once (or within its second). Control: the rule before (log each change of the
+// form's text with its limit) logs nearly every frame.
+void volume_line_gate() {
+    simqvfr::vectors::VolumeInputBase vi;
+    vi.offset = 0, vi.stride = 256, vi.columnMajor = true, vi.beforeHanded = true;
+    simqvfr::vectors::LineGate form, late;
+    std::string before;
+    uint32_t formLines = 0, lateLines = 0, oldLines = 0, firstAt = 0, changeLoggedAfter = 0;
+    for (uint32_t f = 0; f < 5400; ++f) {
+        const unsigned long long ms = 1000 + f * 11ull;
+        vi.maxMove = 5.0f + 0.01f * static_cast<float>(f % 37);  // (the limit follows the frame time)
+        if (f == 3000) vi.beforeHanded = false;                   // (a real change of the form)
+        const std::string text = simqvfr::vectors::volume_form_key(vi, true);
+        if (text != before) ++oldLines, before = text;
+        const std::string state = simqvfr::vectors::volume_state_key(vi, true);
+        if (simqvfr::vectors::line_due(form, state, ms)) {
+            ++formLines;
+            if (f == 0) firstAt = 1;
+            if (f >= 3000 && !changeLoggedAfter) changeLoggedAfter = f - 2999;
+        }
+        simqvfr::vectors::LateCounts c;
+        c.paired = (f & 1) ? 3 : 0, c.unpaired = (f & 1) ? 0 : 3;  // (group ids alternating: pairs come and go)
+        if (simqvfr::vectors::line_due(late, simqvfr::vectors::late_key(state, c), ms)) ++lateLines;
+    }
+    char t[300];
+    std::snprintf(t, sizeof(t),
+                  "5400 frames (60 s): the volumes line %u times (the first at once %s, the form's change after %u "
+                  "frames), the late line %u times (at most one a second: 61)",
+                  formLines, firstAt ? "yes" : "no", changeLoggedAfter, lateLines);
+    gate("volume_line_gate", formLines == 2 && firstAt && changeLoggedAfter == 1 && lateLines <= 61, t);
+    std::snprintf(t, sizeof(t), "the rule before: the volumes line %u times in 5400 frames", oldLines);
+    control("volume_line_gate", oldLines > 1000, t);
+}
+
 void floor_and_overlap() {
     // The floor: a GT3-sized car (4.73 x 2.37 x 1.86) tilted 0-3 degrees, on flat road, a kerb, a crest, a dip; its
     // bounds floor 8 cm below to 8 cm above its tyres' contact. Road share of the volume and car share caught, with
@@ -1342,6 +1467,8 @@ void floor_and_overlap() {
 
 void volume_rules() {
     floor_and_overlap();
+    current_block_rounding();
+    volume_line_gate();
     move_limit();
     review_rules();
     loose_boxes();

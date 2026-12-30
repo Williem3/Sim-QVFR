@@ -135,6 +135,7 @@ struct Slot {
     std::vector<char> volProbeParent;
     std::map<std::string, unsigned long long> volSaid;
     std::string volForm, volProbeKey, volProbeForm;
+    vectors::LineGate formGate, lateGate;  // (the two per-view lines: first at once, changes at most once a second)
     int latePaired = -1, lateJumped = -1, lateUnpaired = -1, lateNoInverse = -1, lateGeneral = -1, lateParent = -1;
     unsigned long long lateAt = 0, volLoggedAt = 0;
     std::shared_ptr<VolumeSet> volNow, volBefore;
@@ -969,7 +970,8 @@ void read_late(const char* mod, int view, int purpose, Slot& slot, unsigned long
     slot.lateAt = slot.volCopiedAt;
     const std::string key = vectors::late_key(slot.volProbeForm, c);
     const bool verboseDue = verbose.load(std::memory_order_relaxed) && slot.calls >= slot.volLoggedAt + 90;
-    if (key == slot.volProbeKey && !verboseDue) return;
+    // (its key from the form without the move limit, which follows the frame time; at most once a second a view)
+    if (!verboseDue && !vectors::line_due(slot.lateGate, key, GetTickCount64())) return;
     slot.volProbeKey = key;
     slot.volLoggedAt = slot.calls;
     std::string limit;
@@ -1462,8 +1464,11 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
     res.drawn = drawn;
     if (in.volumeCount) {
         const std::string key = vectors::volume_form_key(vi, vi.buffer != nullptr);
-        slot.volProbeForm = key;
-        if (key != slot.volForm) {
+        // (the change looked for without the move limit, which follows the frame time and moves every frame; the
+        // first line and changes logged at most once a second a view)
+        const std::string state = vectors::volume_state_key(vi, vi.buffer != nullptr);
+        slot.volProbeForm = state;
+        if (vectors::line_due(slot.formGate, state, GetTickCount64())) {
             slot.volForm = key;
             logf("vectors: %s: view %d (%s): volumes: %u handed, %u taken, %u skipped (%u matrices); %s", mod, view,
                  purpose_text(purpose), vi.handed, volumeSet ? vi.taken : 0u, vi.skipped, vi.matrixCount, key.c_str());

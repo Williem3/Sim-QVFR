@@ -661,6 +661,44 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
     step(6);
     return out;
 }
+// The resolve's inverse block x its current block (row vectors, 16 floats each) against the identity. Multiplied in
+// double about the camera (the inverse's camera row: inverse x T(-camera) and T(camera) x current), so no large offset
+// enters the arithmetic. What stays is the rounding the float inputs already hold: each element is judged against it,
+// float's epsilon times its terms |inverse| x |current| as stored, times kObjRoundingUlps, plus a small floor. ACE's
+// blocks 900-1200 m from the origin round by 1e-4 to 1e-3, 0.3 to 1.4 of one epsilon; a wrong block (the frame
+// before's, the other eye's, a moved row) lies thousands of bounds away. `ratio`: the worst element's residual over its
+// bound (1 at the limit).
+inline constexpr double kObjRoundingUlps = 8, kObjRoundingFloor = 1e-6;
+inline bool obj_current_check(const float* inv, const float* cur, double* ratio = nullptr, double* worst = nullptr) {
+    double a[4][4], c[4][4], cam[3] = {};
+    for (int i = 0; i < 16; ++i) a[i / 4][i % 4] = inv[i], c[i / 4][i % 4] = cur[i];
+    if (std::fabs(a[2][3]) > 1e-30)
+        for (int k = 0; k < 3; ++k) cam[k] = a[2][k] / a[2][3];
+    double ar[4][4], cr[4][4];  // (inverse x T(-camera); T(camera) x current)
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            ar[i][j] = a[i][j] - (j < 3 ? a[i][3] * cam[j] : 0);
+            cr[i][j] = c[i][j] + (i == 3 ? cam[0] * c[0][j] + cam[1] * c[1][j] + cam[2] * c[2][j] : 0);
+        }
+    double pr[4][4] = {}, terms[4][4] = {};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k) pr[i][j] += ar[i][k] * cr[k][j], terms[i][j] += std::fabs(a[i][k] * c[k][j]);
+    const double s = pr[3][3];
+    double r = 0, w = 0;
+    bool ok = s != 0 && std::isfinite(s);
+    for (int i = 0; i < 4 && ok; ++i)
+        for (int j = 0; j < 4; ++j) {
+            const double res = std::fabs(pr[i][j] / s - (i == j ? 1.0 : 0.0));
+            const double bound =
+                kObjRoundingUlps * 1.1920928955078125e-7 * terms[i][j] / std::fabs(s) + kObjRoundingFloor;
+            if (!std::isfinite(res)) ok = false;
+            r = std::max(r, res / bound), w = std::max(w, res);
+        }
+    if (ratio) *ratio = ok ? r : INFINITY;
+    if (worst) *worst = ok ? w : INFINITY;
+    return ok && r <= 1;
+}
 // A part's volume in its own space: the box of its bounds; a cylinder about its narrowest axis only for a part seen
 // spinning about it (`spins`), its radius enclosing the round outline (the larger of the other two half sizes) and
 // its half width the narrow one. Shape as SQVFR_VOLUME_* (0 box, 3 cylinder).
@@ -681,10 +719,12 @@ inline float obj_max_move(float frameSeconds) {
     return kObjMaxSpeedMps * 1.5f * std::clamp(s, kObjFrameSecondsMin, kObjFrameSecondsMax);
 }
 // The floor cut: a volume's floor raised this far above its bounds' floor (the side down along the world's up, y), so
-// the road under a car keeps the road's motion (a whole-car box reaches the tyres' contact). AN ASSUMPTION until the
-// dumped frames of the next start show the true offset of ACE's bounds floor against the road under each car type
-// (tools: the object-box script); with the floor 8 cm under the tyres 5 cm leaves up to 10% road in the box.
-inline constexpr float kObjFloorCut = 0.05f;  // metres
+// the road under a car keeps the road's motion (a whole-car box reaches below the tyres' contact). Measured on ACE's
+// dumped frames at speed: the road lies 3.4 to 6.0 cm above the bounds floor (Ferrari 296, F1, Morgan, Caterham, a GT
+// beside); 5 cm left 17-33% of a box's pixels road, 8 cm none, with every car pixel kept (the floor then 2.0 to 4.6 cm
+// over the road: below it only tyre contact and a few pixels of an F1's floor). Seen from behind and beside, not from
+// the front (splitters, front wings unmeasured). (recon: ace/object-motion)
+inline constexpr float kObjFloorCut = 0.08f;  // metres
 // The volume's box with its floor cut: the local axis most along the world's up (y) found from `world`, its lower end
 // raised by kObjFloorCut (and by the margin obj_volume_shape adds back). Returns the axis (-1: none cut).
 inline int obj_floor_cut(const ObjMatrix& world, float (&lo)[3], float (&hi)[3], float cut = kObjFloorCut) {

@@ -6,7 +6,7 @@ both eyes' resolve rows. This script puts each moving car's box (its matrix and 
 the dumped depth and prints, per car: where the road under it lies against its bounds floor, the share of the box's
 pixels that are road or car, and the pixels of parts that stick out of the box. It draws the boxes into a picture.
 
-  python tools/object_box.py <dump folder> [--eye 0|1] [--cut 0.05] [--picture out.png]
+  python tools/object_box.py <dump folder> [--eye 0|1] [--cut 0.08] [--picture out.png] [--low]
   python tools/object_box.py --selftest           (a synthetic dump with a known floor offset, checked)
 
 Only numbers and a picture: no game files are changed. (recon: ace/object-motion)
@@ -87,12 +87,12 @@ def unproject(depth, inv):
         return p[..., :3] / p[..., 3:4]
 
 
-def analyse(folder, eye=0, cut=0.05, picture=None, quiet=False):
+def analyse(folder, eye=0, cut=0.08, picture=None, quiet=False, low=False, blocks=None):
     lines = read_inputs(folder)
     size = eye_input(lines, eye, "size")
     w, h = int(size[0]), int(size[1])
     depth = np.fromfile(os.path.join(folder, "eye%d_outer_depth.bin" % eye), dtype=np.float32).reshape(h, w)
-    objs = read_objects(folder)
+    objs = read_objects(blocks or folder)  # (dumps made before the fix: their blocks are in the dump before them)
     rows = objs["rows"][eye]
     ir = objs["inverseRow"]
     inv = rows[ir:ir + 4]
@@ -126,6 +126,16 @@ def analyse(folder, eye=0, cut=0.05, picture=None, quiet=False):
              "offset": road_y - lo[1] if road_y == road_y else float("nan"), "box": int(inside.sum()),
              "road": int(road_in.sum()), "roadCut": int(road_cut.sum()), "car": int(car_in.sum()), "kept": int(kept.sum()), "out": int(out_side.sum())}
         results.append(r)
+        if low and not quiet and road_y == road_y:
+            # the box's pixels by height over the road under the car, in the wheel tracks (the outer 30 cm each side)
+            # and between them (floor, diffuser, splitter, a low wing): what a cut of that height would carry along
+            over = local[..., 1] - road_y
+            outer = (local[..., 0] < lo[0] + 0.3) | (local[..., 0] > hi[0] - 0.3)
+            bins = [-0.03, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.10, 0.12, 0.15]
+            for name, part in (("wheel tracks", inside & outer), ("between them", inside & ~outer)):
+                counts = np.histogram(over[part], bins=bins)[0]
+                print("    heights over the road, %s: %s" % (name, ", ".join(
+                    "%+.0f..%+.0f cm %d" % (100 * bins[i], 100 * bins[i + 1], counts[i]) for i in range(len(counts)))))
         if not quiet:
             print("car %d draws, bounds %.2f x %.2f x %.2f m, %.1f m away: the road under it %+.1f cm against its bounds "
                   "floor; box pixels %d: road %.1f%% (with the %.0f cm cut %.1f%%), car %.1f%% (above the cut: %.1f%% of the "
@@ -241,10 +251,13 @@ if __name__ == "__main__":
     a = argparse.ArgumentParser()
     a.add_argument("folder", nargs="?")
     a.add_argument("--eye", type=int, default=0)
-    a.add_argument("--cut", type=float, default=0.05)
+    a.add_argument("--cut", type=float, default=0.08)
+    a.add_argument("--low", action="store_true", help="the box pixels by height over the road, per car")
+    a.add_argument("--blocks-from", help="read object_motion.txt from this dump folder instead (dumps made before "
+                   "the pairing fix: the previous dump's blocks belong to this dump's picture)")
     a.add_argument("--picture")
     a.add_argument("--selftest", action="store_true")
     args = a.parse_args()
     if args.selftest:
         sys.exit(0 if selftest() else 1)
-    analyse(args.folder, args.eye, args.cut, args.picture)
+    analyse(args.folder, args.eye, args.cut, args.picture, low=args.low, blocks=args.blocks_from)
