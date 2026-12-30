@@ -1523,11 +1523,12 @@ void automatic_split() {
                 n(count_of(aceWall.log, "automatic: to the full rate")));
 
     // The same threads with a waiting thread that really computes 25 ms a frame (its CPU time, not a wait): 2x stays,
-    // no change; control: the interval less the sum of both threads' holds goes to the full rate.
-    fg::set_begin_hold_for_tests(10);
+    // no change; control: the interval less the sum of both threads' holds goes to the full rate (the rendering
+    // thread held 20 ms in xrBeginFrame while the waiting thread computes: the holds overlap that work).
+    fg::set_begin_hold_for_tests(20);
     const Seen busy = split_run(2, 200, 0, {}, false, 25);
     const Seen busySummed = split_run(
-        2, 200, 0,
+        2, 300, 0,
         [] {
             fg::Faults f;
             f.summedHolds = true;

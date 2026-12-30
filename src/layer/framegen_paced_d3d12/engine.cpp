@@ -296,7 +296,9 @@ void feed_automatic(Session& s, int64_t at, double busy) {
                           : g.faults.wallWaitWork && calls.split
                               ? std::max<int64_t>({0, calls.waitWorkNs, render_own(calls)})  // (the rule before)
                               : cpu_need(calls);
-    if (calls.split) {
+    // (a stall, a load or the gap before a session's first frames, is no frame for Automatic: nor for the need's line)
+    const bool stall = (double)interval > Automatic::kStallPeriods * (double)period;
+    if (calls.split && !stall) {
         ++g.need.split;
         g.need.waitCpuSum += std::max<int64_t>(0, calls.waitCpuNs >= 0 ? calls.waitCpuNs : calls.waitWorkNs);
         g.need.renderOwnSum += std::max<int64_t>(0, render_own(calls));
@@ -310,7 +312,7 @@ void feed_automatic(Session& s, int64_t at, double busy) {
                 "larger of the two threads' holds",
                 (unsigned long)g.needWaitThread, (unsigned long)GetCurrentThreadId());
     }
-    g.need.add(cpuNs, gpu, unknown);
+    if (!stall) g.need.add(cpuNs, gpu, unknown);
     const Automatic::Switch sw = g.automatic.frame(at, period, interval, cpuNs, gpu);
     if (!sw.happened) return;
     if (sw.to == Automatic::Mode::Full)
