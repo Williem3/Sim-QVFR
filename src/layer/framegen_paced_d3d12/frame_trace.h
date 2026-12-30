@@ -45,9 +45,9 @@ struct Segments {
     double gpuAfterEnd = -1;     // its xrEndFrame call to its queue passing the frame's end
     double gpu = -1;             // its queue from the first submission reached to the frame's end passed
     double prevGpuToBegin = -1;  // the frame before's GPU end to this xrBeginFrame call (small: a CPU after its GPU)
-    double inSlot =
-        -1;  // its xrBeginFrame call after our presenter's last xrEndFrame return    double presentBlocked = -1;  // its desktop Present, in to out
-    double inFlight = -1;  // its frames in flight at its xrBeginFrame
+    double inSlot = -1;          // its xrBeginFrame call after our presenter's last xrEndFrame return
+    double presentBlocked = -1;  // its desktop Present, in to out
+    double inFlight = -1;        // its frames in flight at its xrBeginFrame
 };
 
 inline double ms_between(int64_t from, int64_t to) {
