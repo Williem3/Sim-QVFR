@@ -394,16 +394,22 @@ void analyse_pair() {
             const float* r2 = slot + 4 + 4 * (obj.rowsInverse + 2);  // ((0, 0, 1, 0) through the inverse)
             if (std::isfinite(r2[3]) && std::fabs(r2[3]) > 1e-12f)
                 for (int k = 0; k < 3; ++k) camera[k] = r2[k] / r2[3], known = std::isfinite(camera[k]);
+            // (both eyes' cameras in the rows' world: against the same car drawn absolute in another pass, they tell
+            // the camera-relative worlds' origin)
+            const float* slot1 = reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kObjRowsAt +
+                                                                (2 + ((obj.pairFirst + 1) & 1)) * kMvvSlotBytes);
+            const float* s2 = slot1 + 4 + 4 * (obj.rowsInverse + 2);
+            if (known && std::isfinite(s2[3]) && std::fabs(s2[3]) > 1e-12f)
+                logf(
+                    "d3d12 multiview: object motion log: frame %u: the eyes' cameras in the rows' world at %.3f %.3f "
+                    "%.3f and %.3f %.3f %.3f",
+                    f.stamp.load(), camera[0], camera[1], camera[2], s2[0] / s2[3], s2[1] / s2[3], s2[2] / s2[3]);
             const D3D12_RANGE none{0, 0};
             f.rb->Unmap(0, &none);
         }
-        if (relative)
-            logf(
-                "d3d12 multiview: object motion log: frame %u objects: not named (the worlds are camera-relative: "
-                "every draw moves, the parts can't be told from the scenery)",
-                f.stamp.load());
-        else
-            carsSeen = static_cast<uint32_t>(log_cars(f, gb, known ? camera : nullptr));
+        // (worlds about the camera now, ACE's: the camera at their origin, the distance a place's length)
+        const float origin[3] = {0, 0, 0};
+        carsSeen = static_cast<uint32_t>(log_cars(f, gb, relative ? origin : known ? camera : nullptr));
         cameraSeen = known;
     }
     ObjectMotionTestResult& t = obj.last;

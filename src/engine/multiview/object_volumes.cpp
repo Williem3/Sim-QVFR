@@ -569,7 +569,8 @@ bool vol_apply(const VolCall& c) {
     if (vol.levels.size() > 4096) vol.levels.clear();
     const float origin[3] = {0, 0, 0};  // (worlds about the camera now: the camera at their origin)
     const ObjPlan plan = obj_plan(meshes, vol.meshes, c.now, kVolRecent, vol.relative ? origin : vol.camera,
-                                  vol.forward, kVolMost, kVolPerPart, cockpit, c.eye == 0 ? &vol.levels : nullptr);
+                                  vol.forward, kVolMost, kVolPerPart, cockpit, c.eye == 0 ? &vol.levels : nullptr, 15,
+                                  vol.relative ? kObjRelativeMargin : 0.0f);  // (the floor above the wider margin)
     vol.volumes.clear();
     for (const ObjPlanVolume& pv : plan.v) {
         const ObjVolumeShape shape = obj_volume_shape(pv.lo, pv.hi, pv.spins);
@@ -579,6 +580,8 @@ bool vol_apply(const VolCall& c) {
         v.group = static_cast<uint32_t>(meshes[pv.slot]);
         std::memcpy(v.centre, shape.centre, sizeof(v.centre));
         std::memcpy(v.extents, shape.extents, sizeof(v.extents));
+        if (vol.relative)  // (each eye's own camera as the worlds' origin: up to half the eyes' distance off)
+            for (int k = 0; k < (shape.shape == 0 ? 3 : 2); ++k) v.extents[k] += kObjRelativeMargin;
         std::memcpy(v.axis, shape.axis, sizeof(v.axis));
         v.matrix = pv.slot + 1;
         vol.volumes.push_back(v);

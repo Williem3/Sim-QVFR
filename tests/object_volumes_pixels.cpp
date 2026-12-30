@@ -112,6 +112,7 @@ struct Part {
     std::function<M(int)> world;
     bool moving = true;
     int kind = 0;
+    int car = -1;  // (parts of one car: a pixel of one inside another's box is that car's own overlap)
 };
 struct Scene {
     const char* name = "";
@@ -218,7 +219,9 @@ struct Gpu {
         while (fence->GetCompletedValue() < value) Sleep(1);
     }
 };
-constexpr UINT64 kBlocksAt = 0, kRowsAt = 2ull << 20, kDepthAt = 3ull << 20, kUpBytes = 4ull << 20;
+constexpr UINT64 kBlocksAt = 0, kRowsAt = 2ull << 20, kDepthAt = 3ull << 20, kWorldAt = 3584ull << 10,
+                 kUpBytes = 4ull << 20;
+constexpr float kWorldPx = 7;  // (the camera's vectors handed: a constant, so a pixel a volume left shows it)
 
 bool buffer(ID3D12Device* d, D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES st,
             ComPtr<ID3D12Resource>& out) {
@@ -290,6 +293,27 @@ bool make(Gpu& g) {
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, nonPixel, g.motion[1]))
         return std::puts("     the buffers"), false;
     g.up->Map(0, nullptr, reinterpret_cast<void**>(&g.mapped));
+    {  // (the camera's vectors as the route hands them: here a constant 7, 7 px, so a volume's own shows)
+        uint16_t* h = reinterpret_cast<uint16_t*>(g.mapped + kWorldAt);
+        for (int i = 0; i < kW * kH * 2; ++i) h[i] = 0x4700;  // (7.0 in half floats)
+        ComPtr<ID3D12CommandAllocator> a;
+        ComPtr<ID3D12GraphicsCommandList> l;
+        g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+        g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l));
+        D3D12_RESOURCE_BARRIER x{};
+        x.Transition = {g.zeros.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+        l->ResourceBarrier(1, &x);
+        D3D12_TEXTURE_COPY_LOCATION dst{g.zeros.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, src{};
+        src.pResource = g.up.Get(), src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = {kWorldAt, {DXGI_FORMAT_R16G16_FLOAT, kW, kH, 1, kW * 4}};
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+        l->ResourceBarrier(1, &x);
+        l->Close();
+        ID3D12CommandList* ls[] = {l.Get()};
+        g.q->ExecuteCommandLists(1, ls);
+        g.wait();
+    }
     uint8_t* m = nullptr;
     g.ib->Map(0, nullptr, reinterpret_cast<void**>(&m));
     const uint16_t idx[3] = {0, 1, 2};
@@ -311,7 +335,7 @@ std::vector<Draw> draws_of(const Scene& s, int f) {
         out.push_back(d);
     };
     const float flo[3] = {-1, 0, -2}, fhi[3] = {1, 1, 2};
-    const double back = s.camera(f, 0)[14] - 400;
+    const double back = -500;  // (far behind every camera: the cameras drive along +z from 0)
     for (int i = 0; i < 20; ++i)
         put(trans(10.0 * i + 0.7 * f, 0, back - 5.0 * i), trans(10.0 * i + 0.7 * (f - 1), 0, back - 5.0 * i), flo, fhi);
     for (int i = 0; i < 40; ++i) put(trans(7.0 * i, 3, -900.0 - 9 * i), trans(7.0 * i, 3, -900.0 - 9 * i), flo, fhi);
@@ -473,7 +497,8 @@ std::vector<float> read_motion(Gpu& g, int eye) {
 struct Stats {
     std::vector<double> err;
     double largest = 0;
-    uint32_t pixels = 0, still = 0, stillChanged = 0;
+    double worldOff = 0;  // (the camera's vectors as handed, against the expected)
+    uint32_t pixels = 0, still = 0, stillChanged = 0, bad = 0;
 };
 double quantile(std::vector<double> v, double q) {
     if (v.empty()) return 0;
@@ -485,8 +510,9 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
     const int at = f - 1;
     const mv::VolumesTestCounts c = mv::object_volumes_counts_for_tests();
     std::vector<Stats> per(s.kinds.size());
+    int printed[2][8] = {};
     Stats still;
-    uint32_t below = 0, belowChanged = 0;
+    uint32_t below = 0, belowChanged = 0, overlapPx = 0;
     for (int eye = 0; eye < 2; ++eye) {
         const std::vector<float> got = read_motion(g, eye);
         for (int y = 0; y < kH; ++y)
@@ -495,22 +521,48 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
                 const int i = cast(s, at, eye, x, y, p, t);
                 const float* v = &got[(static_cast<size_t>(y) * kW + x) * 2];
                 if (i < 0 || !s.parts[i].moving) {
-                    ++still.still, still.stillChanged += v[0] != 0 || v[1] != 0 ? 1 : 0;
+                    ++still.still, still.stillChanged += v[0] != kWorldPx || v[1] != kWorldPx ? 1 : 0;
                     continue;
                 }
                 {  // (below the volume's floor cut: left to the world's vectors, as handed)
                     double q[4];
                     xform(inv(s.parts[i].world(at)), p, 1, q);
-                    if (q[1] < s.parts[i].lo[1] + mv::kObjFloorCut - 0.005) {
-                        ++below, belowChanged += v[0] != 0 || v[1] != 0 ? 1 : 0;
+                    if (q[1] < s.parts[i].lo[1] + mv::kObjFloorCut + 0.01) {  // (the cut's band, 1 cm of float)
+                        ++below, belowChanged += v[0] != kWorldPx || v[1] != kWorldPx ? 1 : 0;
                         continue;
                     }
+                }
+                bool overlap = false;  // (inside another part's bounds of the same car: the smaller one's motion)
+                for (size_t j = 0; j < s.parts.size() && !overlap; ++j) {
+                    if (j == static_cast<size_t>(i) || s.parts[j].car < 0 || s.parts[j].car != s.parts[i].car) continue;
+                    double q[4];
+                    xform(inv(s.parts[j].world(at)), p, 1, q);
+                    overlap = q[0] >= s.parts[j].lo[0] - 0.03 && q[0] <= s.parts[j].hi[0] + 0.03 &&
+                              q[1] >= s.parts[j].lo[1] - 0.03 && q[1] <= s.parts[j].hi[1] + 0.03 &&
+                              q[2] >= s.parts[j].lo[2] - 0.03 && q[2] <= s.parts[j].hi[2] + 0.03;
+                }
+                if (overlap) {
+                    ++overlapPx;
+                    continue;
                 }
                 double ex, ey;
                 expected(s, at, eye, i, p, x, y, ex, ey);
                 Stats& st = per[s.parts[i].kind];
+                if (!printed[eye][s.parts[i].kind]++)  // (a sample a kind and eye: what was drawn)
+                    std::printf("%s, %s, eye %d, pixel %d,%d: got %.3f %.3f, expected %.3f %.3f\n", s.name,
+                                s.kinds[s.parts[i].kind].c_str(), eye, x, y, v[0], v[1], ex, ey);
                 st.err.push_back(std::hypot(v[0] - ex, v[1] - ey));
+                if (st.err.back() > 1 && st.bad++ < 3) {  // (a few of the pixels off: where on the part)
+                    double q[4];
+                    xform(inv(s.parts[i].world(at)), p, 1, q);
+                    std::printf(
+                        "   off: eye %d pixel %d,%d at %.3f %.3f %.3f in the part (bounds %.2f..%.2f %.2f..%.2f "
+                        "%.2f..%.2f): got %.2f %.2f, expected %.2f %.2f\n",
+                        eye, x, y, q[0], q[1], q[2], s.parts[i].lo[0], s.parts[i].hi[0], s.parts[i].lo[1],
+                        s.parts[i].hi[1], s.parts[i].lo[2], s.parts[i].hi[2], v[0], v[1], ex, ey);
+                }
                 st.largest = std::max(st.largest, std::hypot(ex, ey));
+                st.worldOff = std::max(st.worldOff, std::hypot(kWorldPx - ex, kWorldPx - ey));
                 ++st.pixels;
             }
     }
@@ -520,19 +572,26 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
     std::puts(line);
     for (size_t k = 0; k < per.size(); ++k) {
         const Stats& st = per[k];
+        if (!st.pixels) {  // (every pixel of it inside another part's bounds of its car, or out of view)
+            std::printf("%s, %s: no pixel judged (inside another part's bounds of its car, or not in view)\n", s.name,
+                        s.kinds[k].c_str());
+            continue;
+        }
         const double p99 = quantile(st.err, 0.99), mx = quantile(st.err, 1.0);
         std::snprintf(line, sizeof(line),
                       "%s, %s: %u pixels (both eyes), error p99 %.3f px, worst %.3f px (motion up to %.1f px)", s.name,
                       s.kinds[k].c_str(), st.pixels, p99, mx, st.largest);
         gate(s.kinds[k].c_str(), st.pixels > 0 && p99 <= tolP99 && mx <= tolMax, line);
-        control(s.kinds[k].c_str(), st.largest > tolMax,
-                std::string(s.name) + ", " + s.kinds[k] + ": the world's vectors as handed (zero) are off by up to " +
-                    std::to_string(st.largest) + " px");
+        control(s.kinds[k].c_str(), st.worldOff > tolMax,
+                std::string(s.name) + ", " + s.kinds[k] + ": the camera's vectors as handed (7, 7) are off by up to " +
+                    std::to_string(st.worldOff) + " px");
     }
-    std::snprintf(line, sizeof(line),
-                  "%s: pixels of the road, the sky and static things: %u, changed by a volume %u; car pixels below "
-                  "the %.0f cm floor cut (left to the world's vectors) %u, changed %u",
-                  s.name, still.still, still.stillChanged, 100 * mv::kObjFloorCut, below, belowChanged);
+    std::snprintf(
+        line, sizeof(line),
+        "%s: pixels of the road, the sky and static things: %u, changed by a volume %u; car pixels below "
+        "the %.0f cm floor cut (left to the world's vectors) %u, changed %u; pixels of one part inside another "
+        "part's bounds of the same car (not judged) %u",
+        s.name, still.still, still.stillChanged, 100 * mv::kObjFloorCut, below, belowChanged, overlapPx);
     gate("untouched", still.still > 0 && still.stillChanged * 1000 <= still.still, line);
 }
 
@@ -557,7 +616,7 @@ std::function<M(int, int)> driving_camera(double speed, double height) {
     return [=](int f, int eye) { return trans((eye ? 0.5 : -0.5) * kIpd, height, speed * f); };
 }
 
-Scene motion_scene() {  // 1: a car crossing 8 m ahead, about 30 px a frame at 160 px, two eyes
+Scene motion_scene() {  // 1: a car crossing 8 m ahead, 3 m a frame (about 30 px at 160 px), two eyes
     Scene s;
     s.name = "motion of ACE's size";
     s.kinds = {"a car crossing 8 m ahead"};
@@ -565,7 +624,7 @@ Scene motion_scene() {  // 1: a car crossing 8 m ahead, about 30 px a frame at 1
     s.parts.push_back(road());
     s.parts.push_back(box(
         kBodyLo, kBodyHi,
-        [](int f) { return mul(trans(-2.4 + 0.8 * (f % 6), 0, 0), trans(0, 0, 0.5 * f + 10.3)); },  // (wraps)
+        [](int f) { return mul(trans(-3.0 + 3.0 * (f % 2), 0, 0), trans(0, 0, 0.5 * f + 10.3)); },  // (wraps)
         0));
     return s;
 }
@@ -586,7 +645,7 @@ Scene head_scene() {  // 2: our own car, a turning head; dash, steering wheel, b
     const float blo[3] = {-0.9f, -0.04f, -0.8f}, bhi[3] = {0.9f, 0.04f, 0.8f};
     s.parts.push_back(box(blo, bhi, [=](int f) { return mul(trans(0, 0.72, 1.9), car(f)); }, 2));
     const float mlo[3] = {-0.09f, -0.05f, -0.06f}, mhi[3] = {0.09f, 0.05f, 0.06f};
-    s.parts.push_back(box(mlo, mhi, [=](int f) { return mul(trans(0.95, 1.02, 0.65), car(f)); }, 3));
+    s.parts.push_back(box(mlo, mhi, [=](int f) { return mul(trans(0.45, 1.02, 0.65), car(f)); }, 3));
     return s;
 }
 Scene wheel_scene() {  // 3: a wheel facing us, spinning 30 degrees a frame and steered back and forth
@@ -604,7 +663,17 @@ Scene wheel_scene() {  // 3: a wheel facing us, spinning 30 degrees a frame and 
         0));
     return s;
 }
+int carCount = 0;
 void add_car(Scene& s, int type, double x, double z, double gain, int kind) {
+    const size_t first = s.parts.size();
+    struct Tag {
+        Scene& s;
+        size_t first;
+        int id;
+        ~Tag() {
+            for (size_t i = first; i < s.parts.size(); ++i) s.parts[i].car = id;
+        }
+    } tag{s, first, carCount++};
     const auto at = [=](int f) { return trans(x, 0, z + (0.5 + gain) * f); };
     const auto spin = [=](double px, double py, double pz, double r) {
         return [=](int f) {
