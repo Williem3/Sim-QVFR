@@ -145,7 +145,7 @@ void take_back(VolBack& b) {
         d.landed = any;
         d.indices = static_cast<uint32_t>(b.mesh[i]), d.instances = 2, d.vs = b.mesh[i], d.ps = 0;
     }
-    {  // (the camera's place: the inverse block's depth row, divided by its w)
+    if (b.inverseRow + 8 <= 32) {  // (the inverse and the current block within a slot's 32 rows; the camera's place)
         // (eye 0's slot of this stamp's parity: its header, then the rows)
         const float* slot = reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kVolBlocksBytes +
                                                            (b.stamp & 1) * kMvvSlotBytes);
@@ -170,6 +170,11 @@ void take_back(VolBack& b) {
                 b.inverseRow + 4, b.inverseRow + 7, worst,
                 ok ? "taken as the view-projection of now" : "NOT the view-projection of now: the volumes off");
         vol.currentOk = ok, vol.currentSaid = true;
+    } else {
+        if (vol.currentOk || !vol.currentSaid)
+            logf("d3d12 multiview: object motion: the resolve's inverse block at row %u leaves no current block within "
+                 "a slot's 32 rows: the volumes off", b.inverseRow);
+        vol.currentOk = false, vol.currentSaid = true;
     }
     const D3D12_RANGE none{0, 0};
     b.rb->Unmap(0, &none);
