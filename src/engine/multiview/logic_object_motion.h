@@ -261,8 +261,15 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
         const ObjBlock b = obj_block(d.f);
         if (b.orientation == 0 || !obj_moving(b)) continue;
         ObjGroup* at = nullptr;
-        for (ObjGroup& x : g)
-            if (obj_matrix_diff(x.world, b.world) < 1e-6f) at = &x;
+        for (ObjGroup& x : g) {
+            if (std::fabs(x.world.m[3][0] - b.world.m[3][0]) > 1e-3f ||
+                std::fabs(x.world.m[3][2] - b.world.m[3][2]) > 1e-3f)
+                continue;  // (the place first: cheap)
+            if (obj_matrix_diff(x.world, b.world) < 1e-6f) {
+                at = &x;
+                break;
+            }
+        }
         if (!at) {
             g.push_back({});
             at = &g.back();

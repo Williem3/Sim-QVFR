@@ -13,6 +13,7 @@
 #include "engine/multiview/object_motion_tests.h"
 #include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/msaa_vectors_shader.h"
+#include <chrono>
 #include <cmath>
 
 #include <algorithm>
@@ -248,7 +249,7 @@ std::vector<ObjDraw> read_frame(ObjFrame& f) {
 }
 
 // One frame's counts line and its moving groups.
-void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d) {
+void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d, const std::vector<ObjGroup>& g) {
     uint32_t landed = 0, moving = 0, one = 0, oneMoving = 0, skinned = 0, skinnedMoving = 0;
     std::vector<uint32_t> ids;
     for (const ObjDraw& x : d) {
@@ -261,7 +262,6 @@ void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d) {
         if (b.bones) ++skinned, skinnedMoving += mv ? 1 : 0;
         if (mv && std::find(ids.begin(), ids.end(), b.flagsId) == ids.end()) ids.push_back(b.flagsId);
     }
-    const std::vector<ObjGroup> g = obj_groups(d);
     uint32_t bodies = 0, wheels = 0;
     for (const ObjGroup& x : g)
         bodies += std::strcmp(x.kind, "a car body") == 0 ? 1 : 0, wheels += std::strcmp(x.kind, "a wheel") == 0 ? 1 : 0;
@@ -291,7 +291,7 @@ void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d) {
 void copy_rows(ObjFrame& f) {
     obj.rowsInverse = -1;
     int inverse = -1;
-    const ComPtr<ID3D12Resource> rows = mvv_rows_for_log(inverse);
+    const ComPtr<ID3D12Resource> rows = mvv_rows_for_log(inverse, f.stamp.load());
     if (!rows || !obj.rowsList || !f.rb || inverse < 0 || inverse + 8 > 32) return;
     const uint64_t done = obj.fence->GetCompletedValue();
     if (done == UINT64_MAX || done < obj.rowsListValue) return;  // (never waited for)
@@ -306,8 +306,7 @@ void copy_rows(ObjFrame& f) {
 
 // The objects (moving matrix groups joined by geometry) of a frame: one line each, nearest first, with what each
 // has and lacks; `camera` null: the route's rows not copied (distance not known).
-void log_cars(const ObjFrame& f, const std::vector<ObjDraw>& d, const float* camera) {
-    const std::vector<ObjGroup> g = obj_groups(d);
+size_t log_cars(const ObjFrame& f, const std::vector<ObjGroup>& g, const float* camera) {
     std::vector<ObjCar> cars = obj_cars(g);
     const auto dist = [&](const ObjCar& c) {
         if (!camera) return -1.0f;
@@ -321,7 +320,7 @@ void log_cars(const ObjFrame& f, const std::vector<ObjDraw>& d, const float* cam
     for (const ObjCar& c : cars) noShape += c.noShape, bones += c.bones;
     logf(
         "d3d12 multiview: object motion log: frame %u objects: %zu moving objects (moving matrix groups %zu joined "
-        "by place inside a larger group's box), parts without a shape %u, skinned parts %u; not seen by this log: "
+        "by place inside a larger group's box), draws without a shape %u, skinned draws %u; not seen by this log: "
         "ExecuteIndirect calls %u (their objects not attributable), draws not copied (render pass %u, bundle %u, no "
         "root CBV at 2 %u, buffer not seen made %u, not an upload heap's %u), parts drawn without a direct draw "
         "(bindless tyres if not drawn directly, GPU-culled parts); distance %s",
@@ -338,11 +337,13 @@ void log_cars(const ObjFrame& f, const std::vector<ObjDraw>& d, const float* cam
             f.stamp.load(), i, dist(c), c.extent[0], c.extent[1], c.extent[2], body.moved, c.parts, c.draws, c.noShape,
             c.bones, c.oneInstance);
     }
+    return cars.size();
 }
 
 void analyse_pair() {
     if (!obj.frames[0].rb || !obj.frames[1].rb)
         return log_line("d3d12 multiview: object motion log: a pair's read-back gone: not read");
+    const auto t0 = std::chrono::steady_clock::now();
     std::vector<ObjDraw> a = read_frame(obj.frames[obj.pairFirst & 1]);
     std::vector<ObjDraw> b = read_frame(obj.frames[(obj.pairFirst + 1) & 1]);
     const ObjLayout la = obj_layout(a), lb = obj_layout(b);
@@ -361,15 +362,21 @@ void analyse_pair() {
     }
     logf(
         "d3d12 multiview: object motion log: pair %u/%u: layout %s%s (blocks landed %u/%u; world stored as rows %u, "
-        "columns %u, neither %u; prevWorld the same way %u; bounds min <= max %u; plausible scale %u)%s",
+        "columns %u, neither %u; prevWorld the same way %u; bounds min <= max %u; plausible scale %u)%s; read and "
+        "checked in %.1f ms",
         obj.pairFirst, obj.pairFirst + 1,
         why ? "NOT recognised: "
             : "recognised (world 0, prevWorld 64, id 128, bounds "
               "160/176)",
         why ? why : "", la.landed, lb.landed, lb.rows, lb.columns, lb.neither, lb.prevAgrees, lb.bounds, lb.scale,
-        why ? refusedText.c_str() : "");
-    log_frame(obj.frames[obj.pairFirst & 1], a);
-    log_frame(obj.frames[(obj.pairFirst + 1) & 1], b);
+        why ? refusedText.c_str() : "",
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    // (the groups once a frame, reused below)
+    const std::vector<ObjGroup> ga = obj_groups(a), gb = obj_groups(b);
+    log_frame(obj.frames[obj.pairFirst & 1], a, ga);
+    log_frame(obj.frames[(obj.pairFirst + 1) & 1], b, gb);
+    const ObjSpace space = why ? ObjSpace{} : obj_space(a, b);
+    const bool relative = space.statics && space.shifted * 2 > space.statics;
     uint32_t carsSeen = 0;
     bool cameraSeen = false;
     {  // (the second frame's objects; the camera from its rows when copied)
@@ -387,8 +394,14 @@ void analyse_pair() {
             const D3D12_RANGE none{0, 0};
             f.rb->Unmap(0, &none);
         }
-        log_cars(f, b, known ? camera : nullptr);
-        carsSeen = static_cast<uint32_t>(obj_cars(obj_groups(b)).size()), cameraSeen = known;
+        if (relative)
+            logf(
+                "d3d12 multiview: object motion log: frame %u objects: not named (the worlds are camera-relative: "
+                "every draw moves, the parts can't be told from the scenery)",
+                f.stamp.load());
+        else
+            carsSeen = static_cast<uint32_t>(log_cars(f, gb, known ? camera : nullptr));
+        cameraSeen = known;
     }
     ObjectMotionTestResult& t = obj.last;
     t = ObjectMotionTestResult{};
@@ -402,7 +415,7 @@ void analyse_pair() {
     t.inBundle = obj.frames[(obj.pairFirst + 1) & 1].inBundle.load();
     t.retired = obj.retired, t.notArmed = obj.notArmed;
     t.layoutWhy = why;
-    t.groups = static_cast<uint32_t>(obj_groups(b).size());
+    t.groups = static_cast<uint32_t>(gb.size());
     if (why) return;
     const ObjPrevVerdict v = obj_prev_verdict(a, b);
     logf(
@@ -417,16 +430,18 @@ void analyse_pair() {
                                                              : "is NOT the frame before's world");
     t.matched = v.matched, t.movingMatched = v.movingMatched, t.movingPrevIsBefore = v.movingPrevIsBefore;
     t.prevIsOwn = v.prevIsOwn, t.zero = v.zero;
-    const ObjSpace s = obj_space(a, b);
+    const ObjSpace& s = space;
     t.statics = s.statics, t.staticsShifted = s.shifted;
     logf(
         "d3d12 multiview: object motion log: pair %u/%u: space: %u static draws (world == prevWorld) matched, the same "
-        "world in both frames %u, shifted %u (median shift %.3f %.3f %.3f), median |translation| %.1f -> %s",
+        "world in both frames %u, shifted %u (median shift %.3f %.3f %.3f), median |translation| %.1f -> %s; the pair "
+        "analysed in %.1f ms",
         obj.pairFirst, obj.pairFirst + 1, s.statics, s.same, s.shifted, s.shift[0], s.shift[1], s.shift[2],
         s.medianTranslation,
         !s.statics                  ? "not told (no static draw matched)"
         : s.shifted * 2 > s.statics ? "camera-relative (static objects move with the camera)"
-                                    : "absolute (static objects keep their world)");
+                                    : "absolute (static objects keep their world)",
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 }  // namespace

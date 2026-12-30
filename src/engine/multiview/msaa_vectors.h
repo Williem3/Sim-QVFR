@@ -38,9 +38,9 @@ void mvv_resolve(List* l, ListState& s);
 void mvv_submitted(const void* q, UINT n, ID3D12CommandList* const* cmds);
 // A room texture released (erase_room): the logs' depth room forgotten; our copies go by the room's generation.
 void mvv_room_released(const void* r);
-// ([experiment] ace_object_motion_log) Our rows buffer of the resolve (its last recording: the inverse block's first
-// row), or null when the route hasn't recorded one this session.
-ComPtr<ID3D12Resource> mvv_rows_for_log(int& inverseRow);
+// ([experiment] ace_object_motion_log) Our rows buffer of the resolve and the inverse block's first row, only if a
+// resolve of frame `stamp` wrote it on this device; else null (the distance not known).
+ComPtr<ID3D12Resource> mvv_rows_for_log(int& inverseRow, uint32_t stamp);
 // An old device's objects let go once their fence passed, also while the key is off (no lock held).
 void mvv_sweep_old();
 
