@@ -6,6 +6,7 @@
 #include "layer/framegen_paced/engine.h"
 
 #include <cmath>
+#include <functional>
 #include <utility>
 
 #include "engine/context_hooks.h"
@@ -268,8 +269,20 @@ void set_display_rate(PFN_xrGetDisplayRefreshRateFB get) {
                "of the period (2x, 3x) is not taken");
 }
 
+namespace {
 std::atomic<uint64_t> refreshRestarts{0};
 std::atomic<bool> refreshWatchOff{false};
+std::function<void()> endFrameHoldForTests;  // (between the frame's record taken and its hand-over)
+std::atomic<bool> endFrameShiftOff{false};   // (the tests' control: that frame left with the old pace's slots)
+}  // namespace
+
+void set_end_frame_shift_off_for_tests(bool off) {
+    endFrameShiftOff = off;
+}
+
+void set_end_frame_hold_for_tests(std::function<void()> hold) {
+    endFrameHoldForTests = std::move(hold);
+}
 
 uint64_t refresh_restarts_for_tests() {
     return refreshRestarts;
@@ -283,7 +296,8 @@ bool refresh_watch_off() {
     return refreshWatchOff;
 }
 
-int64_t refresh_changed(Session& s, int64_t time, int64_t to, double rateHz) {
+bool refresh_changed(Session& s, int64_t time, int64_t to, double rateHz, int64_t& shift) {
+    shift = 0;
     const int64_t was = s.watch.steady() ? s.watch.steady() : s.pace.period();
     if (judge_refresh(to, was, rateHz) == RefreshChange::Unconfirmed) {
         if (!std::exchange(g.unconfirmedLogged, true))
@@ -293,14 +307,11 @@ int64_t refresh_changed(Session& s, int64_t time, int64_t to, double rateHz) {
                 "session)",
                 ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, std::round((double)to / (double)was), ms_of(was),
                 rateHz > 0 ? "the runtime says another rate" : "the runtime doesn't say its display's rate");
-        return 0;
+        return false;
     }
-    const int64_t shift = restart_pace(s.pace, time, to, s.lastDue, g.armed ? 2 : 1);
-    const auto carry = [&](Pace::Frame& f) {
-        f.slot += shift;
-        f.due += shift;
-        if (f.before) f.before = std::max<int64_t>(1, f.before + shift);  // (0 reads as "none")
-    };
+    shift = restart_pace(s.pace, time, to, s.lastDue, g.armed ? 2 : 1);
+    s.shifted += shift;
+    const auto carry = [&](Pace::Frame& f) { shift_frame(f, shift); };
     for (Session::Started& w : s.waited) carry(w.at);
     carry(s.in.at);
     if (s.ready) s.ready = std::max<int64_t>(1, s.ready + shift);
@@ -322,7 +333,7 @@ int64_t refresh_changed(Session& s, int64_t time, int64_t to, double rateHz) {
         "pace from this refresh on, the frames in flight kept in their order (slots %+lld); Automatic starts over at "
         "2x",
         ms_of(to), 1000.0 / ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, ms_of(was), (long long)shift);
-    return shift;
+    return true;
 }
 
 SessionPtr own(XrSession session) {
@@ -492,18 +503,23 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     if (!s || !info) return XR_ERROR_HANDLE_INVALID;
     const Settings c = settings();
     const FramePtr f = std::make_shared<Frame>();
-    f->at = s->in.at;
-    f->stepNs = s->in.beforeNs > 0 ? s->in.startNs - s->in.beforeNs : 0;
     f->flow = c.flow;
     f->sharp = c.sharp;
     f->head = c.head;
     bool whole = f->kept.copy(*info);
     f->layer = f->kept.stereo_layer();
+    int64_t shiftedAt = 0;  // the restarts' shift when the frame's slots were taken
+    bool render = false;
     {
-        std::lock_guard lock(g.m);
+        std::lock_guard lock(g.m);  // (the presenter moves `in` to a fresh pace's slots at a refresh change)
         if (XR_FAILED(s->error)) return s->error;
+        f->at = s->in.at;
+        f->stepNs = s->in.beforeNs > 0 ? s->in.startNs - s->in.beforeNs : 0;
+        render = s->in.shouldRender;
+        shiftedAt = s->shifted;
         whole &= take_uses(*s, *f);
     }
+    if (endFrameHoldForTests) endFrameHoldForTests();
     double gpuMs = -1;
     {
         const context_hooks::Bypass ours;
@@ -512,7 +528,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
             logf(
                 "framegen paced: a frame has a layer that is not shown (another type, or a swapchain without an "
                 "image)");
-        if (wantsInputs && s->in.shouldRender && !broken && f->kept.info.layerCount)
+        if (wantsInputs && render && !broken && f->kept.info.layerCount)
             protect("inputs", [&] { take_picture(*s, *f); });
         g.realTime = f->at.time;
         s->gameGpu.end(s->dev.game_context());
@@ -525,6 +541,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     ++gameTotal;
 
     std::lock_guard lock(g.m);
+    // A refresh change since the slots were taken: the frame in the fresh pace's slots too.
+    if (const int64_t shift = s->shifted - shiftedAt; shift && !endFrameShiftOff) shift_frame(f->at, shift);
     if (s->ready && s->pace.now().index < f->at.first()) f->ready = s->pace.now().index;
     ++g.stats.game;
     if (gpuMs >= 0) g.stats.gameGpu.add((int64_t)(gpuMs * 1e6));

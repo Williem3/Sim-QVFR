@@ -2672,10 +2672,12 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   reports twice the period for a late application; after a change to a period 1.5 times as long or more it counted
   each refresh as two slots. Changes to a higher refresh, or to one under 1.5 times as long (120 to 90 Hz), were fine.
 - **Fix:** in the core: a reported period that lasts 2 s of refreshes really at it starts a fresh pace with the frames
-  in flight carried over, and Automatic starts over at 2x (`framegen paced: the headset's refresh changed: ...`). 2x or
-  3x the period (also what a runtime reports while it shows a late game every other refresh) only with the runtime's
-  word, from XR_FB_display_refresh_rate if the game enabled it (`framegen paced: the display's rate ...` at the start);
-  else `framegen paced: the runtime's period ... taken for frames shown every other refresh ..., the pace kept`, once.
+  in flight carried over, and Automatic starts over at 2x (`framegen paced: the headset's refresh changed: ...`).
+- **Not fixed: a change by a whole multiple** (120 to 60 Hz, 144 to 72 Hz, 90 to 45 Hz). A runtime reports the same
+  period while it shows a late game every other refresh, so the core takes such a change only when the game enabled
+  XR_FB_display_refresh_rate and the runtime's display rate says so (`framegen paced: the display's rate from the
+  runtime ...` at the start). Without it the old behaviour stays: the game at the new refresh, nothing generated, and
+  once `framegen paced: the runtime's period ... taken for frames shown every other refresh ..., the pace kept`.
   Nothing for your mod to do.
 - **Field:** none.
 

@@ -165,6 +165,9 @@ struct Session {
     std::deque<Started> waited;  // not begun yet
     int64_t lastStartNs = 0;
     int64_t lastDue = 0;  // the due slot of the last frame the game was let into
+    // Every restart's shift added up (refresh_changed): a frame taken from `in` before a restart and handed to the
+    // presenter after it gets the shift in between.
+    int64_t shifted = 0;
     // The presenter's: a lasting change of the headset's refresh (refresh_watch.h), its last refresh's display time.
     RefreshWatch watch;
     int64_t lastDisplayTime = 0;
@@ -282,9 +285,9 @@ void bury(Session& s, const Api& api, bool all);    // what was destroyed above,
 SessionPtr own(XrSession session);
 SessionPtr own();
 // A lasting change of the headset's refresh seen by the presenter (refresh_watch.h), judged with the runtime's display
-// rate (0 not known): a fresh pace with the frames in flight carried over, or the pace kept (said once). Under g.m.
-// Returns the slots' shift (0: kept).
-int64_t refresh_changed(Session& s, int64_t time, int64_t to, double rateHz);
+// rate (0 not known): a fresh pace with the frames in flight carried over (true, `shift` the slots' shift), or the pace
+// kept (false, said once). Under g.m.
+bool refresh_changed(Session& s, int64_t time, int64_t to, double rateHz, int64_t& shift);
 bool refresh_watch_off();  // (the tests' control)
 
 }  // namespace simqvfr::layer::framegen_paced

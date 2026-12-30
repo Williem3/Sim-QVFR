@@ -303,7 +303,7 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         float hz = 0;
         if (api.displayRate && XR_FAILED(api.displayRate(s.h, &hz))) hz = 0;
         std::lock_guard lock(g.m);
-        if (refresh_changed(s, state.predictedDisplayTime, lasting, hz)) {
+        if (int64_t shift = 0; refresh_changed(s, state.predictedDisplayTime, lasting, hz, shift)) {
             slot = s.pace.now().index;
             period = s.pace.period();
         }
