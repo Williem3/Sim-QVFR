@@ -30,7 +30,8 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
-extern SRWLOCK liveBufLock;  // (live_consts.cpp: the game's buffers as made, live eyes on)
+extern SRWLOCK liveBufLock;         // (live_consts.cpp: the game's buffers as made, live eyes on)
+extern std::atomic<bool> objLogOn;  // (object_motion.cpp: ace_object_motion_log)
 extern std::unordered_map<D3D12_GPU_VIRTUAL_ADDRESS, uint8_t> liveBufHeaps;  // (its heap type, while watched)
 std::atomic<bool> volOn{false};
 bool volAnyPassForTests = false;  // (the tests' draws bind no room)
@@ -576,18 +577,29 @@ void vol_frame(uint32_t now, bool active) {
     ++vol.sec.frames;
     const ULONGLONG ms = GetTickCount64();
     if (!vol.sec.at) vol.sec.at = ms;
-    if (ms - vol.sec.at >= 1000) {  // (once a second: nothing capped or left out silently)
+    if (ms - vol.sec.at >= 1000) {  // (nothing capped or left out silently)
         const Vol::Second& s = vol.sec;
+        // (every second with the log key on, ace_object_motion_log; else at the start and when what's counted changes)
+        const uint32_t mask = (s.overflow ? 1 : 0) | (s.listsFull ? 2 : 0) | (s.unseen ? 4 : 0) | (s.inPass ? 8 : 0) |
+                              (s.inBundle ? 16 : 0) | (s.otherPass ? 32 : 0) | (s.predicated ? 64 : 0) |
+                              (s.calls ? 128 : 0) | (s.unprovenFrames ? 256 : 0) | (s.retired ? 512 : 0);
+        const bool say = objLogOn.load(std::memory_order_relaxed) || mask != vol.secMask;
+        vol.secMask = mask;
         const uint32_t fr = std::max(s.frames, 1u);
-        logf(
-            "d3d12 multiview: object motion: last second: %u frames, %u GPU copies a frame (each draw's block), not "
-            "copied: past our %u slots %u, past our %u lists %u, buffer not followed or not an upload heap's %u, "
-            "render pass %u, bundle %u, not an eye pass %u; volume calls %u%s, frames with a list not proven %u, "
-            "blocks retired %u, "
-            "read-backs %u learnt in %.0f us each (the most %.0f us)",
-            s.frames, s.copied / fr, kVolSlots, s.overflow, kVolLists, s.listsFull, s.unseen, s.inPass, s.inBundle,
-            s.otherPass, s.calls, volMode.load() == 2 ? " (held off: ace_object_motion=2)" : "", s.unprovenFrames,
-            s.retired, s.readBacks, s.readBacks ? s.learnUs / s.readBacks : 0.0, vol.counts.learnUsMost);
+        if (say)
+            logf(
+                "d3d12 multiview: object motion: last second: %u frames, %u GPU copies a frame (each draw's block), "
+                "not "
+                "copied: past our %u slots %u, past our %u lists %u, buffer not followed or not an upload heap's %u, "
+                "render pass %u, bundle %u, not an eye pass %u, predicated %u; volume calls %u%s, frames with a list "
+                "not "
+                "proven %u, "
+                "blocks retired %u, "
+                "read-backs %u learnt in %.0f us each (the most %.0f us)",
+                s.frames, s.copied / fr, kVolSlots, s.overflow, kVolLists, s.listsFull, s.unseen, s.inPass, s.inBundle,
+                s.otherPass, s.predicated, s.calls, volMode.load() == 2 ? " (held off: ace_object_motion=2)" : "",
+                s.unprovenFrames, s.retired, s.readBacks, s.readBacks ? s.learnUs / s.readBacks : 0.0,
+                vol.counts.learnUsMost);
         vol.sec = Vol::Second{};
         vol.sec.at = ms;
         vol.counts.learnUsMost = 0;
