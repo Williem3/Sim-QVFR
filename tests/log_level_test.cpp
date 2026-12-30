@@ -89,8 +89,10 @@ int child(const char* name) {
     }
     if (std::strcmp(name, "flood") == 0) {
         std::string big(1000, 'x');
-        for (int i = 0; i < 40000; ++i)  // ~40 MB asked, over the 32 MB limit
-            simqvfr::logf("flood %d %s", i, big.c_str());
+        // ~40 MB asked, over the 32 MB limit, in 676 kinds of message (two letters ahead), each far under the kind's
+        // own cap (log.cpp: 2 MB a kind)
+        for (int i = 0; i < 40000; ++i)
+            simqvfr::logf("%c%c flood %d %s", 'a' + i % 26, 'a' + i / 26 % 26, i, big.c_str());
         return 0;
     }
     return 3;

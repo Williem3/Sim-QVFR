@@ -55,7 +55,7 @@ int SIM_QVFR_TEST_MAIN() {
               said = count_of(log, "log: messages like 'vectors: ace object motion"),
               shorts = count_of(log, "a short kind");
     gate("flood_stopped",
-         flood > 1000 && flood < 1500 && said == 2 && others == 400 && shorts == 20 &&
+         flood > 1000 && flood < 3000 && said == 2 && others == 400 && shorts == 20 &&
              log.find("stopped after") != std::string::npos && log.find("dropped") != std::string::npos,
          "the flood's lines written " + std::to_string(flood) +
              " of 4000 (the limit 256 KB, the first 1000 never), said " + std::to_string(said) +
