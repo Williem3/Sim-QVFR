@@ -98,6 +98,7 @@ struct Mvv {
     // The depth room the latest resolve read (under the lock, with its generation: checked again before any use).
     ID3D12Resource* roomNow = nullptr;
     int inverseRow = -1, previousRow = -1;  // (the resolve's, as last recorded: the object volumes' camera)
+    int offsetRow = -1, offsetComp = 0;     // (... its viewport offset: each eye's place in the depth copy)
     uint64_t roomGen = 0;
     uint32_t roomStamp = 0;  // (the frame it was read in, recorded or refused)
     // This frame's copies: the game's lists they were recorded in, and how often and where each was submitted since.
@@ -588,7 +589,7 @@ void mvv_resolve(List* l, ListState& s) {
             static_cast<unsigned long long>(pipe->hash), static_cast<void*>(room), r.offsetRow, r.offsetComp, r.inverse,
             r.previous, n, r.yUp ? "up" : "down");
     mvv.roomNow = room, mvv.roomGen = roomGen, mvv.roomStamp = stamp;
-    mvv.inverseRow = r.inverse, mvv.previousRow = r.previous;
+    mvv.inverseRow = r.inverse, mvv.previousRow = r.previous, mvv.offsetRow = r.offsetRow, mvv.offsetComp = r.offsetComp;
     mvvResolveSeen.store(true, std::memory_order_relaxed);
     if (mvv.copyRoom != room || mvv.copyRoomGen != roomGen || !mvv.copy[0] || !mvv.copyRoot)
         return refuse("our depth copy isn't made for this depth room at its size yet (made at the frame's end)");
@@ -900,6 +901,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         // proof below reads its own buffer, not the motion)
         if (vol_wanted() && mvv.inverseRow >= 0 && mvv.previousRow >= 0) {
             for (int e = 0; e < 2; ++e) {
+                if (!termsKnown[e]) continue;  // (the depth's terms: the volumes' points)
                 FgEntry& en = fg.views[e].ring[at[e]];
                 VolCall vc;
                 vc.list = cl, vc.eye = e, vc.now = now;
@@ -910,9 +912,11 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
                 vc.nowOffset = slotAt + 16 * static_cast<uint32_t>(mvv.inverseRow + 4);
                 vc.beforeOffset = slotAt + 16 * static_cast<uint32_t>(mvv.previousRow);
                 vc.identityOffset = kMvvRowsBytes;
+                vc.fence = mvv.fence.Get(), vc.fenceValue = mvv.fenceValue + 1;  // (the value this list signals, below)
                 vol_apply(vc);
             }
-            vol_after(cl, now, mvv.rows.Get(), kMvvRowsBytes, static_cast<uint32_t>(mvv.inverseRow));
+            vol_after(cl, now, mvv.rows.Get(), kMvvRowsBytes, static_cast<uint32_t>(mvv.inverseRow), mvv.offsetRow,
+                      mvv.offsetComp);
         }
         cl->CopyBufferRegion(mvv.proofBack.Get(), static_cast<UINT64>(proofAt) * kMvvProofBytes, mvv.proof.Get(), 0,
                              kMvvProofBytes);

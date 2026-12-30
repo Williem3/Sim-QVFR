@@ -41,10 +41,10 @@ constexpr uint32_t kVolMost = SQVFR_VECTORS_MAX_VOLUMES;
 constexpr UINT64 kVolBlocksBytes = static_cast<UINT64>(kVolSlots) * kObjSlotBytes;
 constexpr UINT64 kVolRowsMost = 4096;  // the rows copied beside the blocks (the camera, the current block's check)
 
-// The entry that draws volumes onto a vector texture (d3d12_volumes::apply). Null until its body is in this build:
-// then nothing is copied and the volumes stay off with a line. (the tests may hand their own)
+// The entry that draws volumes onto a vector texture (d3d12_volumes::apply; the tests may hand their own; null:
+// nothing copied, the volumes off with a line).
 using ApplyFn = bool (*)(const char*, const SqvfrVectorsView&, const d3d12_volumes::Target&, d3d12_volumes::Result*);
-ApplyFn volApply = nullptr;
+ApplyFn volApply = &d3d12_volumes::apply;
 
 // A game list holding this frame's copies: how often and where it was submitted since (its recording, by recordGen).
 struct VolList {
@@ -62,7 +62,7 @@ struct VolFrame {  // the draws of one frame stamp being recorded (by its parity
     SRWLOCK listLock = SRWLOCK_INIT;  // (lists: a new one added by a draw, submissions counted)
     VolList lists[kVolLists];
     uint32_t listN = 0;
-    ComPtr<ID3D12Resource> blocks;  // default heap, resting COPY_DEST (the game's lists copy into it)
+    ComPtr<ID3D12Resource> blocks;  // default heap, resting COMMON (the game's lists copy into it: promoted, decayed)
     std::atomic<ID3D12Resource*> blocksNow{nullptr};
     bool used = false, clean = true;  // (clean: every list holding its copies was proven: none can write it later)
 };
@@ -74,6 +74,7 @@ struct VolBack {  // a frame's blocks and rows read back
     uint64_t fenceValue = 0;
     bool pending = false;
     uint32_t inverseRow = 0;
+    int offsetRow = -1, offsetComp = 0;  // (each eye's viewport offset in its slot's rows)
 };
 struct Vol {
     std::mutex lock;  // (the frame end; the hook touches the frames by their atomics, its own slot and listLock)
@@ -92,6 +93,8 @@ struct Vol {
     bool proven = false, columns = false, currentOk = false, currentSaid = false, spaceOk = false;
     uint32_t provenPairs = 0;
     float camera[3] = {};
+    float eyeAt[2][2] = {};  // each eye's place in the depth copy (its viewport offset, from the read-back rows)
+    bool eyeKnown[2] = {};
     const char* offWhy = "not proven yet: the session's read-backs haven't shown the block's layout and prevWorld";
     const char* saidWhy = nullptr;
     VolumesTestCounts counts;
@@ -140,7 +143,7 @@ bool vol_setup() {
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&vol.fence)))) return false;
     bool ok = make_buffer(D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_STATE_GENERIC_READ, vol.identityUp);
     for (VolFrame& f : vol.frames)
-        ok = ok && make_buffer(D3D12_HEAP_TYPE_DEFAULT, kVolBlocksBytes, D3D12_RESOURCE_STATE_COPY_DEST, f.blocks);
+        ok = ok && make_buffer(D3D12_HEAP_TYPE_DEFAULT, kVolBlocksBytes, D3D12_RESOURCE_STATE_COMMON, f.blocks);
     for (VolBack& b : vol.back)
         ok = ok && make_buffer(D3D12_HEAP_TYPE_READBACK, kVolBlocksBytes + kVolRowsMost, D3D12_RESOURCE_STATE_COPY_DEST,
                                b.rb);
@@ -212,6 +215,13 @@ void take_back(VolBack& b) {
         d.indices = static_cast<uint32_t>(b.mesh[i]), d.instances = 2, d.vs = b.mesh[i], d.ps = 0;
         draws.push_back(d), mesh.push_back(b.mesh[i]);
     }
+    for (int e = 0; e < 2 && b.offsetRow >= 0 && b.offsetRow < 32 && b.offsetComp >= 0 && b.offsetComp < 3; ++e) {
+        const float* slot = reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kVolBlocksBytes +
+                                                           (e * 2 + (b.stamp & 1)) * kMvvSlotBytes);
+        const float* row = slot + 4 + 4 * b.offsetRow + b.offsetComp;
+        if (std::isfinite(row[0]) && std::isfinite(row[1]) && row[0] >= 0 && row[1] >= 0)
+            vol.eyeAt[e][0] = row[0], vol.eyeAt[e][1] = row[1], vol.eyeKnown[e] = true;
+    }
     // (eye 0's slot of this stamp's parity: its header, then the rows)
     check_rows(reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kVolBlocksBytes +
                                               (b.stamp & 1) * kMvvSlotBytes),
@@ -229,10 +239,6 @@ void take_back(VolBack& b) {
     const bool consecutive = vol.lastStamp && b.stamp == vol.lastStamp + 1;
     float camMoved[3];
     for (int k = 0; k < 3; ++k) camMoved[k] = vol.camera[k] - vol.lastCamera[k];
-    std::unordered_map<uint64_t, int> lastAt, lastCount;
-    if (consecutive)
-        for (size_t i = 0; i < vol.lastMesh.size(); ++i)
-            lastAt[vol.lastMesh[i]] = static_cast<int>(i), ++lastCount[vol.lastMesh[i]];
     for (size_t i = 0; i < draws.size() && !why; ++i) {
         if (!draws[i].landed) continue;
         const ObjBlock k = obj_block(draws[i].f);
@@ -242,16 +248,7 @@ void take_back(VolBack& b) {
         m.bounds = true;
         for (int c = 0; c < 3; ++c) m.place[c] = k.world.m[3][c];
         m.lastSeen = b.stamp;
-        if (!obj_moving(k)) continue;
-        m.lastMoved = b.stamp;
-        const auto at = lastAt.find(mesh[i]);  // (one draw of this mesh in both: its move against the camera's)
-        if (at == lastAt.end() || lastCount[mesh[i]] != 1) continue;
-        const ObjBlock was = obj_block(vol.lastDraws[at->second].f);
-        float moved[3], dist = 0;
-        for (int c = 0; c < 3; ++c)
-            moved[c] = k.world.m[3][c] - was.world.m[3][c],
-            dist += (k.world.m[3][c] - vol.camera[c]) * (k.world.m[3][c] - vol.camera[c]);
-        if (obj_moves_with_camera(moved, camMoved, std::sqrt(dist))) m.ownSeen = b.stamp, ++vol.counts.own;
+        if (obj_moving(k)) m.lastMoved = b.stamp;  // (our own car's parts too: their true motion against the camera)
     }
     if (!why && consecutive) {  // (prevWorld and the space checked against the frame before's read-back)
         const ObjPrevVerdict v = obj_prev_verdict(vol.lastDraws, draws);
@@ -414,7 +411,7 @@ void vol_frame(uint32_t now, bool active) {
     if (f.used && !f.clean) {
         bury(std::move(f.blocks));
         ++vol.counts.retired;
-        if (!make_buffer(D3D12_HEAP_TYPE_DEFAULT, kVolBlocksBytes, D3D12_RESOURCE_STATE_COPY_DEST, f.blocks))
+        if (!make_buffer(D3D12_HEAP_TYPE_DEFAULT, kVolBlocksBytes, D3D12_RESOURCE_STATE_COMMON, f.blocks))
             return off("nothing copied: our blocks not made again");
     }
     f.used = true, f.clean = false;  // (proven clean at its vol_apply)
@@ -452,6 +449,7 @@ bool vol_apply(const VolCall& c) {
     }
     if (!vol.proven) return say_off(vol.offWhy), false;
     if (!vol.currentOk) return say_off("the resolve's current block not proven the inverse's inverse"), false;
+    if (!vol.eyeKnown[c.eye & 1]) return say_off("the eye's place in the depth copy not read back yet"), false;
     std::vector<uint64_t> meshes(f.mesh, f.mesh + slots);
     for (uint32_t s = 0; s < slots; ++s)
         if (!listOk[f.listOf[s]]) meshes[s] = 0;  // (no mesh: never picked)
@@ -489,9 +487,11 @@ bool vol_apply(const VolCall& c) {
     in.purpose = 0;
     in.depth = c.depth;
     std::memcpy(in.rect, c.rect, sizeof(in.rect));
+    in.rect[0] = static_cast<int32_t>(vol.eyeAt[c.eye & 1][0] + 0.5f),
+    in.rect[1] = static_cast<int32_t>(vol.eyeAt[c.eye & 1][1] + 0.5f);
     in.depthTerms[0] = c.terms[0], in.depthTerms[1] = c.terms[1];
     in.jitter[0] = c.jitter[0], in.jitter[1] = c.jitter[1];
-    in.headBoxOn = 0;  // (our own car's parts aren't volumes: they keep the head's vectors; obj_moves_with_camera)
+    in.headBoxOn = 0;  // (our own car's parts are volumes like any: world and prevWorld give their motion)
     in.projectionForward = 1;
     in.cameraBuffer = c.rows;
     in.viewOffset = c.identityOffset;
@@ -506,8 +506,9 @@ bool vol_apply(const VolCall& c) {
     in.volumeStride = kObjSlotBytes;
     in.volumeMatrixCount = slots;
     in.depthState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    in.volumeBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
-    in.volumeBufferBeforeState = D3D12_RESOURCE_STATE_COPY_DEST;
+    // (the blocks decayed to COMMON when the game's lists that copied into them completed, before ours)
+    in.volumeBufferState = D3D12_RESOURCE_STATE_COMMON;
+    in.volumeBufferBeforeState = D3D12_RESOURCE_STATE_COMMON;
     d3d12_volumes::Target t;
     t.list = c.list;
     t.motion = c.motion;
@@ -517,6 +518,7 @@ bool vol_apply(const VolCall& c) {
     t.viewOffsetBefore = c.identityOffset;
     t.projectionOffsetBefore = c.beforeOffset;
     t.volumeOffsetBefore = 64;  // (prevWorld beside world in each copied block)
+    t.fence = c.fence, t.fenceValue = c.fenceValue;
     d3d12_volumes::Result r;
     const bool ok = volApply("ace object motion", in, t, &r);
     vol.counts.taken += static_cast<uint32_t>(std::max(r.taken, 0));
@@ -525,7 +527,7 @@ bool vol_apply(const VolCall& c) {
 }
 
 void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows, uint32_t rowsBytes,
-               uint32_t inverseRow) {
+               uint32_t inverseRow, int offsetRow, int offsetComp) {
     if (!volOn.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(vol.lock);
     VolFrame& f = vol.frames[now & 1];
@@ -533,7 +535,7 @@ void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows
     if (!vol.fence || f.stamp.load() != now || b.pending || !b.rb || !f.blocks) return;
     const uint32_t slots = std::min(f.slots.load(), kVolSlots);
     D3D12_RESOURCE_BARRIER x[2] = {};
-    x[0].Transition = {f.blocks.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    x[0].Transition = {f.blocks.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
     x[1].Transition = {rows, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
     const UINT n = rows ? 2 : 1;
     Own own;
@@ -547,6 +549,7 @@ void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows
     for (uint32_t i = 0; i < f.listN; ++i) listOk[i] = list_proven(f.lists[i]);
     ReleaseSRWLockShared(&f.listLock);
     b.stamp = now, b.slots = slots, b.mesh.assign(f.mesh, f.mesh + slots), b.inverseRow = inverseRow;
+    b.offsetRow = offsetRow, b.offsetComp = offsetComp;
     b.ok.resize(slots);
     for (uint32_t s = 0; s < slots; ++s) b.ok[s] = listOk[f.listOf[s]] ? 1 : 0;
     b.pending = true, b.fenceValue = 0;  // (its value at the submission)

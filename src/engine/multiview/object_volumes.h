@@ -45,11 +45,13 @@ struct VolCall {
     double terms[2] = {};
     float jitter[2] = {};
     uint32_t nowOffset = 0, beforeOffset = 0, identityOffset = 0;
+    ID3D12Fence* fence = nullptr;  // the route's fence and the value our list signals once it ran
+    uint64_t fenceValue = 0;
 };
 bool vol_apply(const VolCall& c);
 // At the end of our list (after both eyes): this frame's blocks and the rows copied to a read-back of ours.
 void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows, uint32_t rowsBytes,
-               uint32_t inverseRow);
+               uint32_t inverseRow, int offsetRow, int offsetComp);
 // After our list's submission on `q`: the read-back's fence.
 void vol_submitted(ID3D12CommandQueue* q, uint32_t now);
 

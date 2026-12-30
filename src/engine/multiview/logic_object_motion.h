@@ -294,15 +294,6 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
 
 // ---- [experiment] ace_object_motion: the moving draws as volumes for the vectors (object_volumes.cpp)
 
-// A part of our own car (the dash, the mirrors, the wheels we see): between two read-backs it moved as the camera did
-// (within 5% of the camera's move and 5 mm) and lies within 4 m of it. `moved` its translation's change, `camMoved`
-// the camera's, `dist` its distance from the camera.
-inline bool obj_moves_with_camera(const float (&moved)[3], const float (&camMoved)[3], float dist) {
-    float d = 0, c = 0;
-    for (int k = 0; k < 3; ++k)
-        d += (moved[k] - camMoved[k]) * (moved[k] - camMoved[k]), c += camMoved[k] * camMoved[k];
-    return dist < 4.0f && std::sqrt(d) <= 0.05f * std::sqrt(c) + 0.005f;
-}
 // Whether the worlds are the camera rows' world: on two read-backs with the camera moved (more than 1 cm), the static
 // draws keep their world (90% or more of at least 8). A shift shared by them (half or more) is camera-relative.
 // Null: they fit; else why not.
@@ -377,7 +368,6 @@ inline std::vector<uint32_t> obj_pick(const std::vector<uint64_t>& slots,
         const auto it = meshes.find(slots[i]);
         if (it == meshes.end() || !it->second.bounds || !it->second.lastMoved || now - it->second.lastMoved > recent)
             continue;
-        if (it->second.ownSeen && now - it->second.ownSeen <= recent) continue;  // (our own car: the head's vectors)
         const ObjMesh& m = it->second;
         float size = 0, d2 = 0;
         for (int k = 0; k < 3; ++k) {

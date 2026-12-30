@@ -486,13 +486,33 @@ void volume_rules() {
              std::fabs(body.extents[2] - 2.3f) < 1e-5f,
          "wheel: shape " + std::to_string(w.shape) + " radius " + std::to_string(w.extents[0]) + " half width " +
              std::to_string(w.extents[1]) + "; body: shape " + std::to_string(body.shape));
-    // Our own car's part: moving as the camera does, near it; control: a car beside us, faster.
-    const float camMoved[3] = {0, 0, 0.5f}, dash[3] = {0, 0, 0.5f}, car[3] = {0, 0, 1.5f};
-    gate("volume_own", mv::obj_moves_with_camera(dash, camMoved, 0.7f),
-         "a dash 0.7 m away moving 0.5 with the camera 0.5: ours");
-    control("volume_own",
-            !mv::obj_moves_with_camera(car, camMoved, 2.0f) && !mv::obj_moves_with_camera(dash, camMoved, 6.0f),
-            "a car 2 m beside us moving 1.5 (the camera 0.5), and a part moving with us 6 m away: not ours");
+    // A neighbour 2.5 m beside us at our speed and at +-2 m/s (60 m/s, 45 frames a second): moving, a candidate like
+    // any (no rule for our own car's parts); control: the rule tried before (moving within 5% and 5 mm of the camera,
+    // within 4 m: left out) drops all three.
+    {
+        const auto oldRule = [](const float (&moved)[3], const float (&cam)[3], float dist) {
+            float d = 0, c = 0;
+            for (int k = 0; k < 3; ++k) d += (moved[k] - cam[k]) * (moved[k] - cam[k]), c += cam[k] * cam[k];
+            return dist < 4.0f && std::sqrt(d) <= 0.05f * std::sqrt(c) + 0.005f;
+        };
+        const float cam[3] = {0, 0, 60.0f / 45}, same[3] = {0, 0, 60.0f / 45}, faster[3] = {0, 0, 62.0f / 45},
+                    slower[3] = {0, 0, 58.0f / 45};
+        std::unordered_map<uint64_t, mv::ObjMesh> nb;
+        std::vector<uint64_t> nbSlots;
+        for (uint32_t i = 0; i < 3; ++i) {
+            mv::ObjMesh m;
+            m.bounds = true, m.lo[0] = -1, m.lo[1] = -0.65f, m.lo[2] = -2.3f, m.hi[0] = 1, m.hi[1] = 0.65f;
+            m.hi[2] = 2.3f, m.place[0] = 2.5f, m.lastMoved = m.lastSeen = 100;
+            nb[50 + i] = m, nbSlots.push_back(50 + i);
+        }
+        const float zero[3] = {};
+        const size_t taken = mv::obj_pick(nbSlots, nb, 101, 60, zero, 256).size();
+        gate("volume_neighbour", taken == 3,
+             "a car 2.5 m beside us at our speed, 2 m/s faster and slower: taken " + std::to_string(taken) + " of 3");
+        control("volume_neighbour",
+                oldRule(same, cam, 2.5f) && oldRule(faster, cam, 2.5f) && oldRule(slower, cam, 2.5f),
+                "the rule tried before (moving within 5% and 5 mm of the camera, within 4 m) drops all three");
+    }
     // The space: static worlds kept while the camera moved fit; control: shifting together (camera-relative).
     mv::ObjSpace kept{}, shifting{};
     kept.statics = 100, kept.same = 100, shifting.statics = 100, shifting.shifted = 100;
@@ -554,7 +574,7 @@ bool fake_apply(const char*, const SqvfrVectorsView& in, const simqvfr::d3d12_vo
         t.viewOffsetBefore != mv::kMvvRowsBytes)
         bad("the camera's view (our identity after the slots)");
     if (in.volumeCount > SQVFR_VECTORS_MAX_VOLUMES || in.headBoxOn || in.projectionForward != 1)
-        bad("more than 256, or a head box (our own car's parts aren't volumes instead), or no forward");
+        bad("more than 256, or a head box (our own car's parts are volumes like any), or no forward");
     if (t.motionState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) bad("the motion's state");
     r->taken = static_cast<int32_t>(in.volumeCount), r->drawn = true;
     return true;
@@ -619,7 +639,7 @@ void volumes_frame_end(Gpu& g) {
         c.nowOffset = slotAt + 16 * 7, c.beforeOffset = slotAt + 16 * 11, c.identityOffset = mv::kMvvRowsBytes;
         mv::impl::vol_apply(c);
     }
-    mv::impl::vol_after(volList.Get(), now, volRows.Get(), mv::kMvvRowsBytes, 3);
+    mv::impl::vol_after(volList.Get(), now, volRows.Get(), mv::kMvvRowsBytes, 3, 0, 0);
     volList->Close();
     ID3D12CommandList* l[] = {volList.Get()};
     g.q->ExecuteCommandLists(1, l);
@@ -673,18 +693,15 @@ void volumes(Gpu& g, int& f) {
     gate("volumes_static", still.readBacks >= 4 && fake.calls == 0,
          "static scene: read-backs " + std::to_string(still.readBacks) + ", proven " + (still.proven ? "yes" : "no") +
              " (" + (still.offWhy ? still.offWhy : "") + "), volume calls " + std::to_string(fake.calls));
-    // 30 moving, one of them our own car's part (moving with the camera): proven, 29 volumes an eye, handed as the
-    // route hands them.
+    // 30 moving, one of them our own car's part (moving with the camera): proven, 30 volumes an eye (our own part one
+    // like any), handed as the route hands them.
     ownSlot = 2;
     for (int k = 0; k < 12; ++k) frame(g, f++, kN, 30);
     const mv::VolumesTestCounts moving = mv::object_volumes_counts_for_tests();
-    gate("volumes_moving", moving.proven && fake.calls > 0 && fake.count == 29 && fake.shapeOk,
+    gate("volumes_moving", moving.proven && fake.calls > 0 && fake.count == 30 && fake.shapeOk,
          "proven " + std::string(moving.proven ? "yes" : "no") + " (" + (moving.offWhy ? moving.offWhy : "") +
              "), calls " + std::to_string(fake.calls) + ", volumes the last call " + std::to_string(fake.count) +
              " of 30 moving, handed right " + (fake.shapeOk ? "yes" : "no: " + fake.why));
-    gate("volumes_own_car", moving.own > 0 && fake.count == 29,
-         "our own car's part seen moving with the camera " + std::to_string(moving.own) +
-             " times, left out (the head's vectors kept): volumes " + std::to_string(fake.count));
     // More than 256 moving parts: 256 a call.
     for (int k = 0; k < 6; ++k) frame(g, f++, kN, 400);
     gate("volumes_most", fake.count == 256 && fake.most == 256,
