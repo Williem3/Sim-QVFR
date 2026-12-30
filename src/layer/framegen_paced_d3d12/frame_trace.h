@@ -193,7 +193,8 @@ void presenter_end_return();
 struct EngineSecond {
     double seconds = 0, gameFps = 0, heldPaceMs = 0, heldBeginMs = 0;
     uint64_t fresh = 0, again = 0;
-    bool twoX = false, on = false;
+    bool twoX = false;
+    const char* framegen = "off";  // on, off, or "off for the session" (asked for, refused: memory, a failure)
     const char* mode = "";
 };
 void engine_second(const EngineSecond& e);

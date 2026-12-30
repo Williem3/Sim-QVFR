@@ -8,6 +8,7 @@
 #include <d3d12.h>
 
 #include <atomic>
+#include <mutex>
 
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/frame_trace.h"
@@ -19,8 +20,9 @@ namespace {
 
 Dispatch next;                                  // the calls below: the engine's or the runtime's
 std::atomic<XrSession> traced{XR_NULL_HANDLE};  // the session traced here
+std::mutex endM;                                // the fence and queue below: xrEndFrame against xrDestroySession
 Microsoft::WRL::ComPtr<ID3D12Fence> endFence;   // (the traced session's)
-ID3D12CommandQueue* endQueue = nullptr;
+Microsoft::WRL::ComPtr<ID3D12CommandQueue> endQueue;  // (a reference of ours: the game may let its own go first)
 std::atomic<uint64_t> endValue{0};
 std::atomic<bool> failed{false};
 
@@ -39,8 +41,11 @@ XrResult XRAPI_CALL create_session_hook(XrInstance instance, const XrSessionCrea
         log_line("framegen paced d3d12: frame trace: off for this session (no fence of its own for the game's frames)");
         return r;
     }
-    endFence = f;
-    endQueue = d12->queue;
+    {
+        std::lock_guard lock(endM);
+        endFence = f;
+        endQueue = d12->queue;
+    }
     endValue = 0;
     failed = false;
     traced = *session;
@@ -57,8 +62,11 @@ XrResult XRAPI_CALL destroy_session_hook(XrSession session) {
     if (was) {
         traced = XR_NULL_HANDLE;
         stop();
-        endFence.Reset();
-        endQueue = nullptr;
+        {
+            std::lock_guard lock(endM);
+            endFence.Reset();
+            endQueue.Reset();
+        }
         set_passed_through(false);
     }
     return next.DestroySession(session);
@@ -91,9 +99,15 @@ XrResult XRAPI_CALL end_frame_hook(XrSession session, const XrFrameEndInfo* info
         end_call();
         // (after the game's own submissions of this frame: its GPU end)
         const uint64_t v = ++endValue;
-        if (endQueue && endFence && SUCCEEDED(endQueue->Signal(endFence.Get(), v))) {
-            end_signal(endFence.Get(), v);
-        } else if (!failed.exchange(true)) {
+        bool signalled = false;
+        {
+            std::lock_guard lock(endM);
+            if (endQueue && endFence && SUCCEEDED(endQueue->Signal(endFence.Get(), v))) {
+                end_signal(endFence.Get(), v);
+                signalled = true;
+            }
+        }
+        if (!signalled && !failed.exchange(true)) {
             log_line("framegen paced d3d12: frame trace: off for this session (the game's queue refused its Signal)");
         }
     }
@@ -117,10 +131,7 @@ void wrap_trace_only(Dispatch& d, const wchar_t* ini) {
     d.EndSession = end_session_hook;
     d.WaitFrame = wait_frame_hook;
     d.BeginFrame = begin_frame_hook;
-    d.EndFrame = end_frame_hook;
-    log_line(
-        "framegen paced d3d12: frame trace: also for a D3D12 session the paced engine doesn't run (a baseline: the "
-        "game's own calls)");
+    d.EndFrame = end_frame_hook;  // (said once a D3D12 session is traced here: nothing for another API's)
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::trace

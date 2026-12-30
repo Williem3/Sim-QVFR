@@ -107,6 +107,9 @@ std::wstring csvPath;
 FILE* csvFile = nullptr;
 uint64_t csvBytes = 0;
 std::vector<std::string> csvRows;    // (under m: taken by the trace's thread)
+Summary csv;                         // the frames finished since the last row (under m)
+uint64_t csvOutside = 0, csvLateEnds = 0, csvElsewhereFirst = 0;
+std::string csvLastState;
 std::vector<IDXGISwapChain*> named;  // the chains said once
 std::thread& thread = *new std::thread;  // (never destroyed: a joinable one at the process's end would abort it)
 std::atomic<bool> quit{false};
@@ -144,12 +147,13 @@ void record_submit(ID3D12CommandQueue* q) {
         if (!open) {
             ++seenOutside;
             ++outsideSecond;
+            ++csvOutside;
             return;
         }
         ++seenGame;
         if (!cur.f.firstSubmit) {
             cur.f.firstSubmit = now;
-            if (!direct) ++elsewhereFirstSecond;
+            if (!direct) ++elsewhereFirstSecond, ++csvElsewhereFirst;
         }
         if (direct && !cur.startValue) {
             signal = true;
@@ -353,7 +357,7 @@ void open_csv() {
     }
     const std::string head = std::string(
                                  "time,state,seconds,game_fps,refreshes_new,refreshes_again,held_in_begin_ms,"
-                                 "held_to_pace_ms,framegen,picture,mode,") +
+                                 "held_to_pace_ms,framegen,picture,mode,state_changed,") +
                              Summary::csv_header() +
                              ",submissions_outside_a_frame,ends_after_next_wait,first_submissions_elsewhere,"
                              "direct_queue_found";
@@ -367,8 +371,35 @@ void open_csv() {
 }
 
 // Under m: the frame's figures; the lines to write after the lock is let go.
+// Under m: one CSV row of the frames finished since the last one, with the engine's second (the same second's: the
+// engine hands it, log_window) or, passed through, none. `changed`: the state isn't the last row's.
+void csv_row(const EngineSecond& e, bool passed) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    const std::string state =
+        passed ? std::string("off,-,-") : std::string(e.framegen) + "," + (e.twoX ? "2x" : "own rate") + "," + e.mode;
+    const bool changed = !csvLastState.empty() && csvLastState != state;
+    csvLastState = state;
+    char head[280];
+    if (passed)
+        std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,passed through,%.2f,%.2f,,,,,%s,%s,", t.wHour, t.wMinute,
+                      t.wSecond, t.wMilliseconds, e.seconds, e.gameFps, state.c_str(), changed ? "changed" : "");
+    else
+        std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,four views,%.2f,%.2f,%llu,%llu,%.3f,%.3f,%s,%s,",
+                      t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, e.seconds, e.gameFps, (unsigned long long)e.fresh,
+                      (unsigned long long)e.again, e.heldBeginMs, e.heldPaceMs, state.c_str(),
+                      changed ? "changed" : "");
+    char counts[96];
+    std::snprintf(counts, sizeof(counts), ",%llu,%llu,%llu,%d", (unsigned long long)csvOutside,
+                  (unsigned long long)csvLateEnds, (unsigned long long)csvElsewhereFirst, directQueue.load() ? 1 : 0);
+    csvRows.push_back(head + csv.csv() + counts);
+    csv = Summary{};
+    csvOutside = csvLateEnds = csvElsewhereFirst = 0;
+}
+
 void finish(Pending& p, std::vector<std::string>& lines) {
     second.add(p.f);
+    csv.add(p.f);
     if (dumpLeft > 0) {
         --dumpLeft;
         lines.push_back("framegen paced d3d12: frame trace dump: " + dump_line(p.n, p.f));
@@ -384,24 +415,13 @@ void finish(Pending& p, std::vector<std::string>& lines) {
                       (unsigned long long)elsewhereFirstSecond,
                       directQueue.load() ? "" : "; the game's direct queue not found (its GPU start not known)");
         lines.push_back("framegen paced d3d12: frame trace, " + second.text() + tail);
-        SYSTEMTIME t;
-        GetLocalTime(&t);
-        char head[240];
-        const double seconds = (double)(now - secondFrom) / 1e9;
-        if (passedThrough)  // (no engine: the game's own frames, nothing of ours in between)
-            std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,passed through,%.2f,%.2f,,,,,off,-,-,", t.wHour,
-                          t.wMinute, t.wSecond, t.wMilliseconds, seconds,
-                          seconds > 0 ? second.frames() / seconds : 0.0);
-        else
-            std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,four views,%.2f,%.2f,%llu,%llu,%.3f,%.3f,%s,%s,%s,",
-                          t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, engine.seconds, engine.gameFps,
-                          (unsigned long long)engine.fresh, (unsigned long long)engine.again, engine.heldBeginMs,
-                          engine.heldPaceMs, engine.on ? "on" : "off", engine.twoX ? "2x" : "own rate", engine.mode);
-        char counts[96];
-        std::snprintf(counts, sizeof(counts), ",%llu,%llu,%llu,%d", (unsigned long long)outsideSecond,
-                      (unsigned long long)lateEndsSecond, (unsigned long long)elsewhereFirstSecond,
-                      directQueue.load() ? 1 : 0);
-        csvRows.push_back(head + second.csv() + counts);
+        if (passedThrough) {  // (no engine: the game's own frames, a row on the trace's own second)
+            const double seconds = (double)(now - secondFrom) / 1e9;
+            EngineSecond none;
+            none.seconds = seconds;
+            none.gameFps = seconds > 0 ? csv.frames() / seconds : 0.0;
+            csv_row(none, true);
+        }
         second = Summary{};
         secondFrom = now;
         outsideSecond = lateEndsSecond = elsewhereFirstSecond = 0;
@@ -492,6 +512,10 @@ void reset_session() {
     frameNo = 0;
     second = Summary{};
     outsideSecond = lateEndsSecond = elsewhereFirstSecond = 0;
+    csv = Summary{};
+    csvOutside = csvLateEnds = csvElsewhereFirst = 0;
+    csvLastState.clear();
+    engine = EngineSecond{};  // (the engine's values afresh each session)
     named.clear();
 }
 
@@ -502,8 +526,8 @@ void set_launch_value(int v) {
     value = v;
     if (v)
         logf(
-            "framegen paced d3d12: frame trace on (framegen_paced_d3d12_frame_trace=%d): the game's submissions and "
-            "the GPU stamps hooked at the session's start%s; a line a second",
+            "framegen paced d3d12: frame trace armed (framegen_paced_d3d12_frame_trace=%d): a D3D12 session's "
+            "submissions and GPU stamps hooked at its start%s; a line a second",
             v,
             v == kWithPresent
                 ? ", DXGI's Present too (2)"
@@ -674,7 +698,7 @@ void end_call() {
     std::lock_guard lock(m);
     if (!begun) return;
     begun->f.endCall = now;
-    if (begun != &cur) ++lateEndsSecond;  // (its window closed before: counted, the end its own frame's)
+    if (begun != &cur) ++lateEndsSecond, ++csvLateEnds;  // (its window closed before: counted, the end its own frame's)
 }
 
 void end_return() {
@@ -709,6 +733,7 @@ void engine_second(const EngineSecond& e) {
     if (!launchValue) return;
     std::lock_guard lock(m);
     engine = e;
+    if (!passedThrough && recording.load()) csv_row(e, false);  // (the engine's second and the trace's frames together)
 }
 
 std::wstring csv_path() {
