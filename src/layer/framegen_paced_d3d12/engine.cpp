@@ -597,12 +597,12 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
     const auto s = std::make_shared<Session>();
     s->device = binding->device;
     s->gameQueue = binding->queue;
-    trace::start(binding->device, binding->queue);
     s->plannedBytes = plan_bytes(plan);
     if (!s->ours.open(binding->device, why) || !s->gameFence.open(binding->device)) {
         if (!why) why = "the game queue's fence could not be made";
         return false;
     }
+    trace::start(binding->device, binding->queue, s->ours.get());
     XrGraphicsBindingD3D12KHR ours = *binding;
     ours.queue = s->ours.get();
     XrSessionCreateInfo ci = *info;
@@ -920,6 +920,9 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     if (!s || !info) return XR_ERROR_HANDLE_INVALID;
     if (s->lost) return XR_ERROR_SESSION_LOST;
     trace::end_call();
+    struct Ended {  // (every return of the call)
+        ~Ended() { trace::end_return(); }
+    } ended;
     const FramePtr f = std::make_shared<Frame>();
     f->pictureBroken = s->pictureBrokenShared;
     bool whole = f->kept.copy(*info);

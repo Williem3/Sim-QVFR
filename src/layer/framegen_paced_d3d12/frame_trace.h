@@ -18,8 +18,12 @@ namespace simqvfr::layer::framegen_paced_d3d12::trace {
 struct FrameRecord {
     int64_t waitCall = 0, waitReturn = 0;     // our xrWaitFrame for this frame (the pacer's thread)
     int64_t beginCall = 0, beginReturn = 0;   // its xrBeginFrame
-    int64_t firstSubmit = 0, lastSubmit = 0;  // its ExecuteCommandLists on its queue between begin and end (0 none)
-    int submits = 0;
+    // Its ExecuteCommandLists from our xrWaitFrame's return to the pacer's next call, any thread, any queue but ours
+    // (0 none); `elsewhere` of them not on the binding's queue
+    int64_t firstSubmit = 0, lastSubmit = 0;
+    int submits = 0, elsewhere = 0;
+    int inFlight =
+        -1;  // its frames ended before whose GPU end its queue hadn't passed at its xrBeginFrame (-1 not known)
     int64_t endCall = 0;                    // its xrEndFrame
     int64_t gpuStart = 0, gpuEnd = 0;       // its queue reached the first submission; passed the frame's end
     int64_t nextWaitCall = 0;               // the pacer's next xrWaitFrame call
@@ -41,8 +45,9 @@ struct Segments {
     double gpuAfterEnd = -1;     // its xrEndFrame call to its queue passing the frame's end
     double gpu = -1;             // its queue from the first submission reached to the frame's end passed
     double prevGpuToBegin = -1;  // the frame before's GPU end to this xrBeginFrame call (small: a CPU after its GPU)
-    double inSlot = -1;          // its xrBeginFrame call after our presenter's last xrEndFrame return
-    double presentBlocked = -1;  // its desktop Present, in to out
+    double inSlot =
+        -1;  // its xrBeginFrame call after our presenter's last xrEndFrame return    double presentBlocked = -1;  // its desktop Present, in to out
+    double inFlight = -1;  // its frames in flight at its xrBeginFrame
 };
 
 inline double ms_between(int64_t from, int64_t to) {
@@ -61,6 +66,7 @@ inline Segments segments_of(const FrameRecord& f) {
     s.prevGpuToBegin = f.prevGpuEnd > 0 && f.beginCall > 0 ? (double)(f.beginCall - f.prevGpuEnd) / 1e6 : -1;
     s.inSlot = ms_between(f.presenterEnd, f.beginCall);
     s.presentBlocked = ms_between(f.presentIn, f.presentOut);
+    s.inFlight = f.inFlight;
     return s;
 }
 
@@ -70,8 +76,11 @@ class Summary {
     void add(const FrameRecord& f) {
         const Segments s = segments_of(f);
         ++frames_;
-        const double v[kCount] = {s.waitToBegin, s.beginToSubmit, s.submitToEnd,    s.endToWait, s.queueLag,
-                                  s.gpuAfterEnd, s.gpu,           s.prevGpuToBegin, s.inSlot,    s.presentBlocked};
+        const double v[kCount] = {s.waitToBegin, s.beginToSubmit,  s.submitToEnd, s.endToWait,
+                                  s.queueLag,    s.gpuAfterEnd,    s.gpu,         s.prevGpuToBegin,
+                                  s.inSlot,      s.presentBlocked, s.inFlight};
+        if (f.inFlight >= 0) ++inFlightOf_[std::min(f.inFlight, 3)];
+        elsewhere_ += f.elsewhere;
         for (int i = 0; i < kCount; ++i)
             if (v[i] >= 0 || (i == kPrevGpu && f.prevGpuEnd > 0)) sum_[i] += v[i], ++n_[i];
         presents_ += f.presents;
@@ -89,17 +98,22 @@ class Summary {
         };
         char sync[24] = "no Present";
         if (presents_) std::snprintf(sync, sizeof(sync), "%d calls, sync %d", presents_, sync_);
+        char flight[80];
+        std::snprintf(flight, sizeof(flight), "%s (0: %d, 1: %d, 2: %d, 3 or more: %d)", ms(10).c_str(), inFlightOf_[0],
+                      inFlightOf_[1], inFlightOf_[2], inFlightOf_[3]);
         return std::to_string(frames_) + " frames: wait return to begin call " + ms(0) + " ms, begin to first submit " +
                ms(1) + ", last submit to end " + ms(2) + ", end to next wait " + ms(3) +
                "; the game's GPU: its queue " + ms(4) + " after its first submit, done " + ms(5) +
                " after the end call (" + ms(6) + " busy), the frame before's GPU done to this begin " + ms(7) +
                "; this begin " + ms(8) + " after our xrEndFrame return; its Present " + ms(9) + " ms blocked (" + sync +
-               ")";
+               "); its frames in flight at its begin " + flight + "; submissions not on the binding's queue " +
+               std::to_string(elsewhere_);
     }
-    static constexpr int kCount = 10, kPrevGpu = 7;
+    static constexpr int kCount = 11, kPrevGpu = 7;
 
   private:
-    int frames_ = 0, presents_ = 0, sync_ = -1;
+    int frames_ = 0, presents_ = 0, sync_ = -1, elsewhere_ = 0;
+    int inFlightOf_[4] = {};
     double sum_[kCount] = {};
     int n_[kCount] = {};
 };
@@ -116,12 +130,12 @@ inline std::string dump_line(uint64_t n, const FrameRecord& f) {
     char head[128];
     std::snprintf(head, sizeof(head), "frame %llu (threads wait %u, render %u, present %u): ", (unsigned long long)n,
                   f.waitThread, f.renderThread, f.presentThread);
-    return std::string(head) + "begin " + t(f.beginCall) + "/" + t(f.beginReturn) + ", submits " +
-           std::to_string(f.submits) + " " + t(f.firstSubmit) + ".." + t(f.lastSubmit) + ", end " + t(f.endCall) +
-           ", gpu " + t(f.gpuStart) + ".." + t(f.gpuEnd) + ", frame before's gpu end " + t(f.prevGpuEnd) +
-           ", present " + t(f.presentIn) + ".." + t(f.presentOut) + " (sync " + std::to_string(f.syncInterval) +
-           ", flags " + std::to_string(f.presentFlags) + "), next wait " + t(f.nextWaitCall) + ", our end " +
-           t(f.presenterEnd);
+    return std::string(head) + "begin " + t(f.beginCall) + "/" + t(f.beginReturn) + " (in flight " +
+           std::to_string(f.inFlight) + "), submits " + std::to_string(f.submits) + " (" + std::to_string(f.elsewhere) +
+           " elsewhere) " + t(f.firstSubmit) + ".." + t(f.lastSubmit) + ", end " + t(f.endCall) + ", gpu " +
+           t(f.gpuStart) + ".." + t(f.gpuEnd) + ", frame before's gpu end " + t(f.prevGpuEnd) + ", present " +
+           t(f.presentIn) + ".." + t(f.presentOut) + " (sync " + std::to_string(f.syncInterval) + ", flags " +
+           std::to_string(f.presentFlags) + "), next wait " + t(f.nextWaitCall) + ", our end " + t(f.presenterEnd);
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::trace
@@ -136,7 +150,7 @@ namespace simqvfr::layer::framegen_paced_d3d12::trace {
 // Present1) are installed only when it is not 0 at the start; at 0 nothing of the trace runs.
 void set_launch_value(int value);
 // The session's device and the game's queue (the binding's): the hooks, its fence and its thread, if the launch asked.
-void start(ID3D12Device* device, ID3D12CommandQueue* gameQueue);
+void start(ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12CommandQueue* ourQueue);
 void stop();  // the session's end: its thread ends, the hooks stay (they pass everything through)
 // The key's value now (live): 0 records nothing; a new value other than 0 dumps the next 64 frames, one line each.
 void live(int value);
@@ -147,6 +161,7 @@ void wait_return();
 void begin_call();
 void begin_return();
 void end_call();
+void end_return();  // (the engine's own submissions on the game's queue in between are counted apart)
 void end_signal(ID3D12Fence* fence, uint64_t value);  // the frame's end Signal on the game's queue
 void presenter_end_return();
 
