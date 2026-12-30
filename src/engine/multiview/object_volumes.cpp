@@ -120,6 +120,11 @@ struct Vol {
     } sec;
     const char* offWhy = "not proven yet: the session's read-backs haven't shown the block's layout and prevWorld";
     const char* saidWhy = nullptr;
+    ULONGLONG saidAt = 0;
+    bool upSaid = false;
+    LONGLONG frameAt = 0;  // (the last frame's QPC time; the smoothed frame time; the move limit last said)
+    float frameS = 0, moveSaid = 0;
+    uint32_t secMask = 0xffffffffu;  // (the second's line without the log key: its counts that weren't zero)
     VolumesTestCounts counts;
     std::vector<SqvfrVectorsVolume> volumes;
 };
@@ -127,8 +132,10 @@ Vol vol;
 
 void say_off(const char* why) {
     vol.offWhy = why;
-    if (vol.saidWhy == why) return;
-    vol.saidWhy = why;
+    if (vol.saidWhy == why) return;  // (each reason once while it stays; a new one at most once a second)
+    const ULONGLONG ms = GetTickCount64();
+    if (vol.saidAt && ms - vol.saidAt < 1000) return;
+    vol.saidWhy = why, vol.saidAt = ms;
     logf("d3d12 multiview: object motion: volumes kept off: %s (the camera's vectors as they are)", why);
 }
 
