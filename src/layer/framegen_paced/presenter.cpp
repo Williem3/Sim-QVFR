@@ -300,8 +300,13 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     }
     // A whole multiple of the period only with the runtime's word for it, asked with no lock held.
     if (lasting) {
+        PFN_xrGetDisplayRefreshRateFB rate = nullptr;  // (as set now: the presenter's copy of the calls is older)
+        {
+            std::lock_guard lock(g.m);
+            rate = g.api.displayRate;
+        }
         float hz = 0;
-        if (api.displayRate && XR_FAILED(api.displayRate(s.h, &hz))) hz = 0;
+        if (rate && XR_FAILED(rate(s.h, &hz))) hz = 0;
         std::lock_guard lock(g.m);
         if (int64_t shift = 0; refresh_changed(s, state.predictedDisplayTime, lasting, hz, shift)) {
             slot = s.pace.now().index;
