@@ -1489,6 +1489,12 @@ typedef struct SqvfrVectorsView {
     float flowThresholdPx;
     float flowNearM;
     float flowFarM;
+    /* Appended to ABI 1 (2026-12-30): the D3D12 states (D3D12_RESOURCE_STATES, `api` = 1) of `volumeBuffer` and
+     * `volumeBufferBefore` (each an ID3D12Resource* buffer there), which the core copies from on the call's list and
+     * leaves in the state handed. 0 (or a size that doesn't reach them): D3D12_RESOURCE_STATE_COMMON. Ignored by
+     * D3D11. */
+    int32_t volumeBufferState;
+    int32_t volumeBufferBeforeState;
 } SqvfrVectorsView;
 
 /* What vectors_make made (an out struct: its `size` set by the mod). `motion` an ID3D11ShaderResourceView* of the

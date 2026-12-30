@@ -44,7 +44,9 @@ static_assert(offsetof(SqvfrVectorsView, volumeCount) == 904 && offsetof(SqvfrVe
                   offsetof(SqvfrVectorsView, flowFlags) == 1000 &&
                   offsetof(SqvfrVectorsView, flowThresholdPx) == 1004 &&
                   offsetof(SqvfrVectorsView, flowNearM) == 1008 &&
-                  offsetof(SqvfrVectorsView, flowFarM) == 1012 && sizeof(SqvfrVectorsView) == 1016,
+                  offsetof(SqvfrVectorsView, flowFarM) == 1012 &&
+                  offsetof(SqvfrVectorsView, volumeBufferState) == 1016 &&
+                  offsetof(SqvfrVectorsView, volumeBufferBeforeState) == 1020 && sizeof(SqvfrVectorsView) == 1024,
               "SqvfrVectorsView's volume and D3D12 flow fields");
 static_assert(offsetof(SqvfrVectorsOut, depthTexture) == 88 && offsetof(SqvfrVectorsOut, volumesTaken) == 96 &&
                   offsetof(SqvfrVectorsOut, volumesSkipped) == 100 &&
