@@ -193,8 +193,14 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     }
     Slot& slot = s.slots[view][purpose];
     char why[256];
-    if (in.api == 1)
-        return d3d12_vectors::make(mod, contextPtr, in, out);
+    if (in.api == 1) {  // (the frame and pose sample for the moving volumes' frame before)
+        unsigned long long serial = 0;
+        {
+            std::lock_guard poses(s.poseMutex);
+            serial = s.poseSerial;
+        }
+        return d3d12_vectors::make(mod, contextPtr, in, out, s.frames.load(std::memory_order_relaxed), serial);
+    }
     if (in.api != 0) {
         std::snprintf(why, sizeof(why), "api %d isn't offered (0 D3D11 or 1 D3D12 only)", in.api);
         refuse(mod, view, purpose, &slot, why);
@@ -911,24 +917,7 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     // The volumes' form, said at the first call that hands them and at each change of how they are handed (the counts
     // are in the line, not in what is compared: a count that changes every frame says nothing new).
     if (in.volumeCount) {
-        char form[320];
-        if (vi.numbers)
-            std::snprintf(form, sizeof(form), "matrices as numbers");
-        else if (vi.buffer)
-            std::snprintf(form, sizeof(form), "matrices in a GPU buffer (from byte %u, every %u bytes%s)", vi.offset,
-                          vi.stride, vi.columnMajor ? ", column-major" : "");
-        else
-            std::snprintf(form, sizeof(form), "no matrices taken");
-        std::string key = form;
-        char limit[64], rest[240];
-        if (vi.maxMove > 0)
-            std::snprintf(limit, sizeof(limit), "%.3g units", vi.maxMove);
-        else
-            std::snprintf(limit, sizeof(limit), "%.0f times each volume's size", double(kDefaultMoveRadii));
-        std::snprintf(rest, sizeof(rest), "; the frame before's %s; paired %s; at most %s a frame",
-                      vi.beforeHanded ? "handed over" : "the core's copy (this view and purpose's last call)",
-                      vi.nearest && !vi.beforeHanded ? "by nearest within a group (one to one)" : "by index", limit);
-        key += rest;
+        const std::string key = volume_form_key(vi, vi.buffer != nullptr);
         slot.volProbeForm = key;
         if (key != slot.volForm) {
             slot.volForm = key;

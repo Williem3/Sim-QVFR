@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "engine/vectors_math.h"
+#include "engine/vectors_service/shaders.h"
 #include "engine/vectors_service.h"
 #include "engine/vectors_volumes.h"
 
@@ -42,16 +43,6 @@ static_assert(sizeof(GpuConstants) % 16 == 0, "a constant buffer is whole float4
 // The most of a camera buffer the core copies a call (up to 8 views and purposes a frame: 128 KB at most).
 constexpr unsigned kCameraBufferMax = 16384;
 
-struct VolConstants {
-    float headRel[16], headInv[16], post[16], postBefore[16];
-    float vHi[16], vLo[16], vbHi[16], vbLo[16], pNow[16], pBefore[16];
-    float js[4], origin[4], head[4], boxMin[4], boxMax[4];
-    float cam[4], camFlags[4];
-    float counts[4], nowLayout[4], beforeLayout[4];
-};
-static_assert(sizeof(VolConstants) == 800, "the volume shader's constants as HLSL packs them");
-constexpr unsigned kMaxVolumes = SQVFR_VECTORS_MAX_VOLUMES;
-constexpr unsigned kPrepWidth = kMaxVolumes + 1, kPrepHeight = 14;
 // The tests hold the GPU shaders' compile back to see a call refused before it is done (gpu_shaders_hold).
 extern std::atomic<bool> holdCompile;
 
@@ -239,20 +230,9 @@ struct State {
     CallCost cost;
 };
 
-// A call's volume input as the CPU checks it. Nothing here fails the call: what is wrong skips volumes (said).
-struct VolumeInput {
-    bool active = false;
-    unsigned handed = 0, skipped = 0, taken = 0, matrixCount = 0;
-    int maxDepth = 0;                   // the deepest parent chain taken
-    std::vector<VolumeRecord> records;  // the first min(handed, 256), ok or not (the index is the pairing's)
-    bool numbers = false, beforeHanded = false, nearest = false;
-    float maxMove = 0;  // units a frame; 0: kDefaultMoveRadii times each volume's radius
+// A call's volume input as the CPU checks it (vectors_volumes.h), with the D3D11 buffers it copies from.
+struct VolumeInput : VolumeInputBase {
     ComPtr<ID3D11Buffer> buffer, bufferBefore;
-    unsigned region = 0, offset = 0, stride = 0;  // bytes of the buffers copied, from `offset`
-    bool columnMajor = false;
-    std::vector<float> now, before;  // numbers as the shader takes them (hi rows then lo rows, 8 float4 a matrix)
-    uint64_t sig = 0;
-    std::vector<std::pair<std::string, std::string>> issues;  // (key, line)
 };
 
 const char* purpose_text(int purpose);

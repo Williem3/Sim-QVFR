@@ -6,8 +6,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "../mod_api/mod.hpp"
 #include "../mod_api/mod_api.h"
 
 namespace simqvfr::vectors {
@@ -297,5 +302,266 @@ constexpr float kDefaultMoveRadii = 10.0f;
 constexpr unsigned kVolumeBufferMax = 1u << 20;
 constexpr unsigned kVolumeElementMax = 4096;
 constexpr unsigned kVolumeElementMin = 40;  // (up to `extents`: an element without `axis` is a box or ellipsoid)
+constexpr unsigned kMaxVolumeSlots = SQVFR_VECTORS_MAX_VOLUMES;
+// The most matrices a call takes (several volumes may share one; more than this: the volumes naming them skipped).
+constexpr unsigned kMaxMatrices = 1024;
+
+inline void matrix_floats(const double* m, float* out) {  // 4x4 as 8 float4: hi rows, then lo rows
+    for (int i = 0; i < 16; ++i) split(m[i], out[i], out[16 + i]);
+}
+
+// A call's volume input as the CPU checks it, whatever the API (D3D11's and D3D12's add the buffers they hold). Nothing
+// here fails the call: what is wrong skips volumes (said).
+struct VolumeInputBase {
+    bool active = false;
+    unsigned handed = 0, skipped = 0, taken = 0, matrixCount = 0;
+    int maxDepth = 0;                   // the deepest parent chain taken
+    std::vector<VolumeRecord> records;  // the first min(handed, 256), ok or not (the index is the pairing's)
+    bool numbers = false, beforeHanded = false, nearest = false;
+    float maxMove = 0;                            // units a frame; 0: kDefaultMoveRadii times each volume's radius
+    unsigned region = 0, offset = 0, stride = 0;  // bytes of the buffers copied, from `offset`
+    bool columnMajor = false;
+    std::vector<float> now, before;  // numbers as the shader takes them (hi rows then lo rows, 8 float4 a matrix)
+    uint64_t sig = 0;
+    std::vector<std::pair<std::string, std::string>> issues;  // (key, line)
+};
+
+// `in`'s volumes checked into `v`. `check(p, before, count, region, key, iface)` checks a matrix buffer (`before`:
+// volumeBufferBefore) for `count` matrices: "" when it can be copied (`region` its bytes, `iface` the pointer the
+// input's signature names), else the reason (`key` it without its numbers).
+template <class Check>
+void volume_input_common(const SqvfrVectorsView& in, VolumeInputBase& v, Check&& check) {
+    char why[320];
+    v.handed = in.volumeCount;
+    if (in.volumeReserved) {  // (the core reads past it only when it means something; ignored)
+        char text[96];
+        std::snprintf(text, sizeof(text), "volumeReserved is %u, not 0: ignored", in.volumeReserved);
+        v.issues.emplace_back("reserved", text);
+    }
+    if (!in.volumeCount) return;
+    const auto none = [&](const std::string& key, const std::string& reason) {
+        v.issues.emplace_back(key, reason);
+        v.skipped = v.handed, v.taken = 0, v.records.clear();
+    };
+    if (!in.volumes) {
+        std::snprintf(why, sizeof(why), "volumeCount %u but no volumes array: none taken", in.volumeCount);
+        return none("no array", why);
+    }
+    const uint32_t element = in.volumes->size;
+    if (element < kVolumeElementMin || element > kVolumeElementMax) {
+        std::snprintf(why, sizeof(why),
+                      "the first volume's size %u (the array's stride) is outside %u to %u bytes: none taken", element,
+                      kVolumeElementMin, kVolumeElementMax);
+        return none("element size", why);
+    }
+    const unsigned n = (std::min)(in.volumeCount, kMaxVolumeSlots);
+    if (in.volumeCount > kMaxVolumeSlots) {
+        std::snprintf(why, sizeof(why), "volumeCount %u is over the %u the core takes: the first %u taken",
+                      in.volumeCount, kMaxVolumeSlots, kMaxVolumeSlots);
+        v.issues.emplace_back("over the count", why);
+        v.skipped += in.volumeCount - kMaxVolumeSlots;
+    }
+    if (in.volumeFlags & ~1u) v.issues.emplace_back("unknown flag", "a volume flag the core doesn't know (ignored)");
+    v.nearest = (in.volumeFlags & SQVFR_VECTORS_VOLUMES_PAIR_NEAREST) != 0;
+    if (in.volumeMaxMove > 0 && std::isfinite(in.volumeMaxMove))
+        v.maxMove = in.volumeMaxMove;
+    else if (in.volumeMaxMove != 0)
+        v.issues.emplace_back("max move",
+                              "volumeMaxMove below 0 or not finite: the default (10 times each volume's size) taken");
+    const unsigned asked = in.volumeMatrixCount ? in.volumeMatrixCount : in.volumeCount;
+    v.matrixCount = (std::min)(asked, kMaxMatrices);
+    if (asked > kMaxMatrices) {
+        std::snprintf(why, sizeof(why),
+                      "%u matrices are over the %u the core takes: the volumes naming the others skipped", asked,
+                      kMaxMatrices);
+        v.issues.emplace_back("over the matrices", why);
+    }
+    v.records.resize(n);
+    std::vector<uint32_t> parents(n);
+    for (unsigned i = 0; i < n; ++i) {
+        const SqvfrVectorsVolume sv = sqvfr::read_sized(sqvfr::sized_at(in.volumes, i));
+        v.records[i] = volume_record(sv);
+        parents[i] = sv.parent;
+        if (v.records[i].ok) resolve_matrix(sv, i, v.matrixCount, v.records[i]);
+    }
+    v.maxDepth = resolve_parents(v.records.data(), parents.data(), n);
+    for (const VolumeRecord& r : v.records)
+        if (!r.ok) {
+            std::snprintf(why, sizeof(why), "a volume skipped: %s", r.why);
+            v.issues.emplace_back(r.why, why);
+        }
+    const auto skipMatrix = [&](unsigned m, const char* reason) {  // every volume naming matrix m
+        for (VolumeRecord& r : v.records)
+            if (r.ok && r.matrix == m) {
+                r.ok = false, r.why = reason;
+                v.issues.emplace_back(reason, std::string("a volume skipped: ") + reason);
+            }
+    };
+    void* pointers[2] = {nullptr, nullptr};
+    if (in.volumeMatrices) {
+        v.numbers = true;
+        v.beforeHanded = in.volumeMatricesBefore != nullptr;
+        v.now.assign(static_cast<size_t>(v.matrixCount) * 32, 0.0f);
+        if (v.beforeHanded) v.before.assign(static_cast<size_t>(v.matrixCount) * 32, 0.0f);
+        for (unsigned m = 0; m < v.matrixCount; ++m) {
+            const double* a = in.volumeMatrices + static_cast<size_t>(m) * 16;
+            if (finite_matrix(a))
+                matrix_floats(a, &v.now[static_cast<size_t>(m) * 32]);
+            else
+                skipMatrix(m, "a world matrix that isn't finite");
+            if (v.beforeHanded) {  // one not finite: no frame before for it (left zero)
+                const double* b = in.volumeMatricesBefore + static_cast<size_t>(m) * 16;
+                if (finite_matrix(b)) matrix_floats(b, &v.before[static_cast<size_t>(m) * 32]);
+            }
+        }
+    } else if (in.volumeBuffer) {
+        if (in.volumeLayout & ~1u) return none("layout bit", "a volume layout bit the core doesn't know: none taken");
+        std::string key;
+        std::string problem = check(in.volumeBuffer, false, v.matrixCount, v.region, key, pointers[0]);
+        if (!problem.empty()) return none(key, problem + ": none taken");
+        v.offset = in.volumeOffset, v.stride = in.volumeStride;
+        v.columnMajor = (in.volumeLayout & SQVFR_VECTORS_CAMERA_COLUMN_MAJOR) != 0;
+        if (in.volumeBufferBefore) {
+            unsigned regionBefore = 0;
+            problem = check(in.volumeBufferBefore, true, v.matrixCount, regionBefore, key, pointers[1]);
+            if (problem.empty())
+                v.beforeHanded = true;
+            else
+                v.issues.emplace_back(key, problem + ": the core's own copy used instead"), pointers[1] = nullptr;
+        }
+    } else {
+        return none("no matrices",
+                    "volumes without world matrices (neither volumeMatrices nor volumeBuffer): none taken");
+    }
+    for (const VolumeRecord& r : v.records) r.ok ? ++v.taken : ++v.skipped;
+    v.active = v.taken > 0;
+    // What decides whether another call in the frame hands the same input.
+    uint64_t h = fnv(&in.volumeCount, sizeof(in.volumeCount));
+    h = fnv(&v.matrixCount, sizeof(v.matrixCount), h);
+    h = fnv(&in.volumeFlags, sizeof(in.volumeFlags), h);
+    h = fnv(&v.maxMove, sizeof(v.maxMove), h);
+    h = fnv(&in.volumeLayout, sizeof(in.volumeLayout), h);
+    h = fnv(&in.volumeOffset, sizeof(in.volumeOffset), h);
+    h = fnv(&in.volumeStride, sizeof(in.volumeStride), h);
+    h = fnv(pointers, sizeof(pointers), h);
+    for (const VolumeRecord& r : v.records) {
+        h = fnv(&r.ok, sizeof(r.ok), h), h = fnv(&r.matrix, sizeof(r.matrix), h),
+        h = fnv(&r.parent, sizeof(r.parent), h);
+        h = fnv(&r.shape, sizeof(r.shape), h), h = fnv(&r.group, sizeof(r.group), h);
+        h = fnv(&r.flags, sizeof(r.flags), h);
+        h = fnv(r.centre, sizeof(r.centre), h), h = fnv(r.extents, sizeof(r.extents), h);
+        h = fnv(r.axis, sizeof(r.axis), h);
+    }
+    if (!v.now.empty()) h = fnv(v.now.data(), v.now.size() * sizeof(float), h);
+    if (!v.before.empty()) h = fnv(v.before.data(), v.before.size() * sizeof(float), h) ^ 1;
+    v.sig = h;
+}
+
+// The shapes as the shaders take them: per volume (shape, group low 16, group high 16, ok), (centre, object volume),
+// (extents, 1 wins over the head box), (axis, its matrix's index), (its parent's index or -1, its depth, 0, 0).
+inline void shape_floats(const std::vector<VolumeRecord>& records, std::vector<float>& out) {
+    out.assign(records.size() * 20, 0.0f);
+    for (size_t i = 0; i < records.size(); ++i) {
+        const VolumeRecord& r = records[i];
+        float* f = &out[i * 20];
+        f[0] = static_cast<float>(r.shape), f[1] = static_cast<float>(r.group & 0xffffu);
+        f[2] = static_cast<float>(r.group >> 16), f[3] = r.ok ? 1.0f : 0.0f;
+        f[4] = r.centre[0], f[5] = r.centre[1], f[6] = r.centre[2], f[7] = static_cast<float>(r.objectVolume);
+        f[8] = r.extents[0], f[9] = r.extents[1], f[10] = r.extents[2];
+        f[11] = (r.flags & SQVFR_VOLUME_OVER_HEAD_BOX) ? 1.0f : 0.0f;
+        f[12] = r.axis[0], f[13] = r.axis[1], f[14] = r.axis[2], f[15] = static_cast<float>(r.matrix);
+        f[16] = static_cast<float>(r.parent), f[17] = static_cast<float>(r.depth);
+    }
+}
+
+// How a call's volumes were handed, for the form line ("vectors: ...: volumes: N handed, ...; <this>"): said at the
+// first call that hands them and at each change (the counts aren't in it).
+inline std::string volume_form_key(const VolumeInputBase& vi, bool buffer) {
+    char form[320];
+    if (vi.numbers)
+        std::snprintf(form, sizeof(form), "matrices as numbers");
+    else if (buffer)
+        std::snprintf(form, sizeof(form), "matrices in a GPU buffer (from byte %u, every %u bytes%s)", vi.offset,
+                      vi.stride, vi.columnMajor ? ", column-major" : "");
+    else
+        std::snprintf(form, sizeof(form), "no matrices taken");
+    std::string key = form;
+    char limit[64], rest[240];
+    if (vi.maxMove > 0)
+        std::snprintf(limit, sizeof(limit), "%.3g units", vi.maxMove);
+    else
+        std::snprintf(limit, sizeof(limit), "%.0f times each volume's size", double(kDefaultMoveRadii));
+    std::snprintf(rest, sizeof(rest), "; the frame before's %s; paired %s; at most %s a frame",
+                  vi.beforeHanded ? "handed over" : "the core's copy (this view and purpose's last call)",
+                  vi.nearest && !vi.beforeHanded ? "by nearest within a group (one to one)" : "by index", limit);
+    key += rest;
+    return key;
+}
+
+// The late probe's read-back (the pairing row and a view's validity row, 256 texels x 4 floats each) counted.
+struct LateCounts {
+    int paired = 0, jumped = 0, unpaired = 0, noInverse = 0, general = 0, throughParent = 0;
+};
+inline LateCounts late_counts(const float* pairing, const float* info, unsigned count,
+                              const std::vector<char>& parent) {
+    LateCounts c;
+    for (unsigned i = 0; i < count; ++i) {
+        const float why = pairing[i * 4 + 2], valid = info[i * 4];
+        if (why == 3 || (why == 0 && valid < -0.5f))
+            ++c.noInverse;
+        else if (why == 0 && valid > 0.5f)
+            ++c.paired, c.general += valid > 1.5f ? 1 : 0, c.throughParent += i < parent.size() && parent[i] ? 1 : 0;
+        else if (why == 2)
+            ++c.jumped;
+        else if (why == 1 || why == 5 || why == 7)
+            ++c.unpaired;
+    }
+    return c;
+}
+// What the late probe's line compares (a change logs again).
+inline std::string late_key(const std::string& form, const LateCounts& c) {
+    return form + (c.noInverse ? "; some can't be used" : "") + (c.paired ? "; paired" : "") +
+           (c.general ? "; general" : "") + (c.throughParent ? "; parents" : "");
+}
+// The late probe's line after its counts: the first 8 volumes each, and the move limit.
+inline std::string late_details(const float* pairing, const float* info, unsigned count, const uint32_t (&groups)[8],
+                                float maxMove, std::string& limitText) {
+    std::string each;
+    for (unsigned i = 0; i < count && i < 8; ++i) {
+        const float* p = &pairing[i * 4];
+        const float* f = &info[i * 4];
+        const double scale = std::cbrt(std::fabs(double(p[3])));
+        char one[240];
+        if (p[2] == 4) {
+            std::snprintf(one, sizeof(one), "; #%u skipped at the call", i);
+        } else if (p[2] == 3 || f[0] < -0.5f) {
+            std::snprintf(one, sizeof(one),
+                          "; #%u (group %u): its world matrix can't be inverted or isn't affine, or the camera can't "
+                          "be inverted (world matrix scale %.3g: "
+                          "all zero? a wrong offset, stride or layout?)",
+                          i, groups[i], scale);
+        } else {
+            char world[64] = "no frame before", camera[48] = "";
+            if (p[2] != 1 && p[2] != 5 && p[2] != 7)
+                std::snprintf(world, sizeof(world), "%.3f units a frame against the world", p[1]);
+            if (f[3] >= 0) std::snprintf(camera, sizeof(camera), ", %.3f against the camera", f[3]);
+            std::snprintf(one, sizeof(one), "; #%u (group %u): %.1f units away, %s%s, world matrix scale %.3f%s%s", i,
+                          groups[i], f[2], world, camera, scale,
+                          f[0] > 1.5f ? ", through a view that isn't affine (inverted whole)" : "",
+                          p[2] == 2   ? " (moved further than allowed: no frame before)"
+                          : p[2] == 5 ? " (no one-to-one pair)"
+                          : p[2] == 7 ? " (its parent has no pair)"
+                                      : "");
+        }
+        each += one;
+    }
+    char limit[64];
+    if (maxMove > 0)
+        std::snprintf(limit, sizeof(limit), "%.3g units", maxMove);
+    else
+        std::snprintf(limit, sizeof(limit), "%.0f times its size", double(kDefaultMoveRadii));
+    limitText = limit;
+    return each;
+}
 
 }  // namespace simqvfr::vectors

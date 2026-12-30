@@ -1443,7 +1443,8 @@ typedef struct SqvfrVectorsView {
      * of them; 0: volumeCount), either as numbers or on the GPU:
      *  - `volumeMatrices`: 16 doubles per matrix, this frame's; `volumeMatricesBefore` the frame before's, by the same
      *    index (null: the core's own copy, below). With `volumeMatrices` set the buffers aren't read.
-     *  - `volumeBuffer`: an ID3D11Buffer* (not structured) holding this frame's matrices as 4x4 floats, matrix i at
+     *  - `volumeBuffer`: an ID3D11Buffer* (not structured; with `api` 1 an ID3D12Resource* buffer resting in
+     *    `volumeBufferState`, appended 2026-12-30) holding this frame's matrices as 4x4 floats, matrix i at
      *    byte volumeOffset + i x volumeStride (multiples of 16; the stride at least 64), `volumeLayout`
      *    SQVFR_VECTORS_CAMERA_COLUMN_MAJOR when stored transposed (other bits: the buffer refused). The core copies
      *    that range on the GPU (at most 1 MB: copy just the matrices into a compact buffer of your own when the
