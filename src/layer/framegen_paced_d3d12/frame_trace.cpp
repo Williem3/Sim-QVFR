@@ -36,6 +36,10 @@ using Microsoft::WRL::ComPtr;
 
 constexpr size_t kSlotPresent = 8, kSlotPresent1 = 22;  // IDXGISwapChain::Present, IDXGISwapChain1::Present1
 constexpr int kDumpFrames = 64;
+// The key's values: 0 off; 1 (or any other) every part but DXGI's Present; 2 at the launch with it (its hook is made
+// only then: no window or swapchain of ours otherwise). Live: 0 records nothing; a change to any other value dumps the
+// next 64 frames (1 -> 3, 3 -> 1, ...); it never installs a hook the launch didn't.
+constexpr int kWithPresent = 2;
 constexpr int64_t kStampLimitNs = 500'000'000;  // a frame whose GPU stamps don't come: summed without them
 
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
@@ -306,9 +310,12 @@ void set_launch_value(int v) {
     value = v;
     if (v)
         logf(
-            "framegen paced d3d12: frame trace on (framegen_paced_d3d12_frame_trace=%d): the game queue's "
-            "submissions, DXGI's Present and the GPU stamps are hooked at the session's start; a line a second",
-            v);
+            "framegen paced d3d12: frame trace on (framegen_paced_d3d12_frame_trace=%d): the game's submissions and "
+            "the GPU stamps hooked at the session's start%s; a line a second",
+            v,
+            v == kWithPresent
+                ? ", DXGI's Present too (2)"
+                : "; DXGI's Present not hooked (only framegen_paced_d3d12_frame_trace=2 at the launch adds it)");
 }
 
 void start(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12CommandQueue* ours) {
@@ -336,7 +343,10 @@ void start(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12CommandQueue* 
             vtable_hook(*reinterpret_cast<void***>(probe.Get()), simqvfr_slot_ExecuteCommandLists(), &execute_hook_real,
                         &executeOriginalReal);
     }
-    const char* presentWhy = why ? "not tried" : hook_present(device);
+    const char* presentWhy = why ? "not tried"
+                             : launchValue != kWithPresent
+                                 ? "not hooked (framegen_paced_d3d12_frame_trace=2 at the launch)"
+                                 : hook_present(device);
     if (why) {
         logf("framegen paced d3d12: frame trace: off for this session (%s)", why);
         return;
@@ -375,8 +385,11 @@ void live(int v) {
         std::lock_guard lock(m);
         dumpLeft = v ? kDumpFrames : 0;
         if (v)
-            logf("framegen paced d3d12: frame trace: framegen_paced_d3d12_frame_trace=%d: the next %d frames dumped", v,
-                 kDumpFrames);
+            logf("framegen paced d3d12: frame trace: framegen_paced_d3d12_frame_trace=%d: the next %d frames dumped%s",
+                 v, kDumpFrames,
+                 v == kWithPresent && launchValue != kWithPresent
+                     ? " (DXGI's Present still not hooked: only 2 at the launch hooks it)"
+                     : "");
         else
             log_line("framegen paced d3d12: frame trace: framegen_paced_d3d12_frame_trace=0: nothing recorded");
     }

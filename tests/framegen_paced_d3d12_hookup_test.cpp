@@ -1681,7 +1681,7 @@ Run trace_run(int simMs, int gpuMs, int renderMs, int frames, int lag = 1) {
     r.periodNs = 13'888'889;  // 72 Hz
     r.each = [renderMs](int k, int& work) {
         work = renderMs;
-        if (k == 100) fg::trace::live(2);  // (a live change: the next 64 frames dumped)
+        if (k == 100) fg::trace::live(3);  // (a live change, 1 to 3: the next 64 frames dumped)
         return true;
     };
     return r;
@@ -1708,7 +1708,9 @@ void frame_trace() {
                  endToWait = mean(chain, "end to next wait "), waitBegin = mean(chain, "wait return to begin call "),
                  waitSubmit = mean(chain, "wait return to first submit "),
                  gpuAfter = mean(chain, " after the end call (");
-    const int lines = count_of(chain.log, "framegen paced d3d12: frame trace, ");
+    const int lines = count_of(chain.log, "framegen paced d3d12: frame trace, "),
+              dumped = count_of(chain.log, "framegen paced d3d12: frame trace dump: "),
+              noPresent = count_of(chain.log, "DXGI's Present not hooked (framegen_paced_d3d12_frame_trace=2");
     std::printf(
         "framegen_paced_d3d12_hookup frame trace: one GPU frame in flight, a second's fps / held in begin ms: "
         "%s\n",
@@ -1719,7 +1721,7 @@ void frame_trace() {
         seconds_of(chain2.log).c_str());
     gate("frame_trace_chain",
          !chain.errors && lines >= 5 && prev1 > 6 && prev1 < 12 && endToWait >= 0 && endToWait < 3 && waitSubmit >= 0 &&
-             count_of(chain.log, "frame trace: hooked: the game queue") == 1,
+             count_of(chain.log, "frame trace: hooked: the game queue") == 1 && dumped == 64 && noPresent == 1,
          "one GPU frame in flight: the frame before's GPU done to this begin " + std::to_string(prev1).substr(0, 5) +
              " ms (its CPU's 8), end to next wait " + std::to_string(endToWait).substr(0, 5) +
              ", wait return to begin " + std::to_string(waitBegin).substr(0, 5) + ", to its first submit " +

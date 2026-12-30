@@ -146,13 +146,14 @@ struct ID3D12Fence;
 
 namespace simqvfr::layer::framegen_paced_d3d12::trace {
 
-// The launch's value of the key: its hooks (the game queue's ExecuteCommandLists, the process's DXGI Present and
-// Present1) are installed only when it is not 0 at the start; at 0 nothing of the trace runs.
+// The launch's value of the key: 0 nothing of the trace runs; 1 (or another) the submissions' hooks and the GPU stamps;
+// 2 also DXGI's Present and Present1 (a throwaway window and swapchain of ours, made only then).
 void set_launch_value(int value);
 // The session's device and the game's queue (the binding's): the hooks, its fence and its thread, if the launch asked.
 void start(ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12CommandQueue* ourQueue);
 void stop();  // the session's end: its thread ends, the hooks stay (they pass everything through)
-// The key's value now (live): 0 records nothing; a new value other than 0 dumps the next 64 frames, one line each.
+// The key's value now (live): 0 records nothing; a new value other than 0 dumps the next 64 frames, one line each (1 ->
+// 3, say); a live 2 doesn't add the Present hook the launch didn't make.
 void live(int value);
 bool on();
 // From the engine's frame calls.
