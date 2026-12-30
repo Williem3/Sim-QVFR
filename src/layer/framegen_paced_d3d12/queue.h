@@ -69,6 +69,7 @@ class GameFence {
     uint64_t done() const { return fence_ ? fence_->GetCompletedValue() : UINT64_MAX; }
     bool event(uint64_t value, HANDLE event);  // set once that value is done
     uint64_t last() const { return value_; }   // the value of the last Signal
+    ID3D12Fence* fence() const { return fence_.Get(); }  // (the frame trace's stamps)
     bool wait(uint64_t value, DWORD ms);       // on the CPU (the session's end: the game's last copies)
 
   private:

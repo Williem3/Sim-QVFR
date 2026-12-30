@@ -19,6 +19,7 @@
 #include "layer/framegen_paced/pace.h"
 #include "layer/framegen_paced_d3d12/automatic_need.h"
 #include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/frame_trace.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/picture.h"
@@ -433,6 +434,51 @@ void refresh_restart() {
             "reported 2x, a whole multiple restarts without the runtime's word: " + text(t2w));
 }
 
+// ---- the frame trace's segments (frame_trace.h): a made-up frame, each segment from its two ends
+
+void frame_trace_segments() {
+    namespace tr = fg::trace;
+    constexpr int64_t ms = 1'000'000;
+    tr::FrameRecord f;  // the wait returns at 100 ms; its GPU waited on (the frame before done at 118)
+    f.waitReturn = 100 * ms;
+    f.prevGpuEnd = 118 * ms;
+    f.beginCall = 119 * ms;
+    f.beginReturn = 120 * ms;
+    f.firstSubmit = 121 * ms;
+    f.gpuStart = 122 * ms;
+    f.lastSubmit = 126 * ms;
+    f.endCall = 127 * ms;
+    f.gpuEnd = 140 * ms;
+    f.nextWaitCall = 128 * ms;
+    f.presenterEnd = 110 * ms;
+    f.presentIn = 127 * ms + ms / 2;
+    f.presentOut = 128 * ms;
+    f.presents = 1;
+    f.syncInterval = 0;
+    const tr::Segments g = tr::segments_of(f);
+    tr::Summary sum;
+    sum.add(f);
+    tr::FrameRecord bare;  // nothing but its wait and begin known
+    bare.waitReturn = 200 * ms;
+    bare.beginCall = 230 * ms;
+    sum.add(bare);
+    const bool ok = g.waitToBegin == 19 && g.beginToSubmit == 1 && g.submitToEnd == 1 && g.endToWait == 1 &&
+                    g.queueLag == 1 && g.gpuAfterEnd == 13 && g.gpu == 18 && g.prevGpuToBegin == 1 && g.inSlot == 9 &&
+                    g.presentBlocked == 0.5 && sum.frames() == 2 && sum.average(0) == 24.5 && sum.average(6) == 18;
+    gate("frame_trace_segments", ok,
+         "wait to begin " + std::to_string(g.waitToBegin) + ", GPU " + std::to_string(g.gpu) +
+             ", the frame before's GPU end to this begin " + std::to_string(g.prevGpuToBegin) +
+             "; two frames, one bare: wait to begin averaged " + std::to_string(sum.average(0)) + ", the GPU " +
+             std::to_string(sum.average(6)) + " (over the one that has it); " + sum.text());
+    const double naive = (g.gpu + 0) / 2;  // (a frame without the GPU stamps counted as 0)
+    control("frame_trace_segments", naive != 18,
+            "the GPU averaged over every frame, unknown as 0: " + std::to_string(naive));
+    tr::Summary unknown;  // the bare frame alone: its GPU not known, said so
+    unknown.add(bare);
+    gate("frame_trace_unknown", unknown.text().find("done not known") != std::string::npos && unknown.average(6) < 0,
+         "a frame without its GPU stamps: " + unknown.text());
+}
+
 // ---- Automatic's CPU need by the game's threads (automatic_need.h)
 
 void cpu_need_rule() {
@@ -688,6 +734,7 @@ int SIM_QVFR_TEST_MAIN() {
     picture_default();
     reason_lines();
     cpu_need_rule();
+    frame_trace_segments();
     selection();
     memory_estimate();
     memory_rules();

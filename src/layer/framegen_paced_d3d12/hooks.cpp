@@ -2,6 +2,7 @@
 //
 // PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+#include "layer/framegen_paced_d3d12/frame_trace.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 
 #include <atomic>
@@ -198,6 +199,7 @@ bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter*
     pictureStart = picture_settings_of(ini, static_cast<int>(FramegenMode::Extrapolate));
     set_copy_at_launch(framegen_mode_copy(ini));  // (the mod then makes no vectors this launch)
     traceStart = GetPrivateProfileIntW(L"experiment", L"framegen_paced_trace", 0, ini) != 0;
+    trace::set_launch_value((int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_frame_trace", 0, ini));
     wrap_dispatch(d, settings);
     return true;
 }
@@ -246,6 +248,7 @@ void live(const LiveSettings& settings) {
     p.dumpFrame = settings.fgPacedDump;
     p.dumpCount = settings.fgPacedDumpCount;
     set_picture_settings(p);
+    trace::live(settings.fgPacedFrameTrace);
 }
 
 bool moves_pictures() {

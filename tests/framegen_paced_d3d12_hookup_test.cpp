@@ -55,6 +55,7 @@
 #include "games/adapter.h"
 #include "games/game.h"
 #include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/frame_trace.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/warp.h"
@@ -348,6 +349,14 @@ struct Run {
     int switchWaitAt = 0;        // ... from this wait on another waiting thread (the game's waiting thread changes)
     bool waitAfterEnd = false;   // ... the next wait only once the rendering thread ended its frame (AC EVO's pattern)
     int waitCpuMs = 0;           // ... the waiting thread's own CPU work after each wait
+    // A game whose CPU waits for its GPU (AC EVO, suspected): each frame's GPU work `gpuMs` long on its queue (a queue
+    // Wait on a fence a thread of the test's signals that long after the queue reached it); after its xrWaitFrame the
+    // waiting thread first waits on the CPU for the frame before's GPU work, then works `simMs` before the frame begins.
+    int chainGpuMs = 0, chainSimMs = 0;
+    // A game with a frame-rate limiter: after its xrEndFrame it waits for the next 1/`limitHz` step of its own clock,
+    // then presents to a desktop window of its own (DXGI, sync interval 0).
+    int limitHz = 0;
+    int64_t periodNs = 0;  // the headset's refresh for this run (0: the harness's 50 Hz)
     fg::Faults faults;
 };
 struct Seen {
@@ -383,10 +392,13 @@ class SplitWait {
     // thread), else once it began. `cpuMs`: the waiting thread hands its frame on, then works so long on the CPU (a
     // game thread a frame ahead of its renderer), and waits again once the rendering thread took that frame, so its
     // work and our hold on the rendering thread overlap.
-    void start(XrSession session, int switchAt, bool afterEnd = false, int cpuMs = 0) {
+    void start(XrSession session, int switchAt, bool afterEnd = false, int cpuMs = 0, int simMs = 0,
+               ID3D12Fence* gpuDone = nullptr) {
         session_ = session;
         afterEnd_ = afterEnd;
         cpuMs_ = cpuMs;
+        simMs_ = simMs;
+        gpuDone_ = gpuDone;
         threads_.emplace_back([this, switchAt] { run(switchAt ? switchAt : INT32_MAX); });
     }
     void ended() {
@@ -442,6 +454,19 @@ class SplitWait {
             }
             XrFrameState st{XR_TYPE_FRAME_STATE};
             const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
+            if (gpuDone_) {  // the frame before's GPU work first (frame `asked_ - 1`: its done value), on the CPU
+                const uint64_t before = (uint64_t)std::max(0, asked_ - 1);
+                if (gpuDone_->GetCompletedValue() < before) {
+                    const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    if (SUCCEEDED(gpuDone_->SetEventOnCompletion(before, e))) WaitForSingleObject(e, 2000);
+                    CloseHandle(e);
+                }
+            }
+            if (simMs_) {  // then its own work on the CPU, before the frame may begin
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(simMs_);
+                while (std::chrono::steady_clock::now() < until) {
+                }
+            }
             {
                 std::lock_guard lock(m_);
                 if (XR_FAILED(r)) {
@@ -463,13 +488,93 @@ class SplitWait {
     std::condition_variable cv_;
     std::deque<XrFrameState> ready_;
     std::deque<std::thread> threads_;  // (under m_)
-    int asked_ = 0, begun_ = 0, ended_ = 0, taken_ = 0, cpuMs_ = 0;
+    int asked_ = 0, begun_ = 0, ended_ = 0, taken_ = 0, cpuMs_ = 0, simMs_ = 0;
+    ID3D12Fence* gpuDone_ = nullptr;
     bool quit_ = false, afterEnd_ = false;
+};
+
+// A GPU frame of a set length on the game's queue: the queue Signals `reached`, then Waits on `released`, which a thread
+// of the test Signals `ms` after the queue reached it; `done` Signalled after (the game's frame done on its GPU).
+class GpuFrames {
+  public:
+    explicit GpuFrames(int ms) : ms_(ms) {
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reached_));
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&released_));
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done));
+        thread_ = std::thread([this] { run(); });
+    }
+    ~GpuFrames() {
+        quit_ = true;
+        released_->Signal(UINT64_MAX);  // (a queue still waiting goes on)
+        thread_.join();
+    }
+    void submit(ID3D12CommandQueue* q) {
+        const uint64_t n = ++sent_;
+        q->Signal(reached_.Get(), n);
+        q->Wait(released_.Get(), n);
+        q->Signal(done.Get(), n);
+    }
+    ComPtr<ID3D12Fence> done;
+
+  private:
+    void run() {
+        const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        for (uint64_t n = 1; !quit_; ++n) {
+            while (!quit_ && reached_->GetCompletedValue() < n) {
+                reached_->SetEventOnCompletion(n, e);
+                WaitForSingleObject(e, 50);
+            }
+            if (quit_) break;
+            hold_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(ms_));
+            released_->Signal(n);
+        }
+        CloseHandle(e);
+    }
+    int ms_;
+    ComPtr<ID3D12Fence> reached_, released_;
+    std::atomic<uint64_t> sent_{0};
+    std::atomic<bool> quit_{false};
+    std::thread thread_;
+};
+
+// A desktop window of the test's and its DXGI swapchain on the game's queue (the frame trace's Present hook sees it).
+class DesktopChain {
+  public:
+    DesktopChain() {
+        ComPtr<IDXGIFactory2> factory;
+        CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"SimQvfrHookupDesktop";
+        RegisterClassW(&wc);
+        window_ =
+            CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 64, 48, nullptr, nullptr, wc.hInstance, nullptr);
+        DXGI_SWAP_CHAIN_DESC1 d{};
+        d.Width = 64;
+        d.Height = 48;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        d.BufferCount = 2;
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (factory && window_) factory->CreateSwapChainForHwnd(gameQueue.Get(), window_, &d, nullptr, nullptr, &chain);
+    }
+    ~DesktopChain() {
+        chain.Reset();
+        if (window_) DestroyWindow(window_);
+    }
+    ComPtr<IDXGISwapChain1> chain;
+
+  private:
+    HWND window_ = nullptr;
 };
 
 class Game {
   public:
     explicit Game(const Run& r) : run_(r) {}
+    GpuFrames* gpu = nullptr;
+    DesktopChain* desktop = nullptr;
     SplitWait* split = nullptr;
     XrSession session() const { return session_; }
 
@@ -571,12 +676,18 @@ class Game {
             quads[i].size = {0.1f, 0.1f};
             layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[i]));
         }
+        if (gpu) gpu->submit(gameQueue.Get());  // (its GPU frame, after its draw)
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = st.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         ei.layerCount = (uint32_t)layers.size();
         ei.layers = layers.data();
         const XrResult r = runtime.EndFrame(session_, &ei);
+        if (run_.limitHz) {  // its limiter: the next step of its own clock, then its desktop window
+            const int64_t step = 1'000'000'000 / run_.limitHz, now = steady_ns();
+            hold_until(std::chrono::steady_clock::now() + std::chrono::nanoseconds(step - now % step));
+            if (desktop && desktop->chain) desktop->chain->Present(0, 0);
+        }
         if (split) split->ended();
         if (XR_FAILED(r)) ++seen.errors;
         ++seen.frames;
@@ -689,6 +800,7 @@ class Game {
 
 Seen play(const Run& r) {
     fakeXr = new FakeXr12(kPeriod, Blocks::InWait);  // left behind with a session the control leaves stuck
+    if (r.periodNs) fakeXr->frames.set_period(r.periodNs);
     fakeXr->readRowW = r.stuckAt || r.noReadBack ? 0 : kEyeW;  // (a read-back waits for our queue: stuck then)
     fakeXr->readBack = !r.stuckAt && !r.noReadBack;
     fakeXr->readRowY = kH / 2;
@@ -720,9 +832,16 @@ Seen play(const Run& r) {
             if (log.find("framegen", at) < end) std::printf("  log: %s\n", log.substr(at, end - at).c_str());
         return seen;
     }
+    std::unique_ptr<GpuFrames> gpuFrames;
+    if (r.chainGpuMs) gpuFrames = std::make_unique<GpuFrames>(r.chainGpuMs);
+    player.gpu = gpuFrames.get();
+    std::unique_ptr<DesktopChain> desktop;
+    if (r.limitHz) desktop = std::make_unique<DesktopChain>();
+    player.desktop = desktop.get();
     SplitWait waiter;
     if (r.splitWait) {
-        waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs);
+        waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs, r.chainSimMs,
+                     gpuFrames ? gpuFrames->done.Get() : nullptr);
         player.split = &waiter;
     }
     for (int k = 0; k < r.frames; ++k) {
@@ -1558,6 +1677,100 @@ void automatic_split() {
                 std::to_string(noCpuNeed).substr(0, 5) + " ms");
 }
 
+// ---------------------------------------------------------------- the frame trace (frame_trace.h)
+
+// The per-second frame trace lines' averages: `what` followed by a number of ms ("wait return to begin call ").
+std::vector<double> trace_values(const std::string& log, const std::string& what) {
+    std::vector<double> out;
+    for (size_t at = 0; (at = log.find("framegen paced d3d12: frame trace, ", at)) != std::string::npos; ++at) {
+        const size_t end = log.find('\n', at), k = log.find(what, at);
+        if (k < end && log.compare(k + what.size(), 9, "not known") != 0)
+            out.push_back(std::strtod(log.c_str() + k + what.size(), nullptr));
+    }
+    return out;
+}
+double mean_of(const std::vector<double>& v, size_t skip = 2) {  // (the first seconds: the warp still being made)
+    double s = 0;
+    size_t n = 0;
+    for (size_t i = skip; i < v.size(); ++i) s += v[i], ++n;
+    return n ? s / (double)n : -1;
+}
+// The game's frames each second and our hold in xrBeginFrame each second, as the engine's lines give them.
+std::string seconds_of(const std::string& log) {
+    std::string out;
+    for (size_t at = 0; (at = log.find("framegen paced d3d12: the game: held to its pace", at)) != std::string::npos;
+         ++at) {
+        const size_t b = log.find("held in begin ", at);
+        const size_t fps = log.rfind("frames (", at);
+        if (b == std::string::npos || fps == std::string::npos) continue;
+        char one[48];
+        std::snprintf(one, sizeof(one), "%.1f/%.1f ", std::strtod(log.c_str() + fps + 8, nullptr),
+                      std::strtod(log.c_str() + b + 14, nullptr));
+        out += one;
+    }
+    return out;  // "fps/held ms" a second
+}
+Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames) {
+    Run r;
+    r.frames = frames;
+    r.splitWait = true;
+    r.waitAfterEnd = true;
+    r.chainSimMs = simMs;
+    r.chainGpuMs = gpuMs;
+    r.limitHz = limitHz;
+    r.periodNs = 13'888'889;  // 72 Hz
+    r.each = [renderMs](int, int& work) {
+        work = renderMs;
+        return true;
+    };
+    return r;
+}
+
+// A game whose CPU waits for its own GPU work (AC EVO's pattern of threads; 8 ms of its own CPU after the wait, 7 ms
+// on the rendering thread, 15 ms of GPU) and one with a 60 Hz limiter before its desktop Present, at 72 Hz 2x: the
+// trace tells them apart. The chain: the frame before's GPU done just before this xrBeginFrame (its CPU's 8 ms), the
+// next wait right after the end. The limiter: the next wait long after the end (the limiter's step), its Present
+// counted. Control: the key at 0 at the start: nothing hooked, no line.
+void frame_trace() {
+    fg::trace::set_launch_value(1);
+    const Seen chain = play(trace_run(8, 15, 7, 0, 420));
+    fg::trace::set_launch_value(1);
+    const Seen limiter = play(trace_run(0, 0, 4, 60, 300));
+    fg::trace::set_launch_value(0);
+    const Seen off = play(trace_run(8, 15, 7, 0, 60));
+    const double chainPrev = mean_of(trace_values(chain.log, "the frame before's GPU done to this begin ")),
+                 chainEndToWait = mean_of(trace_values(chain.log, "end to next wait ")),
+                 chainWaitBegin = mean_of(trace_values(chain.log, "wait return to begin call ")),
+                 chainGpu = mean_of(trace_values(chain.log, " after the end call (")),
+                 limEndToWait = mean_of(trace_values(limiter.log, "end to next wait ")),
+                 limPrev = mean_of(trace_values(limiter.log, "the frame before's GPU done to this begin "));
+    const int chainLines = count_of(chain.log, "framegen paced d3d12: frame trace, "),
+              limLines = count_of(limiter.log, "framegen paced d3d12: frame trace, ");
+    std::printf("framegen_paced_d3d12_hookup frame trace: chain at 72 Hz, a second's fps / held in begin ms: %s\n",
+                seconds_of(chain.log).c_str());
+    std::printf("framegen_paced_d3d12_hookup frame trace: limiter at 72 Hz, a second's fps / held in begin ms: %s\n",
+                seconds_of(limiter.log).c_str());
+    gate("frame_trace_chain",
+         !chain.errors && chainLines >= 5 && chainPrev > 6 && chainPrev < 12 && chainEndToWait >= 0 &&
+             chainEndToWait < 3 && count_of(chain.log, "frame trace: hooked: the game queue") == 1,
+         "the CPU after its GPU: the frame before's GPU done to this begin " + std::to_string(chainPrev).substr(0, 5) +
+             " ms (its CPU's 8), end to next wait " + std::to_string(chainEndToWait).substr(0, 5) +
+             ", wait return to begin " + std::to_string(chainWaitBegin).substr(0, 5) + ", its GPU done " +
+             std::to_string(chainGpu).substr(0, 5) + " ms after the end call; " + n(chainLines) + " lines");
+    gate("frame_trace_limiter",
+         !limiter.errors && limLines >= 5 && limEndToWait > 4 && count_of(limiter.log, "presented to: window") >= 1 &&
+             limiter.log.find("calls, sync 0") != std::string::npos,
+         "a 60 Hz limiter: end to next wait " + std::to_string(limEndToWait).substr(0, 5) +
+             " ms, the frame before's GPU done to this begin " + std::to_string(limPrev).substr(0, 5) +
+             " ms, its desktop chain named " + n(count_of(limiter.log, "presented to: window")) + ", " + n(limLines) +
+             " lines");
+    control("frame_trace_chain", std::fabs(limEndToWait - chainEndToWait) > 3,
+            "the two games' end to next wait apart by " + std::to_string(std::fabs(limEndToWait - chainEndToWait)) +
+                " ms (a trace that can't tell them apart would give the same)");
+    gate("frame_trace_off", !off.errors && count_of(off.log, "framegen paced d3d12: frame trace") == 0,
+         "the key at 0 at the start: trace lines " + n(count_of(off.log, "framegen paced d3d12: frame trace")));
+}
+
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.
 void overlay() {
     Run r;
@@ -1762,6 +1975,7 @@ int SIM_QVFR_TEST_MAIN() {
     within("own_rate", 120, own_rate);
     within("automatic", 300, automatic);
     within("automatic_split", 240, automatic_split);
+    within("frame_trace", 240, frame_trace);
     within("overlay", 90, overlay);
     within("switch_live", 90, switch_live);
     within("held_two_frames", 90, held_two_frames);
