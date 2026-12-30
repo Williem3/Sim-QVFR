@@ -840,6 +840,9 @@ void flicker_keys() {
           "the keys' defaults: as before (jitter, sample 0, both evaluated, no clamp, no cycle, no measure) but the "
           "mask's "
           "hole repaired");
+    check(upscale_eyes_switch("", -1) == -1 && upscale_eyes_switch("", 0) == 0 && upscale_eyes_switch("1", 0) == 1 &&
+              upscale_eyes_switch("0", -1) == 0 && upscale_eyes_switch("0", 1) == 0 && upscale_eyes_switch("x", 0) == 0,
+          "the eyes' switch: the player's [dlss] periphery where the launch has it, else ac_upscale_eyes");
     const UpscaleSettings k = upscale_settings(1, 0, 0, 1, 16, 2, 0, 1, 0, 0, 1);
     const UpVariant kv = up_keys_variant(k);
     check(!k.jitter && k.jitterAlways && k.clamp == 16 && k.depth == 2 && !k.eyes && k.focus && !k.maskInputs &&

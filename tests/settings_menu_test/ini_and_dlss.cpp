@@ -266,6 +266,8 @@ void own_dlss_checks() {
         mine.upscaler = 1;
         check(fresh.fsrVersion == 0, "[dlss]: fsr_version the newest (FSR 4 where the GPU has it) unless the file says 3.1");
         mine.fsrVersion = 3;
+        check(fresh.periphery && old.periphery, "[dlss]: the periphery upscaled too unless the file says 0");
+        mine.periphery = false;
         check(write_dlss_settings(ini.c_str(), mine) && read_dlss_settings(ini.c_str()) == mine,
               "[dlss]: written and read back (the other cars' motion off, AMD FSR, FSR 3.1 too), ahead of the older keys");
         {

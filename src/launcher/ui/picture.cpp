@@ -73,6 +73,9 @@ bool own_dlss_available(std::wstring* why) {
     return reason.empty();
 }
 
+// "Periphery too" under DLSS and FSR ([dlss] periphery): Assetto Corsa's mod can leave the eyes out.
+bool periphery_upscale_row() { return games::wide_id(games::launcher_game()) == L"ac"; }
+
 bool multi_view_game() { return multi_view_rows(games::launcher_game().features); }
 
 std::wstring multi_view_way(bool full) {
@@ -630,6 +633,10 @@ void dlss_rows(Body& b) {
         b.popup(kDlssFocusMode, tr(L"Focus views"),
                 tr(kDlssFocusModes[dlss_choice_index(kDlssFocusModes, d.focusScale, true)].name),
                 names_of(kDlssFocusModes));
+        if (periphery_upscale_row())
+            b.toggle(kDlssPeriphery, tr(L"Periphery too"), d.periphery,
+                     d.periphery ? tr(L"DLAA on the periphery, DLAA or an upscale on the focus.") : tr(L"Off: only the focus views"),
+                     false, Applies::NextLaunch);
         b.segments(kDlssFocusPreset, tr(L"Focus preset"), names_of(kDlssFocusPresets),
                    dlss_choice_index(kDlssFocusPresets, d.focusPreset));
         b.segments(kDlssEyePreset, tr(L"Periphery preset"), names_of(kDlssEyePresets),
@@ -705,6 +712,7 @@ Card dlss_card() {
                            : std::wstring(tr(L"DLAA on the periphery, DLAA or an upscale on the focus.")));
             std::vector<std::wstring> rows = {tr(L"Upscaler"),    tr(L"FSR version"),  L"nvngx_dlss.dll",
                                               tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset")};
+            if (periphery_upscale_row()) rows.push_back(tr(L"Periphery too"));
             if (texture_sharpening_row(games::launcher_game().features)) rows.push_back(tr(L"Texture sharpening"));
             b.reveal(kDlssOn, on, label, rows, chain_upscaler_rows);
             return;
@@ -812,6 +820,10 @@ void fsr_rows(Body& b) {
     b.segments(kDlssFsrVersion, tr(L"FSR version"), names_of(kFsrVersions), dlss_choice_index(kFsrVersions, d.fsrVersion));
     b.popup(kDlssFocusMode, tr(L"Focus views"),
             tr(kFsrFocusModes[dlss_choice_index(kFsrFocusModes, d.focusScale, true)].name), names_of(kFsrFocusModes));
+    if (periphery_upscale_row())
+        b.toggle(kDlssPeriphery, tr(L"Periphery too"), d.periphery,
+                 d.periphery ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off: only the focus views"),
+                 false, Applies::NextLaunch);
     if (dlss_in_chain()) {  // ATS, ETS2: in the game's own TAA chain
         b.note(tr(L"Runs in place of the game's anti-aliasing, which must be TAA: Sim-QVFR sets it in the game's "
                   L"config.cfg before each launch (a backup beside it)."));
@@ -852,11 +864,12 @@ Card fsr_card() {
                  on ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off"));
         if (dlss_in_chain())
             b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views")}, fsr_rows);
-        else if (service_game() && !texture_sharpening_row(games::launcher_game().features))
-            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views")}, fsr_rows);
-        else if (service_game())
-            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views"), tr(L"Texture sharpening")},
-                     fsr_rows);
+        else if (service_game()) {
+            std::vector<std::wstring> rows = {tr(L"FSR version"), tr(L"Focus views")};
+            if (periphery_upscale_row()) rows.push_back(tr(L"Periphery too"));
+            if (texture_sharpening_row(games::launcher_game().features)) rows.push_back(tr(L"Texture sharpening"));
+            b.reveal(kDlssOn, on, tr(L"Use FSR"), rows, fsr_rows);
+        }
         else
             b.reveal(kDlssOn, on, tr(L"Use FSR"),
                      {tr(L"FSR version"), tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"),

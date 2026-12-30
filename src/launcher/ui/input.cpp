@@ -316,6 +316,12 @@ void activate(Ctl id, int option) {
             changed();
         }
         return;
+    case kDlssPeriphery:
+        if (own_upscaler_available() && app.s.dlss.on) {
+            app.s.dlss.periphery = !app.s.dlss.periphery;
+            changed();
+        }
+        return;
     case kDlssFolder: choose_dlss_dll(); return;
     case kDlssIncluded: use_included_dlss(); return;
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
@@ -585,6 +591,7 @@ bool space_control(Ctl id) {
     case kDlssCarMotion:
     case kDlssUpscaler:
     case kDlssFsrVersion:
+    case kDlssPeriphery:
     case kNrOn:
     case kNrAutoMask:
     case kNrPeriphery:

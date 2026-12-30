@@ -82,6 +82,7 @@ void settings_round_trip_checks() {
     s.dlss.textureSharpening = 2;
     s.dlss.carVectors = false;
     s.dlss.carMotion = 1;  // [dlss] car_motion=flow
+    s.dlss.periphery = false;
     s.nr.on = true;
     s.nr.folder = L"C:\\Games\\nr";
     s.nr.preset = 1;
@@ -405,6 +406,7 @@ int SIM_QVFR_TEST_MAIN() {
             save_settings(ini, detail);
             check(load_settings(ini).sharpen == kSharpenRange.max, "settings: sharpening is clamped to 0-100%");
             check(per_game_key(L"quad", L"sharpen_percent"), "settings: sharpen_percent is a per-game key");
+            check(per_game_key(L"dlss", L"periphery"), "settings: [dlss] periphery is saved with each profile");
             {
                 Settings sharp;
                 sharp.sharpen = 60;
