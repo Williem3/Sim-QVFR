@@ -1,9 +1,12 @@
 // The D3D12 paced frame generator's frame trace (frame_trace.h): the hooks, the fence stamps and the log. Off unless
 // [experiment] framegen_paced_d3d12_frame_trace is not 0 at the start; it only measures, every call passes through.
 // - ExecuteCommandLists: the binding queue's vtable and the device's queues' (they differ under a proxy or a wrapper),
-//   every queue but our presenter's; a frame's are those from our xrWaitFrame's return to the pacer's next call; before
-//   the first one Signal of the trace's own fence on that queue (when the queue reached the frame). The engine's own
-//   submissions on the game's queue (inside our xrEndFrame) are counted apart.
+//   each patched vtable with its own saved original; every queue but our presenter's, never from its thread; a frame's
+//   are those from our xrWaitFrame's return to the pacer's next call. GPU start: one Signal of the trace's own fence
+//   before the frame's first submission on the game's direct queue only (the real one under a wrapper, found when a
+//   submission through the binding queue passes on to it), value and Signal in one order under that queue's own lock;
+//   a first submission on another queue is counted apart, never Signalled there. The engine's own submissions on the
+//   game's queue (inside our xrEndFrame) are counted apart.
 // - DXGI's Present and Present1: found on a throwaway flip swapchain of ours (a hidden window, a queue of ours), the
 //   vtable all of the process's DXGI swapchains share; each chain the game presents to is named once (window, size,
 //   format, buffers, waitable, its frame latency). The layer itself presents to no DXGI window (the mirror uses GDI).
@@ -45,9 +48,27 @@ constexpr int64_t kStampLimitNs = 500'000'000;  // a frame whose GPU stamps don'
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
-ExecuteFn executeOriginal = nullptr, executeOriginalReal = nullptr;  // the binding queue's vtable's; the device's
 PresentFn presentOriginal = nullptr;
 Present1Fn present1Original = nullptr;
+
+// Every queue vtable patched, with what its slot held (a later session's other vtable gets an entry of its own: one saved
+// original for all would send the first one's calls to the wrong function). Written once each, before its slot.
+constexpr int kVtables = 4;
+struct Patched {
+    std::atomic<void**> vtable{nullptr};
+    ExecuteFn original = nullptr;
+};
+Patched patched[kVtables];
+std::atomic<int> patchedCount{0};
+std::mutex patchM;  // making an entry
+
+ExecuteFn original_of(ID3D12CommandQueue* q) {
+    void** const table = *reinterpret_cast<void***>(q);
+    const int n = patchedCount.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i)
+        if (patched[i].vtable.load(std::memory_order_acquire) == table) return patched[i].original;
+    return nullptr;
+}
 
 int launchValue = 0;
 std::atomic<int> value{0};
@@ -61,25 +82,23 @@ struct Pending {
     int64_t endedNs = 0;  // when its window closed (its stamps' limit runs from it)
 };
 
-std::mutex m;  // everything below; a leaf: nothing is called with it held but the log
-ID3D12CommandQueue* gameQueue = nullptr;
+std::mutex m;                             // everything below; a leaf: nothing is called with it held, the log neither
+ID3D12CommandQueue* gameQueue = nullptr;  // the binding's (a wrapper, maybe)
+std::atomic<ID3D12CommandQueue*> directQueue{nullptr};  // the real one under it: GPU start is Signalled only there
 ID3D12CommandQueue* ourQueue = nullptr;  // the presenter's: never the game's work
 std::atomic<DWORD> presenterThread{0};   // its calls into the runtime submit the runtime's work: not the game's
-ComPtr<ID3D12Fence> fence;  // the trace's own, Signalled on the game's queue before a frame's first submission
-uint64_t fenceValue = 0;
-FrameRecord cur;             // the frame from our xrWaitFrame's return to the pacer's next call
-uint64_t curStartValue = 0;  // the trace fence's value Signalled before its first submission
-ComPtr<ID3D12Fence> curEndFence;
-uint64_t curEndValue = 0;
+ComPtr<ID3D12Fence> fence;               // the trace's own, Signalled on the direct queue before a frame's first submit
+std::mutex signalM;                      // the fence's value taken and its Signal issued, in one order (not `m`)
+uint64_t fenceValue = 0;                 // (under signalM)
+Pending cur;                             // the frame from our xrWaitFrame's return to the pacer's next call
 bool open = false;
+Pending* begun = nullptr;  // the frame of the last xrBeginFrame (cur, or one closed before its xrEndFrame came)
 uint64_t frameNo = 0;
-std::deque<Pending> waiting;  // ended, its GPU stamps to come
-int64_t lastWaitReturn = 0, lastWaitCall = 0, presenterEnd = 0, prevGpuEnd = 0;
-uint32_t lastWaitThread = 0;
-int64_t lastEndCall = 0;
-Pending* lastEnded = nullptr;  // for a Present after the end, and the pacer's next wait
+std::deque<Pending> waiting;  // closed, its GPU stamps to come
+int64_t lastWaitCall = 0, presenterEnd = 0, prevGpuEnd = 0;
 Summary second;
 int64_t secondFrom = 0;
+uint64_t outsideSecond = 0, lateEndsSecond = 0, elsewhereFirstSecond = 0;  // said in the per-second line
 int dumpLeft = 0;
 std::vector<IDXGISwapChain*> named;  // the chains said once
 std::thread& thread = *new std::thread;  // (never destroyed: a joinable one at the process's end would abort it)
@@ -93,50 +112,80 @@ thread_local int inHook = 0;         // a wrapper's call on to the real queue: c
 thread_local bool inOurEnd = false;  // inside our xrEndFrame: the engine's own submissions
 
 void record_submit(ID3D12CommandQueue* q) {
-    if (!recording.load(std::memory_order_relaxed) || inHook > 1 || q == ourQueue ||
+    if (!recording.load(std::memory_order_relaxed) || q == ourQueue ||
         GetCurrentThreadId() == presenterThread.load(std::memory_order_relaxed))
         return;
+    if (inHook > 1) {  // a submission through the binding queue passing on: the real queue under it
+        ID3D12CommandQueue* none = nullptr;
+        directQueue.compare_exchange_strong(none, q);
+        return;
+    }
     if (inOurEnd) {
         ++seenOurs;
         return;
     }
+    const bool direct = q == gameQueue || q == directQueue.load(std::memory_order_relaxed);
     const int64_t now = clock_ns();
-    uint64_t signal = 0;
-    ID3D12Fence* f = nullptr;
+    bool signal = false;
     {
         std::lock_guard lock(m);
         if (!open) {
             ++seenOutside;
+            ++outsideSecond;
             return;
         }
         ++seenGame;
-        if (!cur.firstSubmit) {
-            cur.firstSubmit = now;
-            signal = ++fenceValue;
-            f = fence.Get();
+        if (!cur.f.firstSubmit) {
+            cur.f.firstSubmit = now;
+            if (!direct) ++elsewhereFirstSecond;
         }
-        cur.lastSubmit = now;
-        ++cur.submits;
-        cur.elsewhere += q != gameQueue;
+        if (direct && !cur.startValue) {
+            signal = true;
+            cur.f.firstDirect = now;
+            cur.startValue = UINT64_MAX;  // (taken: the value follows below)
+        }
+        cur.f.lastSubmit = now;
+        ++cur.f.submits;
+        cur.f.elsewhere += !direct;
     }
-    if (f) {
-        q->Signal(f, signal);  // (the queue reaches it when the work before it is done)
+    if (signal) {
+        uint64_t v = 0;
+        {
+            std::lock_guard lock(signalM);  // one queue, values in the order of their Signals
+            v = ++fenceValue;
+            q->Signal(fence.Get(), v);  // (the queue reaches it when the work before it is done)
+        }
         std::lock_guard lock(m);
-        if (open && cur.firstSubmit == now) curStartValue = signal;
+        if (open && cur.startValue == UINT64_MAX) cur.startValue = v;
     }
 }
 
 void STDMETHODCALLTYPE execute_hook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
+    const ExecuteFn original = original_of(q);
     ++inHook;
     record_submit(q);
-    executeOriginal(q, n, lists);
+    if (original) original(q, n, lists);
     --inHook;
 }
-void STDMETHODCALLTYPE execute_hook_real(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
-    ++inHook;
-    record_submit(q);
-    executeOriginalReal(q, n, lists);
-    --inHook;
+
+// Our hook on `table`'s ExecuteCommandLists, with an entry of its own (false: no room, or not patched).
+bool hook_vtable(void** table) {
+    std::lock_guard lock(patchM);
+    const int n = patchedCount.load();
+    for (int i = 0; i < n; ++i)
+        if (patched[i].vtable.load() == table) return true;  // (this session's again, or a later one's)
+    if (n == kVtables) {
+        logf("framegen paced d3d12: frame trace: a %dth queue vtable not hooked (%d at most)", n + 1, kVtables);
+        return false;
+    }
+    void* original = nullptr;
+    if (table[simqvfr_slot_ExecuteCommandLists()] == reinterpret_cast<void*>(&execute_hook)) return true;
+    patched[n].original = reinterpret_cast<ExecuteFn>(table[simqvfr_slot_ExecuteCommandLists()]);
+    patched[n].vtable.store(table, std::memory_order_release);
+    patchedCount.store(n + 1, std::memory_order_release);  // (the entry before the slot: a call finds its original)
+    if (!vtable_patch(table, simqvfr_slot_ExecuteCommandLists(), reinterpret_cast<void*>(&execute_hook), &original))
+        return false;
+    return true;
 }
 
 void name_chain(IDXGISwapChain* chain) {
@@ -165,7 +214,9 @@ std::atomic<uint64_t> presentsSeen{0};
 void present_record(int64_t in, int64_t out, UINT sync, UINT flags) {
     ++presentsSeen;
     std::lock_guard lock(m);
-    FrameRecord* f = open ? &cur : lastEnded ? &lastEnded->f : nullptr;  // (the window open, else the last one)
+    FrameRecord* f = open               ? &cur.f
+                     : !waiting.empty() ? &waiting.back().f
+                                        : nullptr;  // (the window open, else the last)
     if (!f) return;
     ++f->presents;
     f->presentIn = in;
@@ -233,23 +284,31 @@ const char* hook_present(ID3D12Device* device) {
     return why;
 }
 
-void finish(Pending& p) {
+// Under m: the frame's figures; the lines to write after the lock is let go.
+void finish(Pending& p, std::vector<std::string>& lines) {
     second.add(p.f);
     if (dumpLeft > 0) {
         --dumpLeft;
-        logf("framegen paced d3d12: frame trace dump: %s", dump_line(p.n, p.f).c_str());
+        lines.push_back("framegen paced d3d12: frame trace dump: " + dump_line(p.n, p.f));
     }
     const int64_t now = clock_ns();
     if (!secondFrom) secondFrom = now;
     if (now - secondFrom >= 1'000'000'000 && second.frames()) {
-        logf("framegen paced d3d12: frame trace, %s", second.text().c_str());
+        char tail[200];
+        std::snprintf(tail, sizeof(tail),
+                      "; submissions outside a frame %llu; ends after the next xrWaitFrame call %llu; first "
+                      "submissions not on the game's direct queue %llu",
+                      (unsigned long long)outsideSecond, (unsigned long long)lateEndsSecond,
+                      (unsigned long long)elsewhereFirstSecond);
+        lines.push_back("framegen paced d3d12: frame trace, " + second.text() + tail);
         second = Summary{};
         secondFrom = now;
+        outsideSecond = lateEndsSecond = elsewhereFirstSecond = 0;
     }
 }
 
 // The stamps: the trace fence's value before a frame's first submission (its queue reached it) and the game fence's at
-// its end (its queue passed it), one event each, the oldest frame first.
+// its end (its queue passed it), one event each, the oldest frame first. The log is written here, outside the lock.
 void stamp_thread() {
     const HANDLE reached = CreateEventW(nullptr, FALSE, FALSE, nullptr),
                  passed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -260,7 +319,7 @@ void stamp_thread() {
         {
             std::lock_guard lock(m);
             for (Pending& p : waiting) {
-                if (!p.f.gpuStart && p.startValue) {
+                if (!p.f.gpuStart && p.startValue && p.startValue != UINT64_MAX) {
                     startValue = p.startValue;
                     any = true;
                     break;
@@ -282,28 +341,47 @@ void stamp_thread() {
         if (endValue && SUCCEEDED(endFence->SetEventOnCompletion(endValue, passed))) events[count++] = passed;
         WaitForMultipleObjects(count, events, FALSE, any ? 50 : 200);
         const int64_t now = clock_ns();
-        std::lock_guard lock(m);
-        int64_t previous = prevGpuEnd;
-        const uint64_t reachedValue = fence ? fence->GetCompletedValue() : 0;
-        for (Pending& q : waiting) {
-            if (!q.f.gpuStart && q.startValue && reachedValue >= q.startValue) q.f.gpuStart = now;
-            if (!q.f.gpuEnd && q.endValue && q.endFence && q.endFence->GetCompletedValue() >= q.endValue)
-                q.f.gpuEnd = now;
+        std::vector<std::string> lines;
+        {
+            std::lock_guard lock(m);
+            int64_t previous = prevGpuEnd;
+            const uint64_t reachedValue = fence ? fence->GetCompletedValue() : 0;
+            for (Pending& q : waiting) {
+                if (!q.f.gpuStart && q.startValue && q.startValue != UINT64_MAX && reachedValue >= q.startValue)
+                    q.f.gpuStart = now;
+                if (!q.f.gpuEnd && q.endValue && q.endFence && q.endFence->GetCompletedValue() >= q.endValue)
+                    q.f.gpuEnd = now;
+            }
+            while (!waiting.empty()) {
+                Pending& p = waiting.front();
+                const bool started = p.f.gpuStart || !p.startValue || p.startValue == UINT64_MAX;
+                const bool done = started && p.f.gpuEnd;
+                if (!done && now - p.endedNs < kStampLimitNs) break;
+                p.f.prevGpuEnd = previous;
+                if (p.f.gpuEnd) previous = p.f.gpuEnd;
+                if (begun == &p) begun = nullptr;
+                finish(p, lines);
+                waiting.pop_front();
+            }
+            prevGpuEnd = previous;
         }
-        while (!waiting.empty()) {
-            Pending& p = waiting.front();
-            const bool done = (p.f.gpuStart || !p.startValue) && p.f.gpuEnd;
-            if (!done && now - p.endedNs < kStampLimitNs) break;
-            p.f.prevGpuEnd = previous;
-            if (p.f.gpuEnd) previous = p.f.gpuEnd;
-            if (lastEnded == &p) lastEnded = nullptr;
-            finish(p);
-            waiting.pop_front();
-        }
-        prevGpuEnd = previous;
+        for (const std::string& l : lines) log_line(l.c_str());
     }
     CloseHandle(reached);
     CloseHandle(passed);
+}
+
+// Under m: a session's figures afresh (its start, its end and begin again).
+void reset_session() {
+    waiting.clear();
+    open = false;
+    begun = nullptr;
+    cur = Pending{};
+    prevGpuEnd = presenterEnd = lastWaitCall = secondFrom = 0;
+    frameNo = 0;
+    second = Summary{};
+    outsideSecond = lateEndsSecond = elsewhereFirstSecond = 0;
+    named.clear();
 }
 
 }  // namespace
@@ -331,20 +409,28 @@ void start(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12CommandQueue* 
             why = "no fence";
         } else {
             std::lock_guard lock(m);
+            reset_session();
             fence = f;
             gameQueue = queue;
             ourQueue = ours;
         }
+        {
+            std::lock_guard lock(signalM);
+            fenceValue = 0;
+        }
+        directQueue = nullptr;
         // The binding queue's own vtable, and the device's queues' where it is another (a proxy, a wrapper, a debug layer).
-        if (!why && !vtable_hook(*reinterpret_cast<void***>(queue), simqvfr_slot_ExecuteCommandLists(), &execute_hook,
-                                 &executeOriginal))
-            why = "the game queue's ExecuteCommandLists could not be hooked";
+        void** const binding = *reinterpret_cast<void***>(queue);
+        if (!why && !hook_vtable(binding)) why = "the game queue's ExecuteCommandLists could not be hooked";
         ComPtr<ID3D12CommandQueue> probe;
         const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
-        if (!why && SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&probe))) &&
-            *reinterpret_cast<void***>(probe.Get()) != *reinterpret_cast<void***>(queue))
-            vtable_hook(*reinterpret_cast<void***>(probe.Get()), simqvfr_slot_ExecuteCommandLists(), &execute_hook_real,
-                        &executeOriginalReal);
+        if (!why && SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&probe)))) {
+            void** const real = *reinterpret_cast<void***>(probe.Get());
+            if (real == binding)
+                directQueue = queue;  // (no wrapper: the binding's is the direct queue)
+            else
+                hook_vtable(real);
+        }
     }
     const char* presentWhy = why ? "not tried"
                              : launchValue != kWithPresent
@@ -362,62 +448,63 @@ void start(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12CommandQueue* 
          static_cast<void*>(queue), presentWhy ? presentWhy : "and Present1 (through a throwaway chain of ours)");
 }
 
+// The figures said and started afresh; the trace goes on (the same session begun again).
+void session_ended() {
+    if (!launchValue || !gameQueue) return;
+    logf(
+        "framegen paced d3d12: frame trace: the session's end: the game's submissions in its frames %llu, outside "
+        "them %llu; the engine's own on the game's queue %llu",
+        (unsigned long long)seenGame.exchange(0), (unsigned long long)seenOutside.exchange(0),
+        (unsigned long long)seenOurs.exchange(0));
+    std::lock_guard lock(m);
+    reset_session();
+}
+
 void stop() {
-    if (launchValue && gameQueue)
-        logf(
-            "framegen paced d3d12: frame trace: the session's end: the game's submissions in its frames %llu, outside "
-            "them %llu; the engine's own on the game's queue %llu",
-            (unsigned long long)seenGame.exchange(0), (unsigned long long)seenOutside.exchange(0),
-            (unsigned long long)seenOurs.exchange(0));
+    session_ended();
     recording = false;
     quit = true;
     if (wake) SetEvent(wake);
     if (thread.joinable()) thread.join();
     std::lock_guard lock(m);
-    waiting.clear();
-    lastEnded = nullptr;
-    open = false;
+    reset_session();
     gameQueue = nullptr;
+    directQueue = nullptr;
 }
 
 void live(int v) {
     if (!launchValue) return;  // (the hooks are only there with the key at the start)
     const int was = value.exchange(v);
-    recording = v != 0 && gameQueue;
-    if (v != was) {
+    {
         std::lock_guard lock(m);
-        dumpLeft = v ? kDumpFrames : 0;
-        if (v)
-            logf("framegen paced d3d12: frame trace: framegen_paced_d3d12_frame_trace=%d: the next %d frames dumped%s",
-                 v, kDumpFrames,
-                 v == kWithPresent && launchValue != kWithPresent
-                     ? " (DXGI's Present still not hooked: only 2 at the launch hooks it)"
-                     : "");
-        else
-            log_line("framegen paced d3d12: frame trace: framegen_paced_d3d12_frame_trace=0: nothing recorded");
+        recording = v != 0 && gameQueue;
+        if (v != was) dumpLeft = v ? kDumpFrames : 0;
     }
+    if (v == was) return;
+    if (v)
+        logf("framegen paced d3d12: frame trace: framegen_paced_d3d12_frame_trace=%d: the next %d frames dumped%s", v,
+             kDumpFrames,
+             v == kWithPresent && launchValue != kWithPresent
+                 ? " (DXGI's Present still not hooked: only 2 at the launch hooks it)"
+                 : "");
+    else
+        log_line("framegen paced d3d12: frame trace: framegen_paced_d3d12_frame_trace=0: nothing recorded");
 }
 
 bool on() {
     return recording.load(std::memory_order_relaxed);
 }
 
-// The window closes at the pacer's next xrWaitFrame call; its GPU stamps come on the trace's thread.
+// The window closes at the pacer's next xrWaitFrame call; its GPU stamps come on the trace's thread. Under m.
 void close_window(int64_t now) {
     if (!open) return;
     open = false;
-    cur.nextWaitCall = now;
-    Pending p;
-    p.f = cur;
-    p.n = ++frameNo;
-    p.startValue = cur.firstSubmit ? curStartValue : 0;
-    p.endFence = curEndFence;
-    p.endValue = curEndValue;
-    p.endedNs = now;
-    waiting.push_back(std::move(p));
-    lastEnded = &waiting.back();
-    curEndFence.Reset();
-    curEndValue = 0;
+    cur.f.nextWaitCall = now;
+    cur.n = ++frameNo;
+    cur.endedNs = now;
+    waiting.push_back(std::move(cur));
+    if (begun == &cur) begun = &waiting.back();  // (its xrEndFrame still to come: it goes to this frame)
+    cur = Pending{};
 }
 
 void wait_call() {
@@ -436,12 +523,11 @@ void wait_return() {
     const int64_t now = clock_ns();
     std::lock_guard lock(m);
     close_window(now);  // (a wait whose call wasn't seen)
-    cur = FrameRecord{};
-    curStartValue = 0;
+    cur = Pending{};
     open = true;
-    cur.waitCall = lastWaitCall;
-    cur.waitReturn = now;
-    cur.waitThread = GetCurrentThreadId();
+    cur.f.waitCall = lastWaitCall;
+    cur.f.waitReturn = now;
+    cur.f.waitThread = GetCurrentThreadId();
 }
 
 void begin_call() {
@@ -449,20 +535,21 @@ void begin_call() {
     const int64_t now = clock_ns();
     std::lock_guard lock(m);
     if (!open) return;
-    cur.beginCall = now;
-    cur.renderThread = GetCurrentThreadId();
-    cur.presenterEnd = presenterEnd;
-    // Its frames in flight: those ended whose GPU end its queue hasn't passed yet.
+    begun = &cur;
+    cur.f.beginCall = now;
+    cur.f.renderThread = GetCurrentThreadId();
+    cur.f.presenterEnd = presenterEnd;
+    // Its frames in flight: those closed whose GPU end its queue hasn't passed yet.
     int flight = 0;
     for (const Pending& p : waiting) flight += p.endFence && p.endValue && p.endFence->GetCompletedValue() < p.endValue;
-    cur.inFlight = flight;
+    cur.f.inFlight = flight;
 }
 
 void begin_return() {
     if (!on()) return;
     const int64_t now = clock_ns();
     std::lock_guard lock(m);
-    if (open) cur.beginReturn = now;
+    if (begun) begun->f.beginReturn = now;
 }
 
 void end_call() {
@@ -470,8 +557,9 @@ void end_call() {
     if (!on()) return;
     const int64_t now = clock_ns();
     std::lock_guard lock(m);
-    if (open) cur.endCall = now;
-    lastEndCall = now;
+    if (!begun) return;
+    begun->f.endCall = now;
+    if (begun != &cur) ++lateEndsSecond;  // (its window closed before: counted, the end its own frame's)
 }
 
 void end_return() {
@@ -481,9 +569,10 @@ void end_return() {
 void end_signal(ID3D12Fence* f, uint64_t v) {
     if (!on() || !f) return;
     std::lock_guard lock(m);
-    if (!open) return;
-    curEndFence = f;
-    curEndValue = v;
+    if (!begun) return;
+    begun->endFence = f;
+    begun->endValue = v;
+    begun = nullptr;  // (the frame ended)
 }
 
 void presenter_end_return() {
@@ -504,6 +593,10 @@ void set_recording_for_tests(bool on) {
 
 uint64_t presents_seen_for_tests() {
     return presentsSeen;
+}
+
+void* execute_slot_for_tests(ID3D12CommandQueue* q) {
+    return (*reinterpret_cast<void***>(q))[simqvfr_slot_ExecuteCommandLists()];
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::trace

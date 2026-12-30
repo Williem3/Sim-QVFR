@@ -602,7 +602,6 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
         if (!why) why = "the game queue's fence could not be made";
         return false;
     }
-    trace::start(binding->device, binding->queue, s->ours.get());
     XrGraphicsBindingD3D12KHR ours = *binding;
     ours.queue = s->ours.get();
     XrSessionCreateInfo ci = *info;
@@ -619,6 +618,7 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
     }
     s->h = *session;
     logf("framegen paced d3d12: session on our own queue (DIRECT, high priority) on the game's device");
+    trace::start(binding->device, binding->queue, s->ours.get());  // (only for a session the runtime took)
     mv12::set_framegen_takes_live_eyes(true);  // live eyes: the core's input rings of a new size made on threads of theirs
     std::lock_guard lock(g.m);
     g.s = s;
@@ -655,7 +655,7 @@ void session_begun(XrSession session) {
 }
 
 void session_ending(XrSession session) {
-    trace::stop();
+    trace::session_ended();
     stop(own(session), "xrEndSession");
     framesPerGameFrame = 1;
 }

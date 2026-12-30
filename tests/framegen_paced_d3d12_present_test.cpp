@@ -2,7 +2,8 @@
 // without the engine: a WARP device, a hidden window and a flip swapchain on a D3D12 queue of the test's. 200 presents
 // without the hook (Present and Present1, sync interval 0 and 1), the hook made while another thread presents, the same
 // 200 through it passing through, then recording, then the chain and its window destroyed and a new one presented to.
-// Each phase says it began and ended (flushed): a process that ends names the phase it ended in.
+// Each phase says it began and ended (flushed): a process that ends names the phase it ended in. First, in this fresh
+// process, the key at 0: the trace's start leaves every vtable slot as it was.
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <windows.h>
@@ -88,6 +89,19 @@ int SIM_QVFR_TEST_MAIN() {
     Desktop a;
     gate("chain", a.make(factory.Get(), queue.Get()), "a hidden window's flip chain on a D3D12 queue");
     if (!a.chain) return test_result();
+
+    // The key at 0 (this process fresh): the trace's start touches neither the queues' nor the chains' vtable.
+    void** const chainTable = *reinterpret_cast<void***>(a.chain.Get());
+    void* const executeBefore = tr::execute_slot_for_tests(queue.Get());
+    void* const presentBefore = chainTable[8];
+    void* const present1Before = chainTable[22];
+    tr::set_launch_value(0);
+    tr::start(device.Get(), queue.Get(), nullptr);
+    tr::live(1);  // (live: no hook the launch didn't make)
+    gate("key0_untouched",
+         tr::execute_slot_for_tests(queue.Get()) == executeBefore && chainTable[8] == presentBefore &&
+             chainTable[22] == present1Before && !tr::on(),
+         "the key at 0 at the start, then 1 live: ExecuteCommandLists, Present and Present1 slots as they were");
 
     phase("200 presents without the hook: begun");
     const int plain = presents(a.chain.Get(), 200);

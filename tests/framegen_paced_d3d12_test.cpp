@@ -445,6 +445,7 @@ void frame_trace_segments() {
     f.beginCall = 119 * ms;
     f.beginReturn = 120 * ms;
     f.firstSubmit = 121 * ms;
+    f.firstDirect = 121 * ms;
     f.gpuStart = 122 * ms;
     f.lastSubmit = 126 * ms;
     f.endCall = 127 * ms;

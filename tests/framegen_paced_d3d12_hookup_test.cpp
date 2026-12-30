@@ -355,6 +355,9 @@ struct Run {
     int chainGpuMs = 0, chainSimMs = 0;
     int chainLag = 1;  // ... the GPU frame waited for: 1 the frame before, 2 the one before that (two in flight)
     int64_t periodNs = 0;  // the headset's refresh for this run (0: the harness's 50 Hz)
+    bool rawBinding = false;       // the binding's queue the game's own, not the counting wrapper (another vtable)
+    bool refuseOurQueue = false;   // the fake runtime takes no session on another queue than the game's: refused
+    bool otherQueueFirst = false;  // after each wait the game submits on a second queue of its own first
     fg::Faults faults;
 };
 struct Seen {
@@ -384,6 +387,9 @@ bool removalExpected = false;  // (the harness control's run: its device removed
 
 // A game that waits for its frames on a thread of its own (AC EVO's game thread) and begins, draws and ends them on
 // another: the wait for frame N+1 once frame N is begun. `switchAt`: from that wait on another waiting thread.
+// After each of SplitWait's waits (a test's): a submission on a queue other than the game's, say.
+std::function<void()> afterWait;
+
 class SplitWait {
   public:
     // `afterEnd`: the next wait once frame N ended (AC EVO's game thread waits in its own code for its rendering
@@ -453,6 +459,7 @@ class SplitWait {
             }
             XrFrameState st{XR_TYPE_FRAME_STATE};
             const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
+            if (afterWait) afterWait();
             if (gpuDone_) {  // the frame before's GPU work first (frame `asked_ - 1`: its done value), on the CPU
                 const uint64_t before = (uint64_t)std::max(0, asked_ - lag_);
                 if (gpuDone_->GetCompletedValue() < before) {
@@ -547,7 +554,7 @@ class Game {
     bool start() {
         XrGraphicsBindingD3D12KHR b{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
         b.device = device.Get();
-        b.queue = counting;
+        b.queue = run_.rawBinding ? gameQueue.Get() : counting;
         XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO};
         ci.next = &b;
         ci.systemId = 1;
@@ -762,6 +769,7 @@ class Game {
 Seen play(const Run& r) {
     fakeXr = new FakeXr12(kPeriod, Blocks::InWait);  // left behind with a session the control leaves stuck
     if (r.periodNs) fakeXr->frames.set_period(r.periodNs);
+    if (r.refuseOurQueue) fakeXr->onlyQueue = gameQueue.Get();
     fakeXr->readRowW = r.stuckAt || r.noReadBack ? 0 : kEyeW;  // (a read-back waits for our queue: stuck then)
     fakeXr->readBack = !r.stuckAt && !r.noReadBack;
     fakeXr->readRowY = kH / 2;
@@ -796,6 +804,21 @@ Seen play(const Run& r) {
     std::unique_ptr<GpuFrames> gpuFrames;
     if (r.chainGpuMs) gpuFrames = std::make_unique<GpuFrames>(r.chainGpuMs);
     player.gpu = gpuFrames.get();
+    ComPtr<ID3D12CommandQueue> second;  // (otherQueueFirst: its empty list after each wait)
+    ComPtr<ID3D12CommandAllocator> secondAlloc;
+    ComPtr<ID3D12GraphicsCommandList> secondList;
+    if (r.otherQueueFirst) {
+        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&second));
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&secondAlloc));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, secondAlloc.Get(), nullptr,
+                                  IID_PPV_ARGS(&secondList));
+        secondList->Close();
+        afterWait = [&] {
+            ID3D12CommandList* lists[] = {secondList.Get()};
+            second->ExecuteCommandLists(1, lists);
+        };
+    }
     SplitWait waiter;
     if (r.splitWait) {
         waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs, r.chainSimMs,
@@ -919,6 +942,7 @@ Seen play(const Run& r) {
         player.split = nullptr;
         waiter.stop();
     }
+    afterWait = nullptr;
     gpuFrames.reset();  // (its last frames let go on the game's queue before the session ends)
     player.gpu = nullptr;
     seen.broken = fg::picture_broken_for_tests();
@@ -1740,6 +1764,53 @@ void frame_trace() {
     std::fflush(stdout);
 }
 
+// The trace's sessions and queues (frame_trace.cpp): a second queue submitting first after each wait gets no Signal and
+// is counted apart, the GPU start still the game's queue's; the binding queue the counting wrapper (its own vtable, every
+// run above) and then the game's own (another vtable, a second entry); the session ended and begun again, the trace on
+// afterwards; a session the runtime refuses: no trace started.
+void frame_trace_sessions() {
+    const auto mean = [](const Seen& x, const char* what) { return mean_of(trace_values(x.log, what)); };
+    fg::trace::set_launch_value(1);
+    Run first = trace_run(8, 15, 7, 240);
+    first.otherQueueFirst = true;
+    const Seen a = play(first);
+    const double lag = mean(a, "its queue "),
+                 elsewhereFirst = mean(a, "first submissions not on the game's direct queue ");
+    gate("frame_trace_other_queue",
+         !a.errors && lag >= 0 && lag < 3 && elsewhereFirst > 20 &&
+             mean(a, "the frame before's GPU done to this begin ") > 6,
+         "a second queue first after each wait: the game's queue reached " + std::to_string(lag).substr(0, 5) +
+             " ms after its first submit, first submissions elsewhere " + std::to_string(elsewhereFirst).substr(0, 5) +
+             " a second, the frame before's GPU done to this begin " +
+             std::to_string(mean(a, "the frame before's GPU done to this begin ")).substr(0, 5) + " ms");
+    fg::trace::set_launch_value(1);
+    Run raw = trace_run(8, 15, 7, 240);
+    raw.rawBinding = true;
+    const Seen b = play(raw);
+    gate(
+        "frame_trace_raw_binding",
+        !b.errors && count_of(b.log, "frame trace, ") >= 4 && mean(b, "the frame before's GPU done to this begin ") > 6,
+        "a second session on the game's own queue (another vtable than the wrapper's): " +
+            n(count_of(b.log, "frame trace, ")) + " lines, the frame before's GPU done to this begin " +
+            std::to_string(mean(b, "the frame before's GPU done to this begin ")).substr(0, 5) + " ms");
+    fg::trace::set_launch_value(1);
+    Run again = trace_run(8, 15, 7, 360);
+    again.restartAt = 120;
+    const Seen c = play(again);
+    const size_t at = c.log.find("frame trace: the session's end");
+    const int after = at == std::string::npos ? 0 : count_of(c.log.substr(at), "framegen paced d3d12: frame trace, ");
+    gate("frame_trace_restart", !c.errors && at != std::string::npos && after >= 3,
+         "the session ended and begun again: per-second lines after its end " + n(after));
+    fg::trace::set_launch_value(1);
+    Run refused = trace_run(8, 15, 7, 20);
+    refused.refuseOurQueue = true;
+    const Seen d = play(refused);
+    gate("frame_trace_refused", count_of(d.log, "frame trace: hooked") == 0,
+         "a session the runtime refuses: the trace started " + n(count_of(d.log, "frame trace: hooked")) + " times");
+    fg::trace::set_launch_value(0);
+    std::fflush(stdout);
+}
+
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.
 void overlay() {
     Run r;
@@ -1945,6 +2016,7 @@ int SIM_QVFR_TEST_MAIN() {
     within("automatic", 300, automatic);
     within("automatic_split", 240, automatic_split);
     within("frame_trace", 240, frame_trace);
+    within("frame_trace_sessions", 240, frame_trace_sessions);
     within("overlay", 90, overlay);
     within("switch_live", 90, switch_live);
     within("held_two_frames", 90, held_two_frames);

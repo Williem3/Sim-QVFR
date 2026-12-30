@@ -21,6 +21,7 @@ struct FrameRecord {
     // Its ExecuteCommandLists from our xrWaitFrame's return to the pacer's next call, any thread, any queue but ours
     // (0 none); `elsewhere` of them not on the binding's queue
     int64_t firstSubmit = 0, lastSubmit = 0;
+    int64_t firstDirect = 0;  // its first on the game's direct queue (where the GPU start is Signalled)
     int submits = 0, elsewhere = 0;
     int inFlight =
         -1;  // its frames ended before whose GPU end its queue hadn't passed at its xrBeginFrame (-1 not known)
@@ -41,7 +42,7 @@ struct Segments {
     double waitToSubmit = -1;    // our xrWaitFrame's return to its first submission (before or after its begin)
     double submitToEnd = -1;     // its last submission to its xrEndFrame call
     double endToWait = -1;       // its xrEndFrame call to the pacer's next xrWaitFrame call
-    double queueLag = -1;        // its first submission to its queue reaching it (the queue still busy before)
+    double queueLag = -1;        // its first submission on its direct queue to that queue reaching it (busy before)
     double gpuAfterEnd = -1;     // its xrEndFrame call to its queue passing the frame's end
     double gpu = -1;             // its queue from the first submission reached to the frame's end passed
     double prevGpuToBegin = -1;  // the frame before's GPU end to this xrBeginFrame call (small: a CPU after its GPU)
@@ -60,7 +61,7 @@ inline Segments segments_of(const FrameRecord& f) {
     s.waitToSubmit = ms_between(f.waitReturn, f.firstSubmit);
     s.submitToEnd = ms_between(f.lastSubmit, f.endCall);
     s.endToWait = ms_between(f.endCall, f.nextWaitCall);
-    s.queueLag = ms_between(f.firstSubmit, f.gpuStart);
+    s.queueLag = ms_between(f.firstDirect, f.gpuStart);
     s.gpuAfterEnd = ms_between(f.endCall, f.gpuEnd);
     s.gpu = ms_between(f.gpuStart, f.gpuEnd);
     s.prevGpuToBegin = f.prevGpuEnd > 0 && f.beginCall > 0 ? (double)(f.beginCall - f.prevGpuEnd) / 1e6 : -1;
@@ -151,7 +152,8 @@ namespace simqvfr::layer::framegen_paced_d3d12::trace {
 void set_launch_value(int value);
 // The session's device and the game's queue (the binding's): the hooks, its fence and its thread, if the launch asked.
 void start(ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12CommandQueue* ourQueue);
-void stop();  // the session's end: its thread ends, the hooks stay (they pass everything through)
+void session_ended();  // xrEndSession: the figures said and started afresh; the trace goes on (begun again)
+void stop();           // the session gone: its thread ends, the hooks stay (they pass everything through)
 // The key's value now (live): 0 records nothing; a new value other than 0 dumps the next 64 frames, one line each (1 ->
 // 3, say); a live 2 doesn't add the Present hook the launch didn't make.
 void live(int value);
@@ -170,5 +172,6 @@ void presenter_end_return();
 const char* hook_present_for_tests(ID3D12Device* device);
 void set_recording_for_tests(bool on);
 uint64_t presents_seen_for_tests();
+void* execute_slot_for_tests(ID3D12CommandQueue* q);  // the queue's vtable's ExecuteCommandLists slot now
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::trace
