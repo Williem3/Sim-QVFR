@@ -1278,6 +1278,24 @@ void automatic() {
     control("automatic_gpu", track.toFullNs != 0,
             "the GPU 30 ms a frame, its time ignored: to the full rate " + n(track.toFullNs != 0) + " (" +
                 n(count_of(gi.log, "automatic: to the full rate")) + " lines)");
+    // The game held 25 ms each frame in xrBeginFrame for a free stand-in (ours, as ACE's frames are there): that hold
+    // is ours, not the game's CPU need, so a light game still reaches the full rate.
+    fg::set_begin_hold_for_tests(25);
+    const Seen bh = automatic_run(2.0, 260);
+    const bool beginFull = track.toFullNs != 0;
+    const Seen bhc = automatic_run(2.0, 170, [] {
+        fg::Faults f;
+        f.beginHoldUncounted = true;
+        return f;
+    }());
+    const bool uncountedFull = track.toFullNs != 0;
+    fg::set_begin_hold_for_tests(0);
+    gate("automatic_begin_hold", !bh.errors && beginFull && count_of(bh.log, "the game's need,") > 0,
+         "25 ms held in xrBeginFrame each frame: to the full rate " + n(beginFull) + "; the need line " +
+             n(count_of(bh.log, "the game's need,")));
+    control("automatic_begin_hold", !uncountedFull,
+            "the hold counted as the game's CPU: to the full rate " + n(uncountedFull) + " (" +
+                n(count_of(bhc.log, "automatic: to the full rate")) + " lines)");
     // A GPU time not known is never 0: 2x stays, said once.
     const Seen u = automatic_run(fg::kGpuUnknown, 170);
     const int said = count_of(u.log, "the game's GPU time not known");

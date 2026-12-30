@@ -336,6 +336,7 @@ bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result) {
         s->ours.wait(read, kReadWaitLimitMs - kReadWaitMs);
     }
     lock.lock();
+    g.heldNs += clock_ns() - from;  // (ours: off Automatic's CPU need, as the D3D11 engine's image wait)
     g.stats.imageWait.add(clock_ns() - from);
     return true;
 }

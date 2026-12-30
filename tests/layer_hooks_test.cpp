@@ -1,6 +1,8 @@
 // Offline checks of the layer's hooks against fake runtime calls: the bounded waits on its own swapchain images, the
 // game's swapchains and spaces going, live settings, and the settings menu's ini writes.
 #include "layer/layer.h"
+#include "engine/multiview/msaa_vectors.h"
+#include "engine/periphery_mip.h"
 #include "../src/games/ace/game.h"
 
 #include <cstdio>
@@ -240,6 +242,38 @@ int SIM_QVFR_TEST_MAIN() {
         DeleteFileW(ini.c_str());
         std::printf("live reload: applied=%d, no re-read=%d\n", applied ? 1 : 0, quiet ? 1 : 0);
         ok &= applied && quiet;
+    }
+
+    // A framegen_* key changed alone (the framegen-only path, live_apply_framegen) is applied too:
+    // [experiment] framegen_msaa_vectors set live without any other key changing turns the MSAA vectors on.
+    {
+        using namespace simqvfr;
+        using namespace simqvfr::layer;
+        wchar_t temp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring ini = std::wstring(temp) + L"sim-qvfr-live-framegen-test.ini";
+        WritePrivateProfileStringW(L"experiment", L"framegen_msaa_vectors", L"0", ini.c_str());
+        WritePrivateProfileStringW(L"experiment", L"focus_percent", L"35", ini.c_str());
+        live = Live{};
+        live.ini = ini;
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
+        GetFileAttributesExW(ini.c_str(), GetFileExInfoStandard, &attributes);
+        live.written = attributes.ftLastWriteTime;
+        mv12::set_msaa_vectors(false, 150, 1000, 300, 20);
+        live_reload();  // points the ini worker at the file
+        ini_worker_sync();
+        live_reload();
+        Sleep(20);
+        WritePrivateProfileStringW(L"experiment", L"framegen_msaa_vectors", L"1", ini.c_str());
+        live_reload();
+        ini_worker_sync();
+        live_reload();
+        const bool on = mv12::impl::msaaVectorsOn.load();
+        mv12::set_msaa_vectors(false, 150, 1000, 300, 20);
+        live = Live{};
+        DeleteFileW(ini.c_str());
+        std::printf("framegen_* alone live: framegen_msaa_vectors=1 applied=%d (the framegen-only path)\n", on ? 1 : 0);
+        ok &= on;
     }
 
     // The settings menu opens (its first key press) and steps a value into the ini, without a session

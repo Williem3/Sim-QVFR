@@ -52,6 +52,7 @@ std::atomic<double> testGpuMs{kGpuFromLoad};
 std::atomic<bool> gpuLoadAsked{false};  // the GPU's load sampled for Automatic this session (probe/gpu_load.h)
 std::atomic<Block> blockNow{Block::Off};
 std::atomic<bool> copyAtLaunch{false};
+std::atomic<int> beginHoldForTestsMs{0};
 constexpr double kShowEveryMs = 1000;  // a reason that comes and goes: at most a line a second
 std::atomic<bool> runtimeKept{false};  // a runtime session kept at its end (the instance is kept with it)  // the picture's objects let go with the game's queue not past our copies
 
@@ -237,7 +238,8 @@ void feed_automatic(Session& s, int64_t at, double busy) {
         gpu = (int64_t)(busy / 100.0 * (double)interval) - (g.armed ? warpGpuNs.load() : 0);
         source = "the GPU's load (every process, its busiest engine) over the frame's interval, less our warp's own";
     }
-    if (gpu <= 0) {
+    const bool unknown = gpu <= 0;
+    if (unknown) {
         if (!std::exchange(g.gpuUnknownLogged, true))
             logf(
                 "framegen paced d3d12: automatic: the game's GPU time not known (%s): counted as its whole interval, "
@@ -247,7 +249,9 @@ void feed_automatic(Session& s, int64_t at, double busy) {
     } else if (!std::exchange(g.gpuSourceLogged, true)) {
         logf("framegen paced d3d12: automatic: the game's GPU time from %s (%.2f ms now)", source, ms_of(gpu));
     }
-    const Automatic::Switch sw = g.automatic.frame(at, period, interval, std::max<int64_t>(0, interval - held), gpu);
+    const int64_t cpu = std::max<int64_t>(0, interval - held);
+    g.need.add(cpu, gpu, unknown);
+    const Automatic::Switch sw = g.automatic.frame(at, period, interval, cpu, gpu);
     if (!sw.happened) return;
     if (sw.to == Automatic::Mode::Full)
         logf(
@@ -386,6 +390,10 @@ void reason_for_tests(Block b) {
     show(b);
 }
 
+void set_begin_hold_for_tests(int ms) {
+    beginHoldForTestsMs = ms;
+}
+
 void set_copy_at_launch(bool on) {
     copyAtLaunch = on;
 }
@@ -430,9 +438,15 @@ void log_window(bool always) {
         s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.wentBack,
         (U)s.heldBack, (U)s.handedOut, (U)s.gameWaits);
     const Automatic::Time t = g.automatic.take_time();
+    const Need need = std::exchange(g.need, Need{});
     if (settings().automatic && t.twoXSeconds + t.fullSeconds > 0)
-        logf("framegen paced d3d12: automatic: %.1f s at 2x, %.1f s at the full rate, %d changes", t.twoXSeconds,
-             t.fullSeconds, t.switches);
+        logf(
+            "framegen paced d3d12: automatic: %.1f s at 2x, %.1f s at the full rate, %d changes; the game's need, %u "
+            "frames: CPU %.2f / %.2f ms, GPU %.2f / %.2f ms (average / longest; not known in %u, counted as the "
+            "interval), the full rate under %.2f ms",
+            t.twoXSeconds, t.fullSeconds, t.switches, need.frames, need.frames ? ms_of(need.cpuSum) / need.frames : 0.0,
+            ms_of(need.cpuMax), need.frames ? ms_of(need.gpuSum) / need.frames : 0.0, ms_of(need.gpuMax), need.unknown,
+            ms_of(g.automatic.return_need_ns()));
     if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs || s.pastLimit)
         logf(
             "framegen paced d3d12: pictures: moved on %llu (back %llu); the picture before kept, or the frame shown as "
@@ -759,6 +773,14 @@ XrResult begin_frame(XrSession session) {
         });
     };
     while (!all_free() && clock_ns() - from < kHoldNs) s->changed.wait_for(lock, std::chrono::milliseconds(1));
+    if (const int ms = beginHoldForTestsMs.load()) {  // (the tests: a stand-in that frees only so late)
+        lock.unlock();
+        Sleep((DWORD)ms);
+        lock.lock();
+    }
+    // Our hold, not the game's work: Automatic takes it off the frame's interval as the pace's (the D3D11 engine's
+    // image wait, chains.cpp, likewise).
+    if (!g.faults.beginHoldUncounted) g.heldNs += clock_ns() - from;
     g.stats.held.add(clock_ns() - from);
     return XR_SUCCESS;
 }

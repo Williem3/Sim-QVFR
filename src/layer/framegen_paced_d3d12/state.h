@@ -303,6 +303,18 @@ struct Session {
 };
 using SessionPtr = std::shared_ptr<Session>;
 
+// Automatic's inputs over the log's second (feed_automatic): the game's CPU and GPU need it was fed.
+struct Need {
+    unsigned frames = 0, unknown = 0;
+    int64_t cpuSum = 0, cpuMax = 0, gpuSum = 0, gpuMax = 0;
+    void add(int64_t cpu, int64_t gpu, bool gpuUnknown) {
+        ++frames;
+        unknown += gpuUnknown;
+        cpuSum += cpu, gpuSum += gpu;
+        cpuMax = std::max(cpuMax, cpu), gpuMax = std::max(gpuMax, gpu);
+    }
+};
+
 struct State {
     std::mutex m;
     Api api;
@@ -325,6 +337,7 @@ struct State {
     Automatic automatic;
     int belowPercent = 0, headroomPercent = 0;
     int64_t lastEndNs = 0, heldNs = 0;
+    Need need;
     bool gpuUnknownLogged = false, gpuSourceLogged = false;
     bool unconfirmedLogged = false;  // a whole multiple of the period without the runtime's word, said (once a session)
     // show(): the reason last logged, when, and the changes since (a reason that comes and goes: a line a second).

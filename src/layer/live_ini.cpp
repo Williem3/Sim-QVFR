@@ -162,6 +162,9 @@ void live_resolution(const LiveSettings& l) {
 // (IniSnapshot::framegenOnly).
 void live_apply_framegen(const LiveSettings& l) {
     framegen_note_ini_applied();
+    // ([experiment] framegen_msaa_vectors*: framegen_* keys, so here; a change of them alone comes only this way)
+    mv12::set_msaa_vectors(l.fgMsaaVectors, l.fgMsaaVectorsCockpitCm, l.fgMsaaVectorsLimitPpm, l.fgMsaaVectorsCutCm,
+                           l.fgMsaaVectorsCutDeg);
     framegen_paced::live(l);  // (nothing where engine core runs)
     framegen_paced_d3d12::live(l);
     if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
@@ -251,8 +254,6 @@ void live_apply(const LiveSettings& l) {
     mv12::set_msaa_trace(l.mvMsaaTrace);
     mv12::set_msaa_vectors_log(l.mvMsaaVectorsLog);
     mv12::set_msaa_depth_fill_own_list(l.mvMsaaDepthFillOwn);
-    mv12::set_msaa_vectors(l.fgMsaaVectors, l.fgMsaaVectorsCockpitCm, l.fgMsaaVectorsLimitPpm, l.fgMsaaVectorsCutCm,
-                           l.fgMsaaVectorsCutDeg);
     mv12::set_live_slice1_msaa(l.mvLiveSlice1Msaa);
     mv12::set_focus_textures_msaa(l.mvFocusTexturesMsaa);
     mv12::set_shadow_dump(l.mvShadowDump);             // (logs a change itself: "... shadow dump")
