@@ -254,6 +254,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_msaa_trace(l.mvMsaaTrace);
     mv12::set_msaa_vectors_log(l.mvMsaaVectorsLog);
     mv12::set_object_motion_log(l.mvObjectMotionLog);  // ([experiment] ace_object_motion_log)
+    mv12::set_object_motion(l.mvObjectMotion);         // ([experiment] ace_object_motion)
     mv12::set_msaa_depth_fill_own_list(l.mvMsaaDepthFillOwn);
     mv12::set_live_slice1_msaa(l.mvLiveSlice1Msaa);
     mv12::set_focus_textures_msaa(l.mvFocusTexturesMsaa);

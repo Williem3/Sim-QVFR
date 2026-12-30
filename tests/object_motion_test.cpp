@@ -21,6 +21,9 @@
 #include "engine/periphery_mip.h"
 #include "engine/multiview/logic_object_motion.h"
 #include "engine/multiview/object_motion_tests.h"
+#include "engine/multiview/object_volumes.h"
+#include "engine/multiview/object_volumes_tests.h"
+#include "engine/multiview/msaa_vectors_shader.h"
 #include "test_util.h"
 
 namespace mv = simqvfr::mv12;
@@ -238,6 +241,9 @@ bool make(Gpu& g) {
 
 // Frame f: `n` objects' blocks written (the first `moving` driving), one draw each with its root-2 block, submitted,
 // the layer's end of frame. Returns the CPU time of recording the draws (us).
+void (*frameEnd)(Gpu&) = nullptr;  // (the volumes' test: our own list at the frame's end)
+bool distinctMeshes = false;       // (each draw its own base vertex: its own mesh)
+
 double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     const size_t base = static_cast<size_t>(f % 2) * 2048 * 256;
     for (int i = 0; i < n; ++i) {
@@ -257,13 +263,14 @@ double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n; ++i) {
         g.l->SetGraphicsRootConstantBufferView(2, va + base + static_cast<UINT64>(i) * 256);
-        g.l->DrawIndexedInstanced(3, i == 0 ? 1 : 2, 0, 0, 0);  // (one tyre-like draw: its parameters logged)
+        g.l->DrawIndexedInstanced(3, i == 0 ? 1 : 2, 0, distinctMeshes ? i : 0, 0);  // (draw 0 tyre-like)
     }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     g.l->Close();
     ID3D12CommandList* lists[] = {g.l.Get()};
     g.q->ExecuteCommandLists(1, lists);
     mv::object_motion_frame();
+    if (frameEnd) frameEnd(g);
     g.wait();
     mv::Geometry geo;
     geo.box = 0.5;
@@ -325,6 +332,10 @@ void recorder() {
                 std::to_string(late.movingPrevIsBefore));
     mv::set_object_motion_log(false);
     heaps_checked("the pairs read, the key off again");
+    if (!GetEnvironmentVariableW(L"OBJ_TEST_NO_VOLUMES", nullptr, 0)) {
+        volumes(g, f);
+        heaps_checked("the volumes run");
+    }
     const double perOff = off / 4 / kN, perArmed = armedFrames ? armed / armedFrames / kN : 0,
                  perOn = plainFrames ? on / plainFrames / kN : 0;
     std::printf(
@@ -335,12 +346,196 @@ void recorder() {
          "a sampled frame's extra per draw " + std::to_string(perArmed - perOff) + " us (bounded by 5 us)");
 }
 
+// ---- B: the moving draws as volumes (the volumes' entry handed by the test: what it is given is checked)
+
+void volume_rules() {
+    // A wheel's bounds: a cylinder about its narrow axis; a body's: a box. Control: a 10 m block is no wheel.
+    const float wlo[3] = {-0.33f, -0.33f, -0.12f}, whi[3] = {0.33f, 0.33f, 0.12f};
+    const float blo[3] = {-1.0f, -0.65f, -2.3f}, bhi[3] = {1.0f, 0.65f, 2.3f};
+    const mv::ObjVolumeShape w = mv::obj_volume_shape(wlo, whi), body = mv::obj_volume_shape(blo, bhi);
+    gate("volume_shape",
+         w.shape == SQVFR_VOLUME_CYLINDER && w.axis[2] == 1 && std::fabs(w.extents[0] - 0.33f) < 1e-5f &&
+             std::fabs(w.extents[1] - 0.12f) < 1e-5f && body.shape == SQVFR_VOLUME_BOX &&
+             std::fabs(body.extents[2] - 2.3f) < 1e-5f,
+         "wheel: shape " + std::to_string(w.shape) + " radius " + std::to_string(w.extents[0]) + " half width " +
+             std::to_string(w.extents[1]) + "; body: shape " + std::to_string(body.shape));
+    const float glo[3] = {-5, -5, -5}, ghi[3] = {5, 5, 5};
+    control("volume_shape", mv::obj_volume_shape(glo, ghi).shape != SQVFR_VOLUME_CYLINDER,
+            "a 10 m block taken as a wheel: " + std::to_string(mv::obj_volume_shape(glo, ghi).shape));
+    // More than 256 moving parts: 256 taken, the nearest first; control: parts that never moved aren't taken.
+    std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+    std::vector<uint64_t> slots;
+    for (uint32_t i = 0; i < 400; ++i) {
+        mv::ObjMesh m;
+        m.bounds = true, m.lo[0] = m.lo[1] = m.lo[2] = -1, m.hi[0] = m.hi[1] = m.hi[2] = 1;
+        m.place[2] = 5.0f + static_cast<float>(i);  // (slot i at 5 + i metres)
+        m.lastMoved = i < 390 ? 100 : 0, m.lastSeen = 100;
+        meshes[1000 + i] = m;
+        slots.push_back(1000 + i);
+    }
+    const float cam[3] = {};
+    const std::vector<uint32_t> pick = mv::obj_pick(slots, meshes, 101, 60, cam, SQVFR_VECTORS_MAX_VOLUMES);
+    bool nearest = pick.size() == 256;
+    for (size_t i = 0; nearest && i < pick.size(); ++i) nearest = pick[i] == i;
+    gate("volume_pick", nearest,
+         "400 parts, 390 moving: taken " + std::to_string(pick.size()) + ", nearest first " + (nearest ? "yes" : "no"));
+    uint32_t stillTaken = 0;
+    for (uint32_t s : mv::obj_pick(slots, meshes, 101, 60, cam, 400)) stillTaken += s >= 390 ? 1 : 0;
+    const std::vector<uint32_t> late = mv::obj_pick(slots, meshes, 100 + 61, 60, cam, 400);
+    control("volume_pick", stillTaken == 0 && late.empty(),
+            "parts that never moved taken " + std::to_string(stillTaken) + ", parts last moved 61 frames ago taken " +
+                std::to_string(late.size()));
+}
+
+struct FakeApply {
+    uint32_t calls = 0, count = 0, most = 0;
+    bool shapeOk = true;
+    std::string why;
+};
+FakeApply fake;
+ComPtr<ID3D12Resource> volRows;
+ComPtr<ID3D12GraphicsCommandList> volList;
+ComPtr<ID3D12CommandAllocator> volAl;
+bool volCurrentWrong = false;
+
+bool fake_apply(const char*, const SqvfrVectorsView& in, const simqvfr::d3d12_volumes::Target& t,
+                simqvfr::d3d12_volumes::Result* r) {
+    ++fake.calls;
+    fake.count = in.volumeCount, fake.most = std::max(fake.most, in.volumeCount);
+    const auto bad = [&](const char* w) { fake.shapeOk = false, fake.why = w; };
+    if (in.volumeBuffer != in.volumeBufferBefore || in.volumeOffset != 0 || t.volumeOffsetBefore != 64 ||
+        in.volumeStride != 256)
+        bad("the matrices' place (one block: world +0, prevWorld +64, 256 a draw)");
+    if (in.cameraBuffer != volRows.Get() || in.viewOffset != mv::kMvvRowsBytes ||
+        t.viewOffsetBefore != mv::kMvvRowsBytes)
+        bad("the camera's view (our identity after the slots)");
+    if (in.volumeCount > SQVFR_VECTORS_MAX_VOLUMES || !in.headBoxOn) bad("more than 256, or no head box");
+    if (t.motionState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) bad("the motion's state");
+    r->taken = static_cast<int32_t>(in.volumeCount), r->drawn = true;
+    return true;
+}
+
+// The rows of both parities: an inverse block (rows 3-6) and its inverse (7-10), the previous (11-14).
+void write_rows(Gpu& g) {
+    std::vector<float> rows((mv::kMvvRowsBytes + 64) / 4, 0.0f);
+    for (uint32_t s = 0; s < 4; ++s) {
+        float* r = rows.data() + s * mv::kMvvSlotBytes / 4 + 4;
+        for (int k = 0; k < 4; ++k) {
+            r[4 * (3 + k) + k] = k < 3 ? 2.0f : 1.0f;
+            r[4 * (7 + k) + k] = k < 3 ? (volCurrentWrong ? 3.0f : 0.5f) : 1.0f;
+            r[4 * (11 + k) + k] = k < 3 ? 0.5f : 1.0f;
+        }
+    }
+    std::memcpy(g.mapped + (3ull << 20) + 4096, rows.data(), rows.size() * 4);
+    volAl->Reset();
+    volList->Reset(volAl.Get(), nullptr);
+    volList->CopyBufferRegion(volRows.Get(), 0, g.up.Get(), (3ull << 20) + 4096, mv::kMvvRowsBytes);
+    volList->Close();
+    ID3D12CommandList* l[] = {volList.Get()};
+    g.q->ExecuteCommandLists(1, l);
+    g.wait();
+}
+
+// The frame's end as msaa_vectors_frame runs it: read-backs in, the next armed, each eye's volumes, the copies.
+void volumes_frame_end(Gpu& g) {
+    const uint32_t now = static_cast<uint32_t>(mv::impl::frames.load() + 1);
+    mv::impl::vol_frame(now);
+    volAl->Reset();
+    volList->Reset(volAl.Get(), nullptr);
+    for (int e = 0; e < 2; ++e) {
+        mv::impl::VolCall c;
+        c.list = volList.Get(), c.eye = e, c.now = now, c.motion = g.ib.Get(), c.depth = g.ib.Get(),
+        c.rows = volRows.Get();
+        c.rect[2] = c.rect[3] = 64;
+        const uint32_t slotAt = (static_cast<uint32_t>(e) * 2 + (now & 1)) * mv::kMvvSlotBytes + 16;
+        c.nowOffset = slotAt + 16 * 7, c.beforeOffset = slotAt + 16 * 11, c.identityOffset = mv::kMvvRowsBytes;
+        mv::impl::vol_apply(c);
+    }
+    mv::impl::vol_after(volList.Get(), now, volRows.Get(), mv::kMvvRowsBytes, 3);
+    volList->Close();
+    ID3D12CommandList* l[] = {volList.Get()};
+    g.q->ExecuteCommandLists(1, l);
+    mv::impl::vol_submitted(g.q.Get(), now);
+}
+
+void volumes(Gpu& g, int& f) {
+    constexpr int kN = 1000;
+    g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&volAl));
+    g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, volAl.Get(), nullptr, IID_PPV_ARGS(&volList));
+    volList->Close();
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                0,
+                                mv::kMvvRowsBytes + 64,
+                                1,
+                                1,
+                                1,
+                                DXGI_FORMAT_UNKNOWN,
+                                {1, 0},
+                                D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                D3D12_RESOURCE_FLAG_NONE};
+    g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                   IID_PPV_ARGS(&volRows));
+    write_rows(g);
+    distinctMeshes = true;
+    frameEnd = volumes_frame_end;
+    // Keys off: nothing armed, nothing made.
+    for (int k = 0; k < 3; ++k) frame(g, f++, kN, 30);
+    const mv::VolumesTestCounts off = mv::object_volumes_counts_for_tests();
+    gate("volumes_keys_off", off.readBacks == 0 && fake.calls == 0 && !mv::impl::vol_wanted(),
+         "read-backs " + std::to_string(off.readBacks) + ", volume calls " + std::to_string(fake.calls) +
+             ", motion textures drawable " + (mv::impl::vol_wanted() ? "yes" : "no"));
+    mv::object_volumes_apply_for_tests(fake_apply);
+    mv::set_object_motion(true);
+    // A static scene: proven, but no volume handed (the camera's vectors as they are, bit for bit).
+    for (int k = 0; k < 12; ++k) frame(g, f++, kN, 0);
+    const mv::VolumesTestCounts still = mv::object_volumes_counts_for_tests();
+    gate("volumes_static", still.readBacks >= 4 && fake.calls == 0,
+         "static scene: read-backs " + std::to_string(still.readBacks) + ", proven " + (still.proven ? "yes" : "no") +
+             " (" + (still.offWhy ? still.offWhy : "") + "), volume calls " + std::to_string(fake.calls));
+    // 30 moving: proven, then 30 volumes an eye, handed as the route hands them.
+    for (int k = 0; k < 12; ++k) frame(g, f++, kN, 30);
+    const mv::VolumesTestCounts moving = mv::object_volumes_counts_for_tests();
+    gate("volumes_moving", moving.proven && fake.calls > 0 && fake.count == 30 && fake.shapeOk,
+         "proven " + std::string(moving.proven ? "yes" : "no") + ", calls " + std::to_string(fake.calls) +
+             ", volumes the last call " + std::to_string(fake.count) + ", handed right " +
+             (fake.shapeOk ? "yes" : "no: " + fake.why));
+    // More than 256 moving parts: 256 a call.
+    for (int k = 0; k < 6; ++k) frame(g, f++, kN, 400);
+    gate("volumes_most", fake.count == 256 && fake.most == 256,
+         "400 moving: volumes the last call " + std::to_string(fake.count) + ", most " + std::to_string(fake.most));
+    // Control: prevWorld a frame late: off, no more calls.
+    for (int k = 0; k < 6; ++k) frame(g, f++, kN, 30, 2);
+    const uint32_t lateCalls = fake.calls;
+    for (int k = 0; k < 4; ++k) frame(g, f++, kN, 30, 2);
+    const mv::VolumesTestCounts late = mv::object_volumes_counts_for_tests();
+    control("volumes_prev_world", !late.proven && fake.calls == lateCalls,
+            std::string("prevWorld a frame late: proven ") + (late.proven ? "yes" : "no") + " (" +
+                (late.offWhy ? late.offWhy : "") + "), calls since " + std::to_string(fake.calls - lateCalls));
+    // Control: the current block isn't the inverse's inverse: off.
+    for (int k = 0; k < 8; ++k) frame(g, f++, kN, 30);
+    const uint32_t backCalls = fake.calls;
+    volCurrentWrong = true;
+    write_rows(g);
+    for (int k = 0; k < 6; ++k) frame(g, f++, kN, 30);
+    const uint32_t wrongFrom = fake.calls;
+    for (int k = 0; k < 4; ++k) frame(g, f++, kN, 30);
+    control("volumes_current_block", backCalls > lateCalls && fake.calls == wrongFrom,
+            "back on after prevWorld came right: calls " + std::to_string(backCalls - lateCalls) +
+                "; the current block not the inverse's inverse: calls since " + std::to_string(fake.calls - wrongFrom));
+    // The identity in our rows buffer, after the slots.
+    mv::set_object_motion(false);
+    frameEnd = nullptr, distinctMeshes = false;
+    mv::object_volumes_apply_for_tests(nullptr);
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (a crash keeps every line printed before it)
     heaps_checked("start");
     logic();
+    volume_rules();
     heaps_checked("after the rules");
     recorder();
     heaps_checked("the recorder's objects let go");

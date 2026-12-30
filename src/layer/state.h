@@ -381,6 +381,7 @@ struct LiveSettings {
     bool mvResolveCensus = false, mvMsaaTrace = false, mvLiveSlice1Msaa = true;
     bool mvMsaaVectorsLog = false;    // [experiment] ace_msaa_vectors_log
     bool mvObjectMotionLog = false;   // [experiment] ace_object_motion_log
+    bool mvObjectMotion = false;      // [experiment] ace_object_motion
     bool mvMsaaDepthFillOwn = false;  // [experiment] ace_msaa_depth_fill_own_list
     bool fgMsaaVectors = false;       // [experiment] framegen_msaa_vectors
     uint32_t fgMsaaVectorsCockpitCm = 150;  // [experiment] framegen_msaa_vectors_cockpit_cm

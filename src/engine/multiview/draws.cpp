@@ -1,6 +1,7 @@
 // The draw hooks: a stereo draw made again for the focus views (split, grouped or instanced), and CopyResource.
 #include "engine/multiview/draws.h"
 #include "engine/multiview/object_motion.h"
+#include "engine/multiview/object_volumes.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -544,7 +545,8 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
-    if (!ownCalls) obj_draw_hook(l, s, c, i);  // ([experiment] ace_object_motion_log: a sampled frame's blocks)
+    if (!ownCalls) obj_draw_hook(l, s, c, i);
+    if (!ownCalls) vol_draw_hook(l, s, c, si, bv);  // ([experiment] ace_object_motion: each draw's block copied)  // ([experiment] ace_object_motion_log: a sampled frame's blocks)
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
     if (liveGpuTimeOn.load(std::memory_order_relaxed)) lg_list_open(l, s.recordGen);
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);

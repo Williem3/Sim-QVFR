@@ -20,6 +20,7 @@
 #include "engine/multiview/logic_msaa_vectors_log.h"
 #include "engine/multiview/msaa_vectors_shader.h"
 #include "engine/multiview/msaa_vectors_tests.h"
+#include "engine/multiview/object_volumes.h"
 
 #include <d3dcompiler.h>
 
@@ -94,6 +95,7 @@ struct Mvv {
     uint64_t setRetire[2] = {};
     // The depth room the latest resolve read (under the lock, with its generation: checked again before any use).
     ID3D12Resource* roomNow = nullptr;
+    int inverseRow = -1, previousRow = -1;  // (the resolve's, as last recorded: the object volumes' camera)
     uint64_t roomGen = 0;
     uint32_t roomStamp = 0;  // (the frame it was read in, recorded or refused)
     // This frame's copies: the game's lists they were recorded in, and how often and where each was submitted since.
@@ -295,7 +297,7 @@ bool mvv_setup() {
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, back{D3D12_HEAP_TYPE_READBACK};
-    bd.Width = kMvvRowsBytes;
+    bd.Width = kMvvRowsBytes + 64;  // (an identity matrix of the object volumes' after the slots)
     if (FAILED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&mvv.rows))))
         return fail("our rows buffer not made");
@@ -583,6 +585,7 @@ void mvv_resolve(List* l, ListState& s) {
             static_cast<unsigned long long>(pipe->hash), static_cast<void*>(room), r.offsetRow, r.offsetComp, r.inverse,
             r.previous, n, r.yUp ? "up" : "down");
     mvv.roomNow = room, mvv.roomGen = roomGen, mvv.roomStamp = stamp;
+    mvv.inverseRow = r.inverse, mvv.previousRow = r.previous;
     if (mvv.copyRoom != room || mvv.copyRoomGen != roomGen || !mvv.copy[0] || !mvv.copyRoot)
         return refuse("our depth copy isn't made for this depth room at its size yet (made at the frame's end)");
     D3D12_RESOURCE_STATES st{};
@@ -707,6 +710,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     }
     if (!mvv_on() || !is_active() || !device || !queue) return mvv_sweep_old();  // (the key off: old objects still go)
     const uint32_t now = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
+    vol_frame(now);  // ([experiment] ace_object_motion: read-backs taken in, the next frame's draws armed)
     std::unique_lock<std::mutex> lock(mvv.lock);
     const uint32_t wasStamp = mvv.wasStamp;
     float wasQ[2][4], wasP[2][3], wasTan[2][4];
@@ -811,8 +815,11 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
             FgEntry& en = v.ring[at[e]];
             en.tag.made = false;
             const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            // ([experiment] ace_object_motion: the volumes draw into the motion: a render target too)
             const D3D12_RESOURCE_FLAGS uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            if (!fg_texture(en.motion, w, h, DXGI_FORMAT_R16G16_FLOAT, rest, uav) ||
+            const D3D12_RESOURCE_FLAGS motionFlags =
+                vol_wanted() ? uav | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : uav;
+            if (!fg_texture(en.motion, w, h, DXGI_FORMAT_R16G16_FLOAT, rest, motionFlags) ||
                 !fg_texture(en.depth, w, h, DXGI_FORMAT_R32_FLOAT, rest, uav))
                 return not_made("a ring texture of ours not made (the memory guard, or a format D3D12 refused)");
             if (en.reactive) {
@@ -883,6 +890,24 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
             cl->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         }
         cl->ResourceBarrier(nb, back);
+        // ([experiment] ace_object_motion: the moving draws' volumes over the camera's vectors, an eye at a time; the
+        // proof below reads its own buffer, not the motion)
+        if (vol_wanted() && mvv.inverseRow >= 0 && mvv.previousRow >= 0) {
+            for (int e = 0; e < 2; ++e) {
+                FgEntry& en = fg.views[e].ring[at[e]];
+                VolCall vc;
+                vc.list = cl, vc.eye = e, vc.now = now;
+                vc.motion = en.motion.Get(), vc.depth = depthIn, vc.rows = mvv.rows.Get();
+                vc.rect[2] = static_cast<int>(w), vc.rect[3] = static_cast<int>(h);
+                vc.terms[0] = terms[e][0], vc.terms[1] = terms[e][1];
+                const uint32_t slotAt = (static_cast<uint32_t>(e) * 2 + (now & 1)) * kMvvSlotBytes + 16;
+                vc.nowOffset = slotAt + 16 * static_cast<uint32_t>(mvv.inverseRow + 4);
+                vc.beforeOffset = slotAt + 16 * static_cast<uint32_t>(mvv.previousRow);
+                vc.identityOffset = kMvvRowsBytes;
+                vol_apply(vc);
+            }
+            vol_after(cl, now, mvv.rows.Get(), kMvvRowsBytes, static_cast<uint32_t>(mvv.inverseRow));
+        }
         cl->CopyBufferRegion(mvv.proofBack.Get(), static_cast<UINT64>(proofAt) * kMvvProofBytes, mvv.proof.Get(), 0,
                              kMvvProofBytes);
         D3D12_RESOURCE_BARRIER rest{};
@@ -938,6 +963,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         queue->ExecuteCommandLists(1, ours);
         queue->Signal(fence.Get(), value);
     }
+    vol_submitted(queue.Get(), now);
     if (!allowed) return;
     {
         std::lock_guard<std::mutex> f(fg.lock);
