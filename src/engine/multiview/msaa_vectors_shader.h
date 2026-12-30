@@ -14,6 +14,11 @@ namespace simqvfr::mv12 {
 // rows | offset component << 8, 0) then 32 float4 rows of the resolve's constant buffer.
 inline constexpr uint32_t kMvvSlotBytes = 16 + 32 * 16;
 inline constexpr uint32_t kMvvRowsBytes = 4 * kMvvSlotBytes;
+// After the slots: an identity matrix (64 bytes, the object volumes'), then per slot the camera's place as a
+// translation matrix T(camera) (64 bytes each: the inverse block's third row over its w), which takes the game's
+// camera-relative worlds into the rows' world ([experiment] ace_object_motion).
+inline constexpr uint32_t kMvvIdentityAt = kMvvRowsBytes, kMvvCameraAt = kMvvRowsBytes + 64;
+inline constexpr uint32_t kMvvRowsBufferBytes = kMvvRowsBytes + 64 + 4 * 64;
 
 // At the game's resolve, on its list: its constant buffer (its own root CBV address) into the eye's slot, the eye by
 // the viewport row's offset (past `half`: the right eye's). b1: stamp, packed indices, rows | component, half.
@@ -27,6 +32,16 @@ RWByteAddressBuffer o : register(u0);
     const uint at = (eye * 2 + (stamp & 1)) * 528;
     if (i == 0) o.Store4(at, uint4(stamp, packed, rowsComp, 0));
     if (i < n) o.Store4(at + 16 + i * 16, asuint(g[i]));
+    if (i == 31) {  // (the camera's place: (0, 0, 1, 0) through the inverse block, row vectors)
+        const uint I = (packed >> 8) & 255;
+        const float4 c = I + 2 < 32 ? g[I + 2] : float4(0, 0, 0, 0);
+        const float3 p = abs(c.w) > 1e-20 ? c.xyz / c.w : float3(0, 0, 0);
+        const uint t = 2112 + 64 + (eye * 2 + (stamp & 1)) * 64;
+        o.Store4(t, asuint(float4(1, 0, 0, 0)));
+        o.Store4(t + 16, asuint(float4(0, 1, 0, 0)));
+        o.Store4(t + 32, asuint(float4(0, 0, 1, 0)));
+        o.Store4(t + 48, asuint(float4(p, 1)));
+    }
 })";
 
 // At the game's resolve, on its list after the rows pass: the eye's part of the depth room (slice 0, mip 0) into our
@@ -55,6 +70,9 @@ RWTexture2D<float> copyOut : register(u0);
 // frame's previous not the identity within the limits (or not finite), 16 a camera cut (the camera moved or turned
 // past the limits since last frame, by the inverse blocks' own camera place and axes).
 inline constexpr uint32_t kMvvProofEyeBytes = 32;
+// After both eyes' verdicts: per eye a 64-bit word, 0 when the eye's frame is proven, 1 when not (a camera cut among
+// the reasons): the camera's vectors are put back over the object volumes on it, so a frame shown as drawn gets none.
+inline constexpr uint32_t kMvvProofPredicateAt = 2 * kMvvProofEyeBytes;
 inline constexpr char kMvvVectorsCs[] = R"(
 ByteAddressBuffer rows : register(t0);
 Texture2DArray<float> depthIn : register(t1);
@@ -151,6 +169,7 @@ float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r
     if (id.x == 0 && id.y == 0) {
         proof.Store4(eye * 32, uint4(proven ? 1 : why, asuint(worst), hn.x, hb.x));
         proof.Store4(eye * 32 + 16, uint4(jv, asuint(carried.x), asuint(carried.y), 0));
+        proof.Store2(64 + eye * 8, uint2(proven ? 0 : 1, 0));  // (kMvvProofPredicateAt: the volumes' predicate)
     }
     if (id.x >= (uint)w || id.y >= (uint)h) return;
     const float4 vp = row_at(sn, R);

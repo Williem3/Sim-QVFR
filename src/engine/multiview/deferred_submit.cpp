@@ -23,6 +23,7 @@
 #include "engine/multiview/final_pass.h"
 #include "engine/multiview/deferred_capture.h"
 #include "engine/multiview/msaa_vectors.h"
+#include "engine/multiview/object_volumes.h"
 #include "engine/multiview/deferred_camera.h"
 #include "engine/multiview/live_mirror.h"
 #include "engine/multiview/live_gpu_time.h"
@@ -569,6 +570,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
         // ([experiment] ace_multiview_live_patch_ahead: our list of patches before each list that recorded them)
         if (!live_ahead_submit(q, n, cmds)) executeOriginal(q, n, cmds);
         if (mvv_on()) mvv_submitted(q, n, cmds);  // ([experiment] framegen_msaa_vectors: once the call returned)
+        if (vol_wanted()) vol_game_submitted(q, n, cmds);  // ([experiment] ace_object_motion: its lists' proof)
         aa_deferred(q, n, cmds);
     };
     if (focusCullMode.load(std::memory_order_relaxed) == 1) cull_submitted(n, cmds);  // (stage 3's order check)

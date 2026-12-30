@@ -45,6 +45,7 @@ int SIM_QVFR_TEST_MAIN() {
     host_focus_mask_mesh();
     host_vectors_older_mod();
     host_vectors_volumes_older_mod();
+    host_vectors_volumes_d3d12_older_mod();
     host_upscale_older_mod();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);

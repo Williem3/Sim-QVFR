@@ -111,7 +111,8 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvMsaaTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_msaa_trace", 0, ini) != 0;
     l.mvMsaaVectorsLog = GetPrivateProfileIntW(L"experiment", L"ace_msaa_vectors_log", 0, ini) != 0;
     l.mvObjectMotionLog = GetPrivateProfileIntW(L"experiment", L"ace_object_motion_log", 0, ini) != 0;
-    l.mvObjectMotion = GetPrivateProfileIntW(L"experiment", L"ace_object_motion", 0, ini) != 0;
+    l.mvObjectMotion = std::clamp<int>(GetPrivateProfileIntW(L"experiment", L"ace_object_motion", 0, ini), 0, 2);
+    l.mvObjectMotionOwn = GetPrivateProfileIntW(L"experiment", L"ace_object_motion_own", 0, ini) != 0;
     l.mvMsaaDepthFillOwn = GetPrivateProfileIntW(L"experiment", L"ace_msaa_depth_fill_own_list", 0, ini) != 0;
     l.fgMsaaVectors = GetPrivateProfileIntW(L"experiment", L"framegen_msaa_vectors", 0, ini) != 0;
     l.fgMsaaVectorsCockpitCm =
@@ -728,7 +729,7 @@ void load_experiment() {
     mv12::set_msaa_trace(settings.mvMsaaTrace);
     mv12::set_msaa_vectors_log(settings.mvMsaaVectorsLog);
     mv12::set_object_motion_log(settings.mvObjectMotionLog);
-    mv12::set_object_motion(settings.mvObjectMotion);
+    mv12::set_object_motion_mode(settings.mvObjectMotion, settings.mvObjectMotionOwn);
     mv12::set_msaa_depth_fill_own_list(settings.mvMsaaDepthFillOwn);
     mv12::set_msaa_vectors(settings.fgMsaaVectors, settings.fgMsaaVectorsCockpitCm, settings.fgMsaaVectorsLimitPpm,
                            settings.fgMsaaVectorsCutCm, settings.fgMsaaVectorsCutDeg);

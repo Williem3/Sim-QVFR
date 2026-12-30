@@ -277,7 +277,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/wine.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/screen_changes.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/dxil_tiles.cpp src/engine/dxil_sky.cpp src/engine/shader_dump.cpp src/engine/multiview/core.cpp src/engine/multiview/hook_entries.cpp src/engine/multiview/resource_guard.cpp src/engine/multiview/rooms.cpp src/engine/multiview/view_records.cpp src/engine/multiview/twins.cpp src/engine/multiview/pipelines.cpp src/engine/multiview/focus_textures.cpp src/engine/multiview/live_eyes.cpp src/engine/multiview/live_consts.cpp src/engine/multiview/live_passes.cpp src/engine/multiview/live_mirror.cpp src/engine/multiview/live_gpu_time.cpp src/engine/multiview/live_ahead.cpp src/engine/multiview/focus_corners.cpp src/engine/multiview/shadow_dump.cpp src/engine/multiview/cbv_readback.cpp src/engine/multiview/dxc_notice.cpp src/engine/multiview/live_specks.cpp src/engine/multiview/dispatch_probe.cpp src/engine/multiview/leave_out.cpp src/engine/multiview/list_hooks.cpp src/engine/multiview/census.cpp src/engine/multiview/tile_wipe.cpp src/engine/multiview/state_hooks.cpp src/engine/multiview/draw_binds.cpp src/engine/multiview/draws.cpp src/engine/multiview/barriers_debug.cpp src/engine/multiview/focus_cull.cpp src/engine/multiview/focus_cull_passes.cpp src/engine/multiview/post_chain.cpp src/engine/multiview/display_tail.cpp src/engine/multiview/focus_aa_jitter.cpp src/engine/multiview/sky_eye.cpp src/engine/multiview/focus_aa_jobs.cpp src/engine/multiview/ghost_probe.cpp src/engine/multiview/ghost_audit.cpp src/engine/multiview/instance_doubling.cpp src/engine/multiview/screen_masks.cpp src/engine/multiview/mask_producers.cpp src/engine/multiview/mask_scaled.cpp src/engine/multiview/slice1_fresh.cpp src/engine/multiview/slice_probe.cpp src/engine/multiview/msaa_resolve.cpp src/engine/multiview/msaa_diag.cpp src/engine/multiview/msaa_vectors_log.cpp src/engine/multiview/msaa_vectors.cpp src/engine/multiview/object_motion.cpp src/engine/multiview/object_volumes.cpp src/engine/multiview/post_prepare.cpp src/engine/multiview/final_pass.cpp src/engine/multiview/deferred_capture.cpp src/engine/multiview/deferred_camera.cpp src/engine/multiview/deferred_submit.cpp src/engine/multiview/start.cpp src/engine/multiview/frame_checks.cpp src/engine/multiview/focus_frame.cpp src/engine/multiview/frame.cpp src/engine/multiview/api_debug.cpp src/engine/multiview/api_focus.cpp src/engine/multiview/focus_aa.cpp src/engine/multiview/framegen.cpp src/engine/multiview/framegen_maker.cpp src/engine/multiview/state.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/screen_changes.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/d3d12_volumes.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/dxil_tiles.cpp src/engine/dxil_sky.cpp src/engine/shader_dump.cpp src/engine/multiview/core.cpp src/engine/multiview/hook_entries.cpp src/engine/multiview/resource_guard.cpp src/engine/multiview/rooms.cpp src/engine/multiview/view_records.cpp src/engine/multiview/twins.cpp src/engine/multiview/pipelines.cpp src/engine/multiview/focus_textures.cpp src/engine/multiview/live_eyes.cpp src/engine/multiview/live_consts.cpp src/engine/multiview/live_passes.cpp src/engine/multiview/live_mirror.cpp src/engine/multiview/live_gpu_time.cpp src/engine/multiview/live_ahead.cpp src/engine/multiview/focus_corners.cpp src/engine/multiview/shadow_dump.cpp src/engine/multiview/cbv_readback.cpp src/engine/multiview/dxc_notice.cpp src/engine/multiview/live_specks.cpp src/engine/multiview/dispatch_probe.cpp src/engine/multiview/leave_out.cpp src/engine/multiview/list_hooks.cpp src/engine/multiview/census.cpp src/engine/multiview/tile_wipe.cpp src/engine/multiview/state_hooks.cpp src/engine/multiview/draw_binds.cpp src/engine/multiview/draws.cpp src/engine/multiview/barriers_debug.cpp src/engine/multiview/focus_cull.cpp src/engine/multiview/focus_cull_passes.cpp src/engine/multiview/post_chain.cpp src/engine/multiview/display_tail.cpp src/engine/multiview/focus_aa_jitter.cpp src/engine/multiview/sky_eye.cpp src/engine/multiview/focus_aa_jobs.cpp src/engine/multiview/ghost_probe.cpp src/engine/multiview/ghost_audit.cpp src/engine/multiview/instance_doubling.cpp src/engine/multiview/screen_masks.cpp src/engine/multiview/mask_producers.cpp src/engine/multiview/mask_scaled.cpp src/engine/multiview/slice1_fresh.cpp src/engine/multiview/slice_probe.cpp src/engine/multiview/msaa_resolve.cpp src/engine/multiview/msaa_diag.cpp src/engine/multiview/msaa_vectors_log.cpp src/engine/multiview/msaa_vectors.cpp src/engine/multiview/object_motion.cpp src/engine/multiview/object_volumes.cpp src/engine/multiview/post_prepare.cpp src/engine/multiview/final_pass.cpp src/engine/multiview/deferred_capture.cpp src/engine/multiview/deferred_camera.cpp src/engine/multiview/deferred_submit.cpp src/engine/multiview/start.cpp src/engine/multiview/frame_checks.cpp src/engine/multiview/focus_frame.cpp src/engine/multiview/frame.cpp src/engine/multiview/api_debug.cpp src/engine/multiview/api_focus.cpp src/engine/multiview/focus_aa.cpp src/engine/multiview/framegen.cpp src/engine/multiview/framegen_maker.cpp src/engine/multiview/state.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -784,6 +784,36 @@ target_include_directories(object_motion_test PRIVATE src ${THIRD_PARTY}/openxr/
 target_compile_definitions(object_motion_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(object_motion_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(object_motion_test PRIVATE sim_qvfr_core d3d12 dxgi d3dcompiler)
+# [experiment] ace_object_motion through the real d3d12_volumes::apply(), as pixels: scene 1 (motion).
+sim_qvfr_test(object_volumes_motion_test tests/object_volumes_pixels.cpp)
+target_include_directories(object_volumes_motion_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(object_volumes_motion_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX OVP_SCENE=1)
+target_compile_options(object_volumes_motion_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(object_volumes_motion_test PRIVATE sim_qvfr_core d3d12 dxgi d3dcompiler)
+# [experiment] ace_object_motion through the real d3d12_volumes::apply(), as pixels: scene 2 (head).
+sim_qvfr_test(object_volumes_head_test tests/object_volumes_pixels.cpp)
+target_include_directories(object_volumes_head_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(object_volumes_head_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX OVP_SCENE=2)
+target_compile_options(object_volumes_head_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(object_volumes_head_test PRIVATE sim_qvfr_core d3d12 dxgi d3dcompiler)
+# [experiment] ace_object_motion through the real d3d12_volumes::apply(), as pixels: scene 3 (wheel).
+sim_qvfr_test(object_volumes_wheel_test tests/object_volumes_pixels.cpp)
+target_include_directories(object_volumes_wheel_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(object_volumes_wheel_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX OVP_SCENE=3)
+target_compile_options(object_volumes_wheel_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(object_volumes_wheel_test PRIVATE sim_qvfr_core d3d12 dxgi d3dcompiler)
+# [experiment] ace_object_motion through the real d3d12_volumes::apply(), as pixels: scene 4 (cars).
+sim_qvfr_test(object_volumes_cars_test tests/object_volumes_pixels.cpp)
+target_include_directories(object_volumes_cars_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(object_volumes_cars_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX OVP_SCENE=4)
+target_compile_options(object_volumes_cars_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(object_volumes_cars_test PRIVATE sim_qvfr_core d3d12 dxgi d3dcompiler)
+# [experiment] ace_object_motion through the real d3d12_volumes::apply(), as pixels: scene 5 (worlds about the camera now).
+sim_qvfr_test(object_volumes_relative_test tests/object_volumes_pixels.cpp)
+target_include_directories(object_volumes_relative_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(object_volumes_relative_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX OVP_SCENE=5)
+target_compile_options(object_volumes_relative_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(object_volumes_relative_test PRIVATE sim_qvfr_core d3d12 dxgi d3dcompiler)
 target_compile_definitions(d3d12_multiview_framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_framegen_test PRIVATE /W4 /permissive- /utf-8)
 # The focus views' home beyond slice 1 (report only): its pure rules (tests/focus_home_test.cpp).
@@ -1216,7 +1246,7 @@ sim_qvfr_test(mod_api_test
   tests/mod_api_test/main.cpp tests/mod_api_test/common.cpp tests/mod_api_test/structs.cpp
   tests/mod_api_test/trust.cpp tests/mod_api_test/loader.cpp tests/mod_api_test/host_table.cpp
   tests/mod_api_test/adapter.cpp tests/mod_api_test/framegen.cpp tests/mod_api_test/d3d12_multiview_append.cpp
-  tests/mod_api_test/older_mods.cpp)
+  tests/mod_api_test/older_mods.cpp tests/mod_api_test/vectors_d3d12_older.cpp)
 target_compile_definitions(mod_api_test PRIVATE "SQVFR_HELLO_DLL=L\"$<TARGET_FILE:sqvfr_mod_hello>\"")
 add_dependencies(mod_api_test sqvfr_mod_hello)
 # Assetto Corsa's mod (built with the SDK alone, above): mod_api_test loads it as the loader does.
@@ -1225,7 +1255,7 @@ add_dependencies(mod_api_test sim_qvfr_ac)
 target_include_directories(mod_api_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(mod_api_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(mod_api_test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(mod_api_test PRIVATE sim_qvfr_core d3d11)
+target_link_libraries(mod_api_test PRIVATE sim_qvfr_core d3d11 d3d12 dxgi)
 if(SIM_QVFR_SCS_AS_MOD)
   target_compile_definitions(mod_api_test PRIVATE SIM_QVFR_SCS_AS_MOD)
 endif()
@@ -1435,6 +1465,14 @@ target_include_directories(vectors_service_test PRIVATE src ${THIRD_PARTY}/openx
 target_compile_definitions(vectors_service_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(vectors_service_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(vectors_service_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# The moving volumes on D3D12 against D3D11's, the same scenes through both on WARP devices, each against the analytic
+# answer and against each other (tests/vectors_volumes_d3d12_test.cpp).
+sim_qvfr_test(vectors_volumes_d3d12_test tests/vectors_volumes_d3d12_test.cpp)
+target_include_directories(vectors_volumes_d3d12_test PRIVATE src tests ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(vectors_volumes_d3d12_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(vectors_volumes_d3d12_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(vectors_volumes_d3d12_test PRIVATE sim_qvfr_core d3d11 d3d12 dxgi d3dcompiler)
 
 # sdk/schemas/mod.schema.json against every shipped mod.json and the SDK's examples, and its optional keys
 # (tools/check_mod_schema.py): only where Python with jsonschema is found at configure time.
@@ -2650,11 +2688,11 @@ set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen
 set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
-  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test d3d12_multiview_framegen_test object_motion_test focus_outline_test framegen_interp_test framegen_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test d3d12_multiview_framegen_test object_motion_test object_volumes_motion_test object_volumes_head_test object_volumes_wheel_test object_volumes_cars_test object_volumes_relative_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_thin_test
   framegen_paced_d3d12_dump_replay_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
-  framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
+  framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test vectors_volumes_d3d12_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test

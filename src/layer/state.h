@@ -382,7 +382,8 @@ struct LiveSettings {
     bool mvResolveCensus = false, mvMsaaTrace = false, mvLiveSlice1Msaa = true;
     bool mvMsaaVectorsLog = false;    // [experiment] ace_msaa_vectors_log
     bool mvObjectMotionLog = false;   // [experiment] ace_object_motion_log
-    bool mvObjectMotion = false;      // [experiment] ace_object_motion
+    int mvObjectMotion = 0;           // [experiment] ace_object_motion (1 on, 2 the copies only)
+    bool mvObjectMotionOwn = false;   // [experiment] ace_object_motion_own
     bool mvMsaaDepthFillOwn = false;  // [experiment] ace_msaa_depth_fill_own_list
     bool fgMsaaVectors = false;       // [experiment] framegen_msaa_vectors
     uint32_t fgMsaaVectorsCockpitCm = 150;  // [experiment] framegen_msaa_vectors_cockpit_cm

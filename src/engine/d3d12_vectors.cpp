@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/d3d12_volumes.h"
 #include "log.h"
 #include "mod_api/mod.hpp"
 
@@ -466,6 +467,7 @@ struct Tex2D {
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     uint64_t bytes = 0;
+    D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
 };
 
 struct EyeFlowState {
@@ -532,8 +534,7 @@ void release_tex(D3D12State& s, Tex2D& t) {
 
 bool ensure_tex(D3D12State& s, Tex2D& t, UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags,
                 D3D12_RESOURCE_STATES initState) {
-    if (t.res && t.w == w && t.h == h && t.fmt == fmt)
-        return true;
+    if (t.res && t.w == w && t.h == h && t.fmt == fmt && (flags & ~t.flags) == 0) return true;
     release_tex(s, t);
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -553,6 +554,7 @@ bool ensure_tex(D3D12State& s, Tex2D& t, UINT w, UINT h, DXGI_FORMAT fmt, D3D12_
     t.w = w;
     t.h = h;
     t.fmt = fmt;
+    t.flags = flags;
     t.state = initState;
     t.bytes = approx_tex_bytes(w, h, fmt);
     s.totalBytes += t.bytes;
@@ -821,7 +823,8 @@ void set_queue(ID3D12CommandQueue* queue) {
     gState.queue = queue;
 }
 
-int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, SqvfrVectorsOut* out) {
+int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, SqvfrVectorsOut* out,
+             unsigned long long frame, unsigned long long serial) {
     if (!cmdListPtr || !in.depth || !out || in.view < 0 || in.view >= kViews ||
         (in.purpose != SQVFR_VECTORS_FRAMEGEN && in.purpose != SQVFR_VECTORS_UPSCALER))
         return 0;
@@ -862,7 +865,12 @@ int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, Sq
     const UINT w = static_cast<UINT>(r[2]);
     const UINT h = static_cast<UINT>(r[3]);
     ViewSlot& slot = gState.slots[in.view][in.purpose];
-    if (!ensure_tex(gState, slot.geomMotion, w, h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    // Moving volumes draw onto the vectors as a render target: the flag only once a call hands volumes (a view
+    // without them keeps the texture as it always was).
+    const D3D12_RESOURCE_FLAGS motionFlags =
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+        (in.volumeCount ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+    if (!ensure_tex(gState, slot.geomMotion, w, h, DXGI_FORMAT_R16G16_FLOAT, motionFlags,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
         !ensure_tex(gState, slot.depthOut, w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -945,6 +953,24 @@ int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, Sq
     }
     transition_tex(cl.Get(), slot.geomMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition_tex(cl.Get(), slot.depthOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    // Moving volumes onto the geometric vectors (every call: one without volumes only moves their frame-before chain
+    // on, records nothing and makes nothing). This path takes its cameras as numbers.
+    d3d12_volumes::Result volumes;
+    {
+        SqvfrVectorsView vin = in;
+        vin.cameraBuffer = vin.cameraBufferBefore = nullptr;
+        d3d12_volumes::Target vt;
+        vt.list = cl.Get();
+        vt.motion = slot.geomMotion.res.Get();
+        vt.motionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        vt.frame = frame, vt.serial = serial;
+        d3d12_volumes::apply(modId, vin, vt, &volumes);
+        if (volumes.drawn) {  // (its graphics work set its own heap)
+            cl->SetDescriptorHeaps(1, heaps);
+            cl->SetComputeRootSignature(gState.rootSig.Get());
+        }
+    }
 
     // Stage 2 & 3: Optional Hybrid Optical Flow.
     ID3D12Resource* finalMotion = slot.geomMotion.res.Get();
@@ -1194,6 +1220,13 @@ int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, Sq
     res.motionTexture = finalMotion;
     res.depthTexture = slot.depthOut.res.Get();
     res.volumesLateCalls = -1;
+    if (in.volumeCount) {  // (a call without volumes reports as before: every count 0, the late calls -1)
+        res.volumesTaken = volumes.taken, res.volumesSkipped = volumes.skipped,
+        res.volumesWithBefore = volumes.withBefore;
+        res.volumesPaired = volumes.paired, res.volumesJumped = volumes.jumped, res.volumesUnpaired = volumes.unpaired;
+        res.volumesNoInverse = volumes.noInverse, res.volumesLateCalls = volumes.lateCalls;
+        res.volumesGeneral = volumes.general, res.volumesThroughParent = volumes.throughParent;
+    }
     res.flowBackend = flowBackendUsed;
     res.flowActive = flowActive;
     res.flowReplacedPct = -1;
@@ -1202,11 +1235,13 @@ int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, Sq
 }
 
 uint64_t vram_bytes() {
+    const uint64_t volumes = d3d12_volumes::live_bytes();  // (the moving volumes' live objects: what a shed frees)
     std::lock_guard guard(gState.lock);
-    return gState.totalBytes;
+    return gState.totalBytes + volumes;
 }
 
 void shed_memory() {
+    d3d12_volumes::shed_memory();
     std::lock_guard guard(gState.lock);
     for (int v = 0; v < kViews; ++v)
         for (int p = 0; p < kPurposes; ++p) {
@@ -1225,6 +1260,7 @@ void shed_memory() {
 }
 
 void session_ended() {
+    d3d12_volumes::session_ended();
     std::lock_guard guard(gState.lock);
     for (int v = 0; v < kViews; ++v)
         for (int p = 0; p < kPurposes; ++p) {

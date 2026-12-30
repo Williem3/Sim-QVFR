@@ -33,6 +33,8 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
+std::atomic<bool> mvvResolveSeen{false};  // (the object volumes' gate: a resolve recorded this session)
+
 std::atomic<bool> msaaVectorsOn{false};
 
 namespace {
@@ -96,6 +98,10 @@ struct Mvv {
     // The depth room the latest resolve read (under the lock, with its generation: checked again before any use).
     ID3D12Resource* roomNow = nullptr;
     int inverseRow = -1, previousRow = -1;  // (the resolve's, as last recorded: the object volumes' camera)
+    int offsetRow = -1, offsetComp = 0;     // (... its viewport offset: each eye's place in the depth copy)
+    bool cutSeen = false;                   // (the last proof read back saw a camera cut: the volumes' line once)
+    ComPtr<ID3D12Resource> volKeep[2];      // (each eye's camera vectors kept before the volumes, put back if unproven)
+    bool keepSaid = false;                  // (the "no copy" line once a run of them)
     uint64_t roomGen = 0;
     uint32_t roomStamp = 0;  // (the frame it was read in, recorded or refused)
     // This frame's copies: the game's lists they were recorded in, and how often and where each was submitted since.
@@ -143,6 +149,7 @@ void mvv_reset_for(ID3D12Device* d) {
                                               mvv.vecPso,   mvv.copyPso,   mvv.rows,     mvv.proof,
                                               mvv.proofBack, mvv.heap,     mvv.copy[0],  mvv.copy[1]};
         for (const auto& l : mvv.lists) held.push_back(l.a), held.push_back(l.l);
+        held.push_back(mvv.volKeep[0]), held.push_back(mvv.volKeep[1]);
         const uint64_t completed = mvv.fence ? mvv.fence->GetCompletedValue() : UINT64_MAX;
         if (mvv.fence && !mvv_old_releasable(completed, mvv.fenceValue)) {
             logf(
@@ -157,10 +164,11 @@ void mvv_reset_for(ID3D12Device* d) {
     mvv.rowsPso.Reset(), mvv.vecPso.Reset(), mvv.copyPso.Reset();
     mvv.rows.Reset(), mvv.proof.Reset(), mvv.proofBack.Reset(), mvv.heap.Reset(), mvv.fence.Reset();
     mvv.copy[0].Reset(), mvv.copy[1].Reset();
+    mvv.volKeep[0].Reset(), mvv.volKeep[1].Reset();
     mvv.copyRoom = nullptr, mvv.copyRoomGen = 0, mvv.copyW = 0, mvv.copyH = 0;
     mvv.copyStamp = mvv.copyN = mvv.copyEyes = 0;
     mvv.roomNow = nullptr, mvv.roomGen = 0, mvv.roomStamp = 0;
-    mvv.inverseRow = mvv.previousRow = -1;
+    mvv.inverseRow = mvv.previousRow = -1, mvvResolveSeen.store(false);
     for (int i = 0; i < 2; ++i) mvv.setPending[i] = false, mvv.setRetire[i] = 0;
     mvvWatching.store(false);
     for (auto& l : mvv.lists) l = Mvv::Lst{};
@@ -298,11 +306,11 @@ bool mvv_setup() {
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, back{D3D12_HEAP_TYPE_READBACK};
-    bd.Width = kMvvRowsBytes + 64;  // (an identity matrix of the object volumes' after the slots)
+    bd.Width = kMvvRowsBufferBytes;  // (after the slots: the object volumes' identity and camera translations)
     if (FAILED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&mvv.rows))))
         return fail("our rows buffer not made");
-    bd.Width = kMvvProofBytes;
+    bd.Width = kMvvProofBytes + 16;  // (then the object volumes' predicate words: kMvvProofPredicateAt)
     if (FAILED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&mvv.proof))))
         return fail("our proof buffer not made");
@@ -370,10 +378,19 @@ void read_proofs(uint64_t done) {
         mvv_gate_proof(mvv.gate, p.stamp, ok);
         if (ok) {
             ++mvv.proven, ++mvv.secSeen[0];
+            mvv.cutSeen = false;
             continue;
         }
         ++mvv.unknown, ++mvv.secSeen[1];
         const uint32_t bits = w[0][0] != 1 ? w[0][0] : w[1][0];
+        const bool cut = (bits & 16) != 0;
+        if (cut && !mvv.cutSeen && vol_wanted())  // (once a cut: the camera's vectors were put back over the volumes)
+            logf(
+                "d3d12 multiview: object motion: frame stamp %u: the route saw a camera cut: no volumes, the frame "
+                "shown as drawn",
+                p.stamp);
+        mvv.cutSeen = cut;
+        if (cut) vol_cut(p.stamp);
         const bool fresh = mvv.unknownWhy.add(mvv_unknown_name(bits));
         if (fresh || mvv.failuresSaid < 8) {
             ++mvv.failuresSaid;
@@ -586,7 +603,8 @@ void mvv_resolve(List* l, ListState& s) {
             static_cast<unsigned long long>(pipe->hash), static_cast<void*>(room), r.offsetRow, r.offsetComp, r.inverse,
             r.previous, n, r.yUp ? "up" : "down");
     mvv.roomNow = room, mvv.roomGen = roomGen, mvv.roomStamp = stamp;
-    mvv.inverseRow = r.inverse, mvv.previousRow = r.previous;
+    mvv.inverseRow = r.inverse, mvv.previousRow = r.previous, mvv.offsetRow = r.offsetRow, mvv.offsetComp = r.offsetComp;
+    mvvResolveSeen.store(true, std::memory_order_relaxed);
     if (mvv.copyRoom != room || mvv.copyRoomGen != roomGen || !mvv.copy[0] || !mvv.copyRoot)
         return refuse("our depth copy isn't made for this depth room at its size yet (made at the frame's end)");
     D3D12_RESOURCE_STATES st{};
@@ -711,6 +729,9 @@ void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t c
 
 void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     using namespace impl;
+    // ([experiment] ace_object_motion: read-backs taken in, the next frame's draws armed; let go when the route stops)
+    vol_frame(static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1),
+              mvv_on() && is_active() && device && queue);
     if (msaaVectorsOn.load(std::memory_order_relaxed) && !opts.framegen) {
         mvvRearm.store(true);  // (the proofs afresh once frame generation is on)
         mvv_sweep_old();
@@ -722,7 +743,6 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     }
     if (!mvv_on() || !is_active() || !device || !queue) return mvv_sweep_old();  // (the key off: old objects still go)
     const uint32_t now = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
-    vol_frame(now);  // ([experiment] ace_object_motion: read-backs taken in, the next frame's draws armed)
     std::unique_lock<std::mutex> lock(mvv.lock);
     const uint32_t wasStamp = mvv.wasStamp;
     float wasQ[2][4], wasP[2][3], wasTan[2][4];
@@ -816,6 +836,10 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         log_line(
             "d3d12 multiview: framegen msaa vectors: the drawn jitter not known (no projection read): the matrices' "
             "own jitter is only reported, nothing taken out of the vectors");
+    const bool volumesOn = vol_wanted();  // ([experiment] ace_object_motion: read once for this recording)
+    if (!volumesOn)  // (the key off: the kept copies let go after the frames that may use them)
+        for (ComPtr<ID3D12Resource>& k : mvv.volKeep)
+            if (k) vram_unmade(kVramFramegen, alloc_bytes(device.Get(), k->GetDesc())), bury(std::move(k));
     int at[2] = {-1, -1};
     {
         std::lock_guard<std::mutex> f(fg.lock);
@@ -830,7 +854,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
             // ([experiment] ace_object_motion: the volumes draw into the motion: a render target too)
             const D3D12_RESOURCE_FLAGS uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             const D3D12_RESOURCE_FLAGS motionFlags =
-                vol_wanted() ? uav | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : uav;
+                volumesOn ? uav | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : uav;
             if (!fg_texture(en.motion, w, h, DXGI_FORMAT_R16G16_FLOAT, rest, motionFlags) ||
                 !fg_texture(en.depth, w, h, DXGI_FORMAT_R32_FLOAT, rest, uav))
                 return not_made("a ring texture of ours not made (the memory guard, or a format D3D12 refused)");
@@ -904,8 +928,10 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         cl->ResourceBarrier(nb, back);
         // ([experiment] ace_object_motion: the moving draws' volumes over the camera's vectors, an eye at a time; the
         // proof below reads its own buffer, not the motion)
-        if (vol_wanted() && mvv.inverseRow >= 0 && mvv.previousRow >= 0) {
+        if (volumesOn && mvv.inverseRow >= 0 && mvv.previousRow >= 0) {
+            const bool drawing = vol_drawing();  // (read once: a switch mid-frame takes the next frame)
             for (int e = 0; e < 2; ++e) {
+                if (!termsKnown[e]) continue;  // (the depth's terms: the volumes' points)
                 FgEntry& en = fg.views[e].ring[at[e]];
                 VolCall vc;
                 vc.list = cl, vc.eye = e, vc.now = now;
@@ -915,10 +941,30 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
                 const uint32_t slotAt = (static_cast<uint32_t>(e) * 2 + (now & 1)) * kMvvSlotBytes + 16;
                 vc.nowOffset = slotAt + 16 * static_cast<uint32_t>(mvv.inverseRow + 4);
                 vc.beforeOffset = slotAt + 16 * static_cast<uint32_t>(mvv.previousRow);
-                vc.identityOffset = kMvvRowsBytes;
+                vc.identityOffset = kMvvIdentityAt;
+                vc.cameraOffset = kMvvCameraAt + (static_cast<uint32_t>(e) * 2 + (now & 1)) * 64;
+                vc.fence = mvv.fence.Get(), vc.fenceValue = mvv.fenceValue + 1;  // (the value this list signals, below)
+                vc.cockpitM = cockpit, vc.roomGen = mvv.roomGen;
+                // (a frame the route shows as drawn, a camera cut among its reasons, keeps the camera's vectors: they
+                // are kept before the volumes and put back when the eye's proof word says not proven, one source,
+                // the route's own decision. apply() itself runs whole: its self-test and probe copies stay.)
+                const bool keep = drawing && fg_texture(mvv.volKeep[e], w, h, DXGI_FORMAT_R16G16_FLOAT,
+                                                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_NONE);
+                // (no copy to put back, the memory short: this eye gets no volume, said once a run of them)
+                if (drawing && !keep && !std::exchange(mvv.keepSaid, true))
+                    logf("d3d12 multiview: object motion: frame stamp %u eye %d: no copy of the camera's vectors made "
+                         "(memory): no volumes for the eye",
+                         now, e);
+                if (keep) mvv.keepSaid = false;
+                vc.mayDraw = keep;  // (the mode as read once this frame, and a copy kept)
+                if (keep) vol_keep(cl, en.motion.Get(), mvv.volKeep[e].Get());
                 vol_apply(vc);
+                if (keep)
+                    vol_put_back(cl, en.motion.Get(), mvv.volKeep[e].Get(), mvv.proof.Get(),
+                                 kMvvProofPredicateAt + static_cast<UINT64>(e) * 8, D3D12_RESOURCE_STATE_COPY_SOURCE);
             }
-            vol_after(cl, now, mvv.rows.Get(), kMvvRowsBytes, static_cast<uint32_t>(mvv.inverseRow));
+            vol_after(cl, now, mvv.rows.Get(), kMvvRowsBytes, static_cast<uint32_t>(mvv.inverseRow), mvv.offsetRow,
+                      mvv.offsetComp, mvv.roomGen);
         }
         cl->CopyBufferRegion(mvv.proofBack.Get(), static_cast<UINT64>(proofAt) * kMvvProofBytes, mvv.proof.Get(), 0,
                              kMvvProofBytes);

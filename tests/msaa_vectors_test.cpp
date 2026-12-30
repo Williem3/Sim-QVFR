@@ -481,8 +481,8 @@ bool gpu_setup(Gpu& g) {
     const D3D12_RESOURCE_FLAGS uavF = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (!buffer(up, 8 * 512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, g.cb) ||
         !buffer(def, kMvvRowsBytes, uavF, D3D12_RESOURCE_STATE_COMMON, g.rows) ||
-        !buffer(def, 2 * kMvvProofEyeBytes, uavF, D3D12_RESOURCE_STATE_COMMON, g.proof) ||
-        !buffer(rb, 2 * kMvvProofEyeBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.proofBack) ||
+        !buffer(def, kMvvProofPredicateAt + 16, uavF, D3D12_RESOURCE_STATE_COMMON, g.proof) ||
+        !buffer(rb, kMvvProofPredicateAt + 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.proofBack) ||
         !buffer(rb, 2 * 16384, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.back))
         return false;
     g.cb->Map(0, nullptr, reinterpret_cast<void**>(&g.cbMapped));
@@ -581,7 +581,8 @@ float half_to_float(uint16_t bits) {
 }
 struct Out {
     uint32_t proof[2][8] = {};  // (per eye: verdict, worst, stamps; the jitter's verdict, the change carried)
-    std::vector<float> v[2];  // x, y per pixel
+    uint64_t word[2] = {9, 9};  // (per eye: the object volumes' word, 0 proven, 1 not)
+    std::vector<float> v[2];    // x, y per pixel
 };
 struct Ks {
     MvvConsts k[2];
@@ -612,7 +613,7 @@ Out vectors_pass(Gpu& g, const Ks& ks) {
     to[2].Transition = {g.vec[0].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     to[3].Transition = {g.vec[1].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     g.l->ResourceBarrier(4, to);
-    g.l->CopyBufferRegion(g.proofBack.Get(), 0, g.proof.Get(), 0, 2 * kMvvProofEyeBytes);
+    g.l->CopyBufferRegion(g.proofBack.Get(), 0, g.proof.Get(), 0, kMvvProofPredicateAt + 16);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT vf{};
     const D3D12_RESOURCE_DESC vd = g.vec[0]->GetDesc();
     g.dev->GetCopyableFootprints(&vd, 0, 1, 0, &vf, nullptr, nullptr, nullptr);
@@ -633,6 +634,7 @@ Out vectors_pass(Gpu& g, const Ks& ks) {
     uint8_t* m = nullptr;
     g.proofBack->Map(0, nullptr, reinterpret_cast<void**>(&m));
     std::memcpy(o.proof, m, sizeof(o.proof));
+    std::memcpy(o.word, m + kMvvProofPredicateAt, sizeof(o.word));
     g.proofBack->Unmap(0, nullptr);
     g.back->Map(0, nullptr, reinterpret_cast<void**>(&m));
     for (int e = 0; e < 2; ++e) {
@@ -744,8 +746,11 @@ void gpu() {
     }
     const Out ok = vectors_pass(g, consts(11, true));
     const double okOff = compare(ok, true, cam, hd);
-    gate("gpu_proven", ok.proof[0][0] == 1 && ok.proof[1][0] == 1 && okOff <= 1 && cam > 0 && hd > 0,
-         "proof=" + std::to_string(ok.proof[0][0]) + "," + std::to_string(ok.proof[1][0]) +
+    gate("gpu_proven",
+         ok.proof[0][0] == 1 && ok.proof[1][0] == 1 && okOff <= 1 && cam > 0 && hd > 0 && ok.word[0] == 0 &&
+             ok.word[1] == 0,
+         "proof=" + std::to_string(ok.proof[0][0]) + "," + std::to_string(ok.proof[1][0]) + " volumes_word=" +
+             std::to_string(ok.word[0]) + "," + std::to_string(ok.word[1]) +
              " by_camera_px=" + std::to_string(cam) + " cockpit_by_head_px=" + std::to_string(hd) +
              " off_in_rounding_units=" + num(okOff) + worstAt);
     // 2. A frame missing: only stamp 21's rows (the slot before holds stamp 10).
@@ -777,9 +782,12 @@ void gpu() {
     }
     const Out cutOut = vectors_pass(g, consts(41, true));
     const double cutOff = compare(cutOut, false, cam, hd);
-    gate("gpu_camera_cut", cutOut.proof[0][0] == 16 && cutOut.proof[1][0] == 16 && cutOff <= 1 && cam == 0,
+    gate("gpu_camera_cut",
+         cutOut.proof[0][0] == 16 && cutOut.proof[1][0] == 16 && cutOff <= 1 && cam == 0 && cutOut.word[0] == 1 &&
+             cutOut.word[1] == 1,
          "proof_bits=" + std::to_string(cutOut.proof[0][0]) + "," + std::to_string(cutOut.proof[1][0]) +
-             " all_by_head=" + std::to_string(cam == 0) + " off=" + num(cutOff));
+             " all_by_head=" + std::to_string(cam == 0) + " off=" + num(cutOff) +
+             " volumes_word=" + std::to_string(cutOut.word[0]) + "," + std::to_string(cutOut.word[1]));
     // Control: the proof off: the camera's vectors handed for a frame whose rows don't prove.
     for (int e = 0; e < 2; ++e) {
         game_rows(g, e, e, inverse(vp[0]), vp[0]);

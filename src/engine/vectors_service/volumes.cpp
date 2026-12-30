@@ -167,144 +167,19 @@ std::string volume_buffer_problem(void* p, const char* which, const SqvfrVectors
     return "";
 }
 
-void matrix_floats(const double* m, float* out) {  // 4x4 as 8 float4: hi rows, then lo rows
-    for (int i = 0; i < 16; ++i) split(m[i], out[i], out[16 + i]);
-}
-
-// The most matrices a call takes (several volumes may share one; more than this: the volumes naming them skipped).
-constexpr unsigned kMaxMatrices = 1024;
-
 }  // namespace
 
 VolumeInput volume_input(const SqvfrVectorsView& in, ID3D11Device* device) {
     VolumeInput v;
-    char why[320];
-    v.handed = in.volumeCount;
-    if (in.volumeReserved) {  // (the core reads past it only when it means something; ignored)
-        char text[96];
-        std::snprintf(text, sizeof(text), "volumeReserved is %u, not 0: ignored", in.volumeReserved);
-        v.issues.emplace_back("reserved", text);
-    }
-    if (!in.volumeCount) return v;
-    const auto none = [&](const std::string& key, const std::string& reason) {
-        v.issues.emplace_back(key, reason);
-        v.skipped = v.handed, v.taken = 0, v.records.clear();
-        return v;
-    };
-    if (!in.volumes) {
-        std::snprintf(why, sizeof(why), "volumeCount %u but no volumes array: none taken", in.volumeCount);
-        return none("no array", why);
-    }
-    const uint32_t element = in.volumes->size;
-    if (element < kVolumeElementMin || element > kVolumeElementMax) {
-        std::snprintf(why, sizeof(why),
-                      "the first volume's size %u (the array's stride) is outside %u to %u bytes: none taken", element,
-                      kVolumeElementMin, kVolumeElementMax);
-        return none("element size", why);
-    }
-    const unsigned n = (std::min)(in.volumeCount, kMaxVolumes);
-    if (in.volumeCount > kMaxVolumes) {
-        std::snprintf(why, sizeof(why), "volumeCount %u is over the %u the core takes: the first %u taken",
-                      in.volumeCount, kMaxVolumes, kMaxVolumes);
-        v.issues.emplace_back("over the count", why);
-        v.skipped += in.volumeCount - kMaxVolumes;
-    }
-    if (in.volumeFlags & ~1u) v.issues.emplace_back("unknown flag", "a volume flag the core doesn't know (ignored)");
-    v.nearest = (in.volumeFlags & SQVFR_VECTORS_VOLUMES_PAIR_NEAREST) != 0;
-    if (in.volumeMaxMove > 0 && std::isfinite(in.volumeMaxMove))
-        v.maxMove = in.volumeMaxMove;
-    else if (in.volumeMaxMove != 0)
-        v.issues.emplace_back("max move",
-                              "volumeMaxMove below 0 or not finite: the default (10 times each volume's size) taken");
-    const unsigned asked = in.volumeMatrixCount ? in.volumeMatrixCount : in.volumeCount;
-    v.matrixCount = (std::min)(asked, kMaxMatrices);
-    if (asked > kMaxMatrices) {
-        std::snprintf(why, sizeof(why),
-                      "%u matrices are over the %u the core takes: the volumes naming the others skipped", asked,
-                      kMaxMatrices);
-        v.issues.emplace_back("over the matrices", why);
-    }
-    v.records.resize(n);
-    std::vector<uint32_t> parents(n);
-    for (unsigned i = 0; i < n; ++i) {
-        const SqvfrVectorsVolume sv = sqvfr::read_sized(sqvfr::sized_at(in.volumes, i));
-        v.records[i] = volume_record(sv);
-        parents[i] = sv.parent;
-        if (v.records[i].ok) resolve_matrix(sv, i, v.matrixCount, v.records[i]);
-    }
-    v.maxDepth = resolve_parents(v.records.data(), parents.data(), n);
-    for (const VolumeRecord& r : v.records)
-        if (!r.ok) {
-            std::snprintf(why, sizeof(why), "a volume skipped: %s", r.why);
-            v.issues.emplace_back(r.why, why);
-        }
-    const auto skipMatrix = [&](unsigned m, const char* reason) {  // every volume naming matrix m
-        for (VolumeRecord& r : v.records)
-            if (r.ok && r.matrix == m) {
-                r.ok = false, r.why = reason;
-                v.issues.emplace_back(reason, std::string("a volume skipped: ") + reason);
-            }
-    };
-    if (in.volumeMatrices) {
-        v.numbers = true;
-        v.beforeHanded = in.volumeMatricesBefore != nullptr;
-        v.now.assign(static_cast<size_t>(v.matrixCount) * 32, 0.0f);
-        if (v.beforeHanded) v.before.assign(static_cast<size_t>(v.matrixCount) * 32, 0.0f);
-        for (unsigned m = 0; m < v.matrixCount; ++m) {
-            const double* a = in.volumeMatrices + static_cast<size_t>(m) * 16;
-            if (finite_matrix(a))
-                matrix_floats(a, &v.now[static_cast<size_t>(m) * 32]);
-            else
-                skipMatrix(m, "a world matrix that isn't finite");
-            if (v.beforeHanded) {  // one not finite: no frame before for it (left zero)
-                const double* b = in.volumeMatricesBefore + static_cast<size_t>(m) * 16;
-                if (finite_matrix(b)) matrix_floats(b, &v.before[static_cast<size_t>(m) * 32]);
-            }
-        }
-    } else if (in.volumeBuffer) {
-        if (in.volumeLayout & ~1u) return none("layout bit", "a volume layout bit the core doesn't know: none taken");
-        std::string key;
-        std::string problem =
-            volume_buffer_problem(in.volumeBuffer, "volume buffer", in, v.matrixCount, device, v.buffer, v.region, key);
-        if (!problem.empty()) return none(key, problem + ": none taken");
-        v.offset = in.volumeOffset, v.stride = in.volumeStride;
-        v.columnMajor = (in.volumeLayout & SQVFR_VECTORS_CAMERA_COLUMN_MAJOR) != 0;
-        if (in.volumeBufferBefore) {
-            unsigned regionBefore = 0;
-            problem = volume_buffer_problem(in.volumeBufferBefore, "frame before's volume buffer", in, v.matrixCount,
-                                            device, v.bufferBefore, regionBefore, key);
-            if (problem.empty())
-                v.beforeHanded = true;
-            else
-                v.issues.emplace_back(key, problem + ": the core's own copy used instead"), v.bufferBefore.Reset();
-        }
-    } else {
-        return none("no matrices",
-                    "volumes without world matrices (neither volumeMatrices nor volumeBuffer): none taken");
-    }
-    for (const VolumeRecord& r : v.records) r.ok ? ++v.taken : ++v.skipped;
-    v.active = v.taken > 0;
-    // What decides whether another call in the frame hands the same input.
-    uint64_t h = fnv(&in.volumeCount, sizeof(in.volumeCount));
-    h = fnv(&v.matrixCount, sizeof(v.matrixCount), h);
-    h = fnv(&in.volumeFlags, sizeof(in.volumeFlags), h);
-    h = fnv(&v.maxMove, sizeof(v.maxMove), h);
-    h = fnv(&in.volumeLayout, sizeof(in.volumeLayout), h);
-    h = fnv(&in.volumeOffset, sizeof(in.volumeOffset), h);
-    h = fnv(&in.volumeStride, sizeof(in.volumeStride), h);
-    void* pointers[2] = {v.buffer.Get(), v.bufferBefore.Get()};
-    h = fnv(pointers, sizeof(pointers), h);
-    for (const VolumeRecord& r : v.records) {
-        h = fnv(&r.ok, sizeof(r.ok), h), h = fnv(&r.matrix, sizeof(r.matrix), h),
-        h = fnv(&r.parent, sizeof(r.parent), h);
-        h = fnv(&r.shape, sizeof(r.shape), h), h = fnv(&r.group, sizeof(r.group), h);
-        h = fnv(&r.flags, sizeof(r.flags), h);
-        h = fnv(r.centre, sizeof(r.centre), h), h = fnv(r.extents, sizeof(r.extents), h);
-        h = fnv(r.axis, sizeof(r.axis), h);
-    }
-    if (!v.now.empty()) h = fnv(v.now.data(), v.now.size() * sizeof(float), h);
-    if (!v.before.empty()) h = fnv(v.before.data(), v.before.size() * sizeof(float), h) ^ 1;
-    v.sig = h;
+    volume_input_common(
+        in, v, [&](void* p, bool before, unsigned count, unsigned& region, std::string& key, void*& iface) {
+            ComPtr<ID3D11Buffer>& out = before ? v.bufferBefore : v.buffer;
+            const std::string problem = volume_buffer_problem(
+                p, before ? "frame before's volume buffer" : "volume buffer", in, count, device, out, region, key);
+            if (before && !problem.empty()) out.Reset();
+            iface = out.Get();
+            return problem;
+        });
     return v;
 }
 
@@ -367,23 +242,6 @@ ID3D11DepthStencilView* volume_depth(State& s, ID3D11Device* device, unsigned w,
 }
 
 namespace {
-
-// The shapes as the shaders take them: per volume (shape, group low 16, group high 16, ok), (centre, object volume),
-// (extents, 1 wins over the head box), (axis, its matrix's index), (its parent's index or -1, its depth, 0, 0).
-void shape_floats(const std::vector<VolumeRecord>& records, std::vector<float>& out) {
-    out.assign(records.size() * 20, 0.0f);
-    for (size_t i = 0; i < records.size(); ++i) {
-        const VolumeRecord& r = records[i];
-        float* f = &out[i * 20];
-        f[0] = static_cast<float>(r.shape), f[1] = static_cast<float>(r.group & 0xffffu);
-        f[2] = static_cast<float>(r.group >> 16), f[3] = r.ok ? 1.0f : 0.0f;
-        f[4] = r.centre[0], f[5] = r.centre[1], f[6] = r.centre[2], f[7] = static_cast<float>(r.objectVolume);
-        f[8] = r.extents[0], f[9] = r.extents[1], f[10] = r.extents[2];
-        f[11] = (r.flags & SQVFR_VOLUME_OVER_HEAD_BOX) ? 1.0f : 0.0f;
-        f[12] = r.axis[0], f[13] = r.axis[1], f[14] = r.axis[2], f[15] = static_cast<float>(r.matrix);
-        f[16] = static_cast<float>(r.parent), f[17] = static_cast<float>(r.depth);
-    }
-}
 
 }  // namespace
 
@@ -539,62 +397,21 @@ void volume_read_late(State& s, ID3D11DeviceContext* context, const char* mod, i
     context->Unmap(slot.volRead.Get(), 0);
     slot.volPending = false;
     ++slot.volProbes;
-    int paired = 0, jumped = 0, unpaired = 0, noInverse = 0, general = 0, throughParent = 0;
-    for (unsigned i = 0; i < slot.volProbeCount; ++i) {
-        const float why = pairing[i * 4 + 2], valid = info[i * 4];
-        if (why == 3 || (why == 0 && valid < -0.5f))
-            ++noInverse;
-        else if (why == 0 && valid > 0.5f)
-            ++paired, general += valid > 1.5f ? 1 : 0,
-                throughParent += i < slot.volProbeParent.size() && slot.volProbeParent[i] ? 1 : 0;
-        else if (why == 2)
-            ++jumped;
-        else if (why == 1 || why == 5 || why == 7)
-            ++unpaired;
-    }
+    const LateCounts c = late_counts(pairing.data(), info.data(), slot.volProbeCount, slot.volProbeParent);
+    const int paired = c.paired, jumped = c.jumped, unpaired = c.unpaired, noInverse = c.noInverse;
+    const int general = c.general, throughParent = c.throughParent;
     slot.latePaired = paired, slot.lateJumped = jumped, slot.lateUnpaired = unpaired, slot.lateNoInverse = noInverse;
     slot.lateGeneral = general, slot.lateParent = throughParent;
     slot.lateAt = slot.volCopiedAt;
-    const std::string key = slot.volProbeForm + (noInverse ? "; some can't be used" : "") + (paired ? "; paired" : "") +
-                            (general ? "; general" : "") + (throughParent ? "; parents" : "");
+    const std::string key = late_key(slot.volProbeForm, c);
     const bool verboseDue = s.verbose.load(std::memory_order_relaxed) && slot.calls >= slot.volLoggedAt + 90;
     if (key == slot.volProbeKey && !verboseDue) return;
     slot.volProbeKey = key;
     slot.volLoggedAt = slot.calls;
-    std::string each;
-    for (unsigned i = 0; i < slot.volProbeCount && i < 8; ++i) {
-        const float* p = &pairing[i * 4];
-        const float* f = &info[i * 4];
-        const double scale = std::cbrt(std::fabs(double(p[3])));
-        char one[240];
-        if (p[2] == 4) {
-            std::snprintf(one, sizeof(one), "; #%u skipped at the call", i);
-        } else if (p[2] == 3 || f[0] < -0.5f) {
-            std::snprintf(one, sizeof(one),
-                          "; #%u (group %u): its world matrix can't be inverted or isn't affine, or the camera can't "
-                          "be inverted (world matrix scale %.3g: "
-                          "all zero? a wrong offset, stride or layout?)",
-                          i, slot.volProbeGroups[i], scale);
-        } else {
-            char world[64] = "no frame before", camera[48] = "";
-            if (p[2] != 1 && p[2] != 5 && p[2] != 7)
-                std::snprintf(world, sizeof(world), "%.3f units a frame against the world", p[1]);
-            if (f[3] >= 0) std::snprintf(camera, sizeof(camera), ", %.3f against the camera", f[3]);
-            std::snprintf(one, sizeof(one), "; #%u (group %u): %.1f units away, %s%s, world matrix scale %.3f%s%s", i,
-                          slot.volProbeGroups[i], f[2], world, camera, scale,
-                          f[0] > 1.5f ? ", through a view that isn't affine (inverted whole)" : "",
-                          p[2] == 2   ? " (moved further than allowed: no frame before)"
-                          : p[2] == 5 ? " (no one-to-one pair)"
-                          : p[2] == 7 ? " (its parent has no pair)"
-                                      : "");
-        }
-        each += one;
-    }
-    char limit[64];
-    if (slot.volProbeMaxMove > 0)
-        std::snprintf(limit, sizeof(limit), "%.3g units", slot.volProbeMaxMove);
-    else
-        std::snprintf(limit, sizeof(limit), "%.0f times its size", double(kDefaultMoveRadii));
+    std::string limitText;
+    const std::string each = late_details(pairing.data(), info.data(), slot.volProbeCount, slot.volProbeGroups,
+                                          slot.volProbeMaxMove, limitText);
+    const char* limit = limitText.c_str();
     logf(
         "vectors: %s: view %d (%s): volumes (read back %llu calls late): %u in the set, %d paired (%d through a "
         "parent, %d through the "
