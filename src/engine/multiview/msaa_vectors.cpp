@@ -722,11 +722,11 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     if (mvvRearm.exchange(false)) mvv.gate = MvvGate{};  // (the key just went on: the proofs afresh)
     // (the lists' heaps and predication followed: our copy needs both; put in again if another switch took them out)
     if (!aaStateHooked && aaListVtable) {
-        const bool hooked = aa_state_hooks(true);
-        if (mvv.said.first(hooked ? 0x5ea70001ULL : 0x5ea70000ULL))
+        const bool stateOn = aa_state_hooks(true);
+        if (mvv.said.first(stateOn ? 0x5ea70001ULL : 0x5ea70000ULL))
             logf("d3d12 multiview: framegen msaa vectors: the list state hooks %s (the game's heaps put back after our "
                  "copy)",
-                 hooked ? "on" : "NOT on: no copy, no vectors");
+                 stateOn ? "on" : "NOT on: no copy, no vectors");
     }
     if (!mvv_setup()) return;
     const uint64_t completed = mvv.fence->GetCompletedValue();
