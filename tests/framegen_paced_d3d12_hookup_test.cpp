@@ -1734,8 +1734,12 @@ Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames) {
 void frame_trace() {
     fg::trace::set_launch_value(1);
     const Seen chain = play(trace_run(8, 15, 7, 0, 420));
+    std::printf("framegen_paced_d3d12_hookup frame trace: the chain's run done (errors %d)\n", chain.errors);
+    std::fflush(stdout);
     fg::trace::set_launch_value(1);
     const Seen limiter = play(trace_run(0, 0, 4, 60, 300));
+    std::printf("framegen_paced_d3d12_hookup frame trace: the limiter's run done (errors %d)\n", limiter.errors);
+    std::fflush(stdout);
     fg::trace::set_launch_value(0);
     const Seen off = play(trace_run(8, 15, 7, 0, 60));
     const double chainPrev = mean_of(trace_values(chain.log, "the frame before's GPU done to this begin ")),
@@ -1769,6 +1773,7 @@ void frame_trace() {
                 " ms (a trace that can't tell them apart would give the same)");
     gate("frame_trace_off", !off.errors && count_of(off.log, "framegen paced d3d12: frame trace") == 0,
          "the key at 0 at the start: trace lines " + n(count_of(off.log, "framegen paced d3d12: frame trace")));
+    std::fflush(stdout);
 }
 
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.
