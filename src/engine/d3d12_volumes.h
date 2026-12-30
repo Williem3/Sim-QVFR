@@ -35,11 +35,19 @@ struct Target {
     const double* headInv = nullptr;
     double headPos[3] = {};
     // Cameras on the GPU (`in.cameraBuffer` / `in.cameraBufferBefore` taken as ID3D12Resource* buffers, `viewOffset`,
-    // `projectionOffset`, `cameraLayout` as D3D11's): the states they rest in. The core copies at most 16384 bytes of
+    // `projectionOffset`, `cameraLayout` as D3D11's; its bit SQVFR_VECTORS_CAMERA_COLUMN_MAJOR for both frames, as
+    // `in.volumeLayout`'s same bit for the matrices): the states they rest in. The core copies at most 16384 bytes of
     // each from byte 0 (the range the shader declares) on the list, never reads them back. A camera that is only a
     // combined matrix (an inverse view-projection's inverse, a view-projection of the frame before) is handed as an
     // identity view and that product as the projection: right, without the two-float cancellation far from the origin.
     uint32_t cameraState = 0, cameraBeforeState = 0;
+    // The frame before's camera at other offsets of its buffer (`in.cameraBufferBefore`, or `in.cameraBuffer` again
+    // when that is null and these are set): kNone, as now's (`in.viewOffset`, `in.projectionOffset`).
+    uint32_t viewOffsetBefore = kNone, projectionOffsetBefore = kNone;
+    // The frame before's matrices at another offset of their buffer (`in.volumeBufferBefore`, which may be
+    // `in.volumeBuffer` itself: world at +0 and the frame before's at +64 of one block): kNone, as `in.volumeOffset`.
+    uint32_t volumeOffsetBefore = kNone;
+    static constexpr uint32_t kNone = 0xffffffffu;
 };
 
 // What the volumes did (SqvfrVectorsOut's volume counts, the same meanings).
@@ -55,9 +63,10 @@ struct Result {
 // `in.rect` the view in it; the camera as numbers or on the GPU (above); `in.jitter`, `in.postProjection*` as
 // vectors_make takes them. Bad volume input never fails: none taken, said, `t.motion` untouched. Returns false only
 // when nothing could be recorded (no list, no device objects); `r` filled either way.
-// State left on the list: its graphics root signature, pipeline state, primitive topology, viewports, scissor rects,
-// render targets and the shader-visible CBV/SRV/UAV heap are ours: the caller sets its own again. Compute state is
-// not touched. Every resource handed is back in the state handed (motion, depth, buffers). Nothing waits; nothing
+// State left on the list (only when volumes were drawn, Result::drawn): its graphics root signature, pipeline state
+// (shared with compute), primitive topology, viewports, scissor rects, render targets and the shader-visible
+// CBV/SRV/UAV heap (compute's tables too) are ours: the caller sets its own again. The compute root signature is not
+// touched. Every resource handed is back in the state handed (motion, depth, buffers). Nothing waits; nothing
 // mapped for upload is read on the CPU (late counts come from a readback buffer, frames later).
 bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result* r);
 
