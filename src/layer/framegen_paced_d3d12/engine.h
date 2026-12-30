@@ -132,6 +132,7 @@ struct Faults {
     bool switchHoldsGame = false;   // at a live switch of framegen_mode the game's next frame held three frames' slots
     bool wholeRestarts = false;     // a lasting whole multiple of the period restarts without the runtime's word
     bool endFrameShiftOff = false;  // a frame taken before a restart and handed over after it keeps the old slots
+    bool automaticKept = false;     // Automatic not started over at a fresh pace (left at the full rate)
     bool rateFromCopy = false;  // the runtime's display rate read from the presenter's copy of the calls (its start's)
     bool gpuIgnored = false;        // Automatic fed 1 ms of GPU whatever the game's GPU time
     bool beginHoldUncounted = false;   // the hold for a free stand-in counted as the game's CPU need
