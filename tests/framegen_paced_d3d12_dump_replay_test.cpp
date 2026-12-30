@@ -334,6 +334,7 @@ void replay(const Dump* z, const Dump& a, const Dump& b, int eye, const char* ou
     keep(out, name + "_push.rg16f", shown.push);
     const Drawn whole1 = drawn(step, true), turned = drawn(step, true, true);
     keep(out, name + "_step.rgba", whole1.px);
+    if (out) keep(out, name + "_step_dark_off.rgba", drawn(step, false).px);  // (to compare the held pixels offline)
     const int errors = debug_errors();
     const std::vector<uint8_t>&ca = ea.e.colour.bytes, &cb = eb.e.colour.bytes;
     const Error eWarp = error_of(whole1.px, truth.e.colour.bytes, w, h, whole),
@@ -366,13 +367,19 @@ void replay(const Dump* z, const Dump& a, const Dump& b, int eye, const char* ou
     check(turned.ok && eTurned.mean > eWarp.mean, what);
     // framegen_paced_d3d12_dark: the shown picture outside the two real frames, on against off; the gate: no worse
     // over the eye nor in the box. Where off is further off in the box it counts towards the dumps' own rung (main).
-    const bool darkOk = oOn.mean <= oOff.mean + 0.005 && (!box || boxOn.mean <= boxOff.mean + 0.005);
+    // (a pair the colour check runs on, with something off in the box: the fix must take some of it away)
+    const bool real = (pp || prev) && box && boxOff.mean > 0.05;
+    const bool darkOk = oOn.mean <= oOff.mean + 0.005 &&
+                        (!box || (real ? boxOn.mean < boxOff.mean - 0.02 : boxOn.mean <= boxOff.mean + 0.005));
     std::string boxText;
     if (box) boxText = ", in the box " + text_of(boxOn) + " (off " + text_of(boxOff) + ")";
     std::snprintf(what, sizeof(what),
                   "%s gate %s dark: the shown picture outside the two real frames, luma: on %s (off %s)%s%s -> %s",
                   kReplayName, name.c_str(), text_of(oOn).c_str(), text_of(oOff).c_str(), boxText.c_str(),
-                  pp || prev ? "" : " (no frame before dumped: no colour check either way)", darkOk ? "PASS" : "CHECK");
+                  real         ? " (a real pair: less in the box required)"
+                  : pp || prev ? " (nothing off in the box: not worse required)"
+                               : " (no frame before dumped: no colour check either way)",
+                  darkOk ? "PASS" : "CHECK");
     check(darkOk, what);
     if (box) {
         ++darkPairs;

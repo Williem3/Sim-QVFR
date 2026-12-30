@@ -3286,6 +3286,28 @@ Found offline (2026-12-29) in the core's `[experiment] framegen_msaa_vectors`; n
   its own; the frame's vectors read that copy, made only when the list holding it was submitted once, before ours.
   Later writes of the game's depth (a pass with an unbounded UAV range, say) can't reach the vectors.
 
+### The dark under a car smears every other picture: a shadow that keeps pace with the car over a moving road (D3D12 paced)
+
+Found offline (2026-12-29) in AC EVO's own frames (`framegen_paced_dump`, chase view, DLAA); not yet seen in a headset
+with the fix.
+
+- **See it:** with `framegen_engine_d3d12=paced`, under a car in the chase view the diffuser's fins look doubled or
+  faded on every generated picture: brighter road shows through the dark band below the car's tail.
+- **Log:** none on its own. Dump a few frames (`framegen_paced_dump`) and replay them offline (the core's
+  `framegen_paced_d3d12_dump_replay_test` with `SQVFR_PACED_DUMP_DIR`): the generated picture lies outside the two real
+  frames around it there.
+- **Cause:** in the core: the road under the car moves and its vectors rightly say so, but its shading (the car's
+  shadow and the dark between the fins) stays with the car. The warp moves the shaded road with the road, so lit road
+  from below the shadow lands in it. The colour check that holds such pixels as frame N drew them counted changes
+  against a floor of 0.02 luma, which outweighs the whole change at these dark levels (a shadow of about 0.012 against
+  road of 0.03), so it held them only about a third of the way.
+- **Fix:** in the core: `[experiment] framegen_paced_d3d12_dark` (live, on by default; the D3D12 paced engine's only)
+  lowers that floor to 0.005 and counts a change from 0.004 luma (about one 8-bit step) up. On AC EVO's dumps the
+  generated picture's distance outside the two real frames under the car halves (0.29 to 0.15 luma), and the whole
+  picture's is unchanged. `framegen paced d3d12: the colour check in the dark on: ...` / `off: ...` says when it changes.
+  Nothing for your mod to do.
+- **Field:** none.
+
 ## 12. When working on this as an agent
 
 - Follow sections 2 and 6 strictly. If a feature seems to need a code patch, stop and say so before writing one.

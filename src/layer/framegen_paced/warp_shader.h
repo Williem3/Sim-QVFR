@@ -658,7 +658,7 @@ float mismatch(float2 x, float2 f) {
 #undef mismatch
 // The same check with the D3D12 engine's floor under its ratio (thin.y; the D3D11 warp's 0.02 luma) and the least
 // change it counts (thin.z): a lower floor lets a dark shadow that keeps pace with its car, over a road that moves, hold
-// as frame N drew it.
+// as frame N drew it. (recon: framegen/paced-d3d12-thin)
 float mismatch(float2 x, float2 f) {
     if (hist.x <= 0) return 0;
     [branch] if (drift.w > 0) {
