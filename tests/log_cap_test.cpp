@@ -40,6 +40,7 @@ int SIM_QVFR_TEST_MAIN() {
     // The kind's limit 256 KB here (2 MB in a game): a flood of 4000 lines of about 200 bytes (800 KB), each with other
     // numbers, between them a line of another kind every tenth.
     log_kind_cap_for_tests(true, 256 << 10);
+    const size_t before = read_text(log_file()).size();  // (ctest's log may hold an earlier run's lines)
     const std::string pad(150, 'x');
     for (int i = 0; i < 4000; ++i) {
         logf("vectors: ace object motion %d of %d, slot %d %s", i, 4000, i % 7, pad.c_str());
@@ -49,7 +50,7 @@ int SIM_QVFR_TEST_MAIN() {
     for (int i = 0; i < 20; ++i) logf("a short kind %d", i);  // (its first lines: never stopped)
     log_async(true);
     log_async(false);  // (the totals said again)
-    const std::string log = read_text(log_file());
+    const std::string log = read_text(log_file()).substr(before);
     const int flood = count_of(log, "vectors: ace object motion"),
               others = count_of(log, "framegen paced d3d12: frame trace, "),
               said = count_of(log, "log: messages like 'vectors: ace object motion"),
@@ -73,8 +74,9 @@ int SIM_QVFR_TEST_MAIN() {
 
     // Control: the cap off, another flood all written.
     log_kind_cap_for_tests(false, 0);
+    const size_t controlFrom = read_text(log_file()).size();
     for (int i = 0; i < 4000; ++i) logf("another flood %d %s", i, pad.c_str());
-    const int all = count_of(read_text(log_file()), "another flood");
+    const int all = count_of(read_text(log_file()).substr(controlFrom), "another flood");
     control("flood_stopped", all == 4000, "the cap off: the flood's lines written " + std::to_string(all) + " of 4000");
     return test_result();
 }
