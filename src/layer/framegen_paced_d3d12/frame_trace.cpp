@@ -71,7 +71,7 @@ Summary second;
 int64_t secondFrom = 0;
 int dumpLeft = 0;
 std::vector<IDXGISwapChain*> named;  // the chains said once
-std::thread thread;
+std::thread& thread = *new std::thread;  // (never destroyed: a joinable one at the process's end would abort it)
 std::atomic<bool> quit{false};
 HANDLE wake = nullptr;
 
@@ -290,12 +290,10 @@ void start(ID3D12Device* device, ID3D12CommandQueue* queue) {
             fence = f;
             gameQueue = queue;
         }
-        ComPtr<ID3D12CommandQueue> probe;
-        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
-        if (!why && (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&probe))) ||
-                     !vtable_hook(*reinterpret_cast<void***>(probe.Get()), simqvfr_slot_ExecuteCommandLists(),
-                                  &execute_hook, &executeOriginal)))
-            why = "the queues' ExecuteCommandLists could not be hooked";
+        // The game queue's own vtable (a debug layer or a proxy gives queues vtables of their own).
+        if (!why && !vtable_hook(*reinterpret_cast<void***>(queue), simqvfr_slot_ExecuteCommandLists(), &execute_hook,
+                                 &executeOriginal))
+            why = "the game queue's ExecuteCommandLists could not be hooked";
     }
     const char* presentWhy = why ? "not tried" : hook_present(device);
     if (why) {

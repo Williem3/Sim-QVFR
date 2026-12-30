@@ -803,6 +803,7 @@ bool picture_broken_for_tests() {
 }
 
 void session_released() {
+    trace::stop();  // (also where the session ended without xrEndSession)
     std::lock_guard lock(g.m);
     g.released = nullptr;
 }
