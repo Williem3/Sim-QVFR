@@ -51,11 +51,13 @@ constexpr unsigned kTableSize = 7;                  // t0-t6
 constexpr unsigned kTables = 585;                   // descriptor tables in the ring (4095 descriptors)
 constexpr unsigned kCbSlot = 1024, kCbSlots = 512;  // constants in the ring
 constexpr unsigned kCallTables = 8,
-                   kCallConstants = 8;            // the most one call takes of each (pairing 5, prep, proxy, self)
-constexpr unsigned kRtvRing = 32, kDsvRing = 8;   // CPU descriptors, read when recorded
-constexpr unsigned long long kReuseFrames = 8;    // core frames after a call without a fence
-constexpr unsigned long long kProbeGiveUp = 120;  // frames before a probe whose copy never ran is let go
-constexpr unsigned kMaxSets = 64, kMaxCameraCopies = 16;
+                   kCallConstants = 8;           // the most one call takes of each (pairing 5, prep, proxy, self)
+constexpr unsigned kRtvRing = 32, kDsvRing = 8;  // CPU descriptors, read when recorded
+constexpr unsigned long long kReuseFrames = 8;   // core frames after a call without a fence
+constexpr unsigned long long kProbeGiveUp = 120;
+constexpr unsigned long long kLongWait =
+    600;  // core frames a retired object may wait before it is said  // frames before a probe whose copy never ran is let go
+constexpr unsigned kMaxSets = 64, kMaxCameraCopies = 32;  // (two copies a call for 8 frames: 16 in use)
 constexpr D3D12_RESOURCE_STATES kSrv =
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
@@ -160,6 +162,7 @@ struct Grave {
     std::vector<ComPtr<IUnknown>> objects;
     uint64_t bytes = 0;
     Uses uses;
+    unsigned long long retired = 0;  // the core frame (xrEndFrame count) it was retired at
 };
 
 struct State {
@@ -186,7 +189,11 @@ struct State {
     unsigned long long selfFrame = 0;
     Uses uses;  // every call that recorded work so far (the snapshot each object keeps)
     std::vector<Grave> graves;
-    uint64_t bytes = 0;  // live and retired
+    uint64_t bytes = 0;                // live and retired
+    uint64_t retired = 0;              // of which retired (waiting to be let go)
+    unsigned long long endFrames = 0;  // the core's xrEndFrame count (frame_ended): what lifetimes count
+    bool waitSaid = false, passedSaid = false;
+    unsigned long long capSaid = 0;
 };
 
 State& st() {
@@ -242,36 +249,88 @@ std::shared_future<Blobs> blobs(State& s) {
 
 // ---- Lifetimes ----
 
-// This call joins the users (before anything it records takes its snapshot).
-void note_use(State& s, const Target& t, unsigned long long frame) {
-    if (!t.fence) {
-        s.uses.unfenced = true, s.uses.unfencedFrame = (std::max)(s.uses.unfencedFrame, frame);
-        return;
-    }
-    for (auto& f : s.uses.fences)
-        if (f.first.Get() == t.fence) {
-            f.second = (std::max)(f.second, static_cast<UINT64>(t.fenceValue));
-            return;
+// This call joins the users (before anything it records takes its snapshot). A fence value that has already passed
+// (0, the default, among them) or UINT64_MAX can't say when this list is done: the call counts by frames, said once;
+// so does a ninth fence while the eight kept are all still pending.
+bool note_use(State& s, const char* mod, const Target& t) {
+    bool byFence = t.fence != nullptr;
+    if (byFence && (t.fenceValue == UINT64_MAX || t.fenceValue <= t.fence->GetCompletedValue())) {
+        byFence = false;
+        if (!s.passedSaid) {
+            s.passedSaid = true;
+            logf(
+                "d3d12 vectors: %s: the fence value %llu handed with the volumes has already passed (completed %llu) "
+                "or isn't one: such calls are counted by frames, as without a fence (said once)",
+                mod, static_cast<unsigned long long>(t.fenceValue),
+                static_cast<unsigned long long>(t.fence->GetCompletedValue()));
         }
-    if (s.uses.fences.size() >= 8) s.uses.fences.erase(s.uses.fences.begin());  // (the oldest has long passed)
-    s.uses.fences.emplace_back(t.fence, t.fenceValue);
+    }
+    if (byFence) {
+        for (auto& f : s.uses.fences)
+            if (f.first.Get() == t.fence) {
+                f.second = (std::max)(f.second, static_cast<UINT64>(t.fenceValue));
+                return true;
+            }
+        if (s.uses.fences.size() >= 8) {  // (only a fence that has passed makes room)
+            auto done = std::find_if(s.uses.fences.begin(), s.uses.fences.end(),
+                                     [](const auto& f) { return f.first->GetCompletedValue() >= f.second; });
+            if (done != s.uses.fences.end()) {
+                s.uses.fences.erase(done);
+            } else {
+                byFence = false;
+                if (++s.capSaid == 1 || s.capSaid % 1000 == 0)
+                    logf(
+                        "d3d12 vectors: %s: a ninth fence while the eight kept are all still pending: this call is "
+                        "counted by frames (%llu so far)",
+                        mod, s.capSaid);
+            }
+        }
+        if (byFence) {
+            s.uses.fences.emplace_back(t.fence, t.fenceValue);
+            return true;
+        }
+    }
+    s.uses.unfenced = true, s.uses.unfencedFrame = (std::max)(s.uses.unfencedFrame, s.endFrames);
+    return false;
 }
 void retire(State& s, Grave&& g) {
-    g.uses = s.uses;
+    g.uses = s.uses, g.retired = s.endFrames;
+    s.retired += g.bytes;
     if (!g.objects.empty()) s.graves.push_back(std::move(g));
 }
 void bury(Grave& g, Res& r) {
     if (r.r) g.objects.emplace_back(r.r), g.bytes += r.bytes;
     r = Res{};
 }
-void sweep(State& s, unsigned long long frame) {
+// The graves whose users passed let go; those waiting unusually long said (once until none waits).
+void sweep(State& s) {
+    size_t waiting = 0;
+    uint64_t waitingBytes = 0;
     for (size_t i = 0; i < s.graves.size();)
-        if (passed(s.graves[i].uses, frame)) {
+        if (passed(s.graves[i].uses, s.endFrames)) {
             s.bytes -= (std::min)(s.bytes, s.graves[i].bytes);
+            s.retired -= (std::min)(s.retired, s.graves[i].bytes);
             s.graves.erase(s.graves.begin() + static_cast<std::ptrdiff_t>(i));
         } else {
+            if (s.endFrames >= s.graves[i].retired + kLongWait)
+                waiting += s.graves[i].objects.size(), waitingBytes += s.graves[i].bytes;
             ++i;
         }
+    if (s.graves.empty()) s.waitSaid = false;
+    if (waiting && !s.waitSaid) {
+        s.waitSaid = true;
+        const Uses& u = s.graves.front().uses;
+        char fences[160] = "";
+        for (size_t f = 0; f < u.fences.size() && f < 2; ++f)
+            std::snprintf(fences + std::strlen(fences), sizeof(fences) - std::strlen(fences),
+                          "%sa fence at %llu of %llu", f ? ", " : "; ",
+                          static_cast<unsigned long long>(u.fences[f].first->GetCompletedValue()),
+                          static_cast<unsigned long long>(u.fences[f].second));
+        logf(
+            "d3d12 vectors: %zu objects, %.1f MB of the volumes retired more than %llu frames ago are still waiting on "
+            "a fence or frames that haven't moved (frame %llu, the last call without a fence at %llu%s)",
+            waiting, waitingBytes / 1048576.0, kLongWait, s.endFrames, u.unfenced ? u.unfencedFrame : 0ull, fences);
+    }
 }
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
@@ -677,7 +736,7 @@ std::shared_ptr<VolumeSet> volume_set(State& s, ID3D12GraphicsCommandList* cl, I
     s.currentFrame = frame, s.currentSerial = serial, s.currentList = cl;
     for (const std::shared_ptr<VolumeSet>& p : s.current)
         if (p->sig == vi.sig) return p;
-    std::shared_ptr<VolumeSet> set = acquire_set(s, frame);
+    std::shared_ptr<VolumeSet> set = acquire_set(s, s.endFrames);
     if (!set) return nullptr;
     VolumeSet& v = *set;
     v.generation = ++s.generations;
@@ -984,19 +1043,16 @@ constexpr D3D12_RESOURCE_STATES kReadOnly =
 
 DXGI_FORMAT depth_srv(DXGI_FORMAT f) {
     switch (f) {
+        // (a typed depth format, D32_FLOAT, D24_UNORM_S8_UINT, ..., takes no shader view: refused)
         case DXGI_FORMAT_R32_FLOAT:
         case DXGI_FORMAT_R32_TYPELESS:
-        case DXGI_FORMAT_D32_FLOAT:
             return DXGI_FORMAT_R32_FLOAT;
         case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
             return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
         case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
             return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
         case DXGI_FORMAT_R16_TYPELESS:
         case DXGI_FORMAT_R16_UNORM:
-        case DXGI_FORMAT_D16_UNORM:
             return DXGI_FORMAT_R16_UNORM;
         default:
             return DXGI_FORMAT_UNKNOWN;
@@ -1020,7 +1076,7 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
     std::lock_guard guard(s.mutex);
     Slot& slot = s.slots[view][purpose];
     const unsigned long long frame = t.frame, serial = t.serial;
-    sweep(s, frame);
+    sweep(s);
 
     Input vi;
     // (the frame before's matrices may sit at another offset: checked there)
@@ -1071,8 +1127,9 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
             if (depthFmt == DXGI_FORMAT_UNKNOWN || dd.SampleDesc.Count != 1 ||
                 (dd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
                 std::snprintf(why, sizeof(why),
-                              "the depth can't be read (format %d, %u sample(s), flags 0x%x; wanted one sample, a "
-                              "readable R32/R24G8/R32G8X24/R16 depth): none taken",
+                              "the depth can't be read (format %d, %u sample(s), flags 0x%x; wanted one sample, "
+                              "R32_FLOAT or a typeless depth format, R32/R24G8/R32G8X24/R16, that takes a shader "
+                              "view): none taken",
                               static_cast<int>(dd.Format), dd.SampleDesc.Count, static_cast<unsigned>(dd.Flags));
                 setAside("depth", why);
             }
@@ -1086,14 +1143,14 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
             setAside("shaders being made",
                      "the volume shaders are being made (on a thread of their own, at the first call that hands "
                      "volumes): none taken this frame");
-        else if (!ring_room(s, frame))
+        else if (!ring_room(s, s.endFrames))
             setAside("ring",
                      "the constants or descriptor ring would be overwritten while a call that may still be running "
                      "reads it (the core's frame counter isn't moving, or more calls than the rings hold within 8 "
                      "frames): none taken this call");
     }
-    if (shaders == 1) self_test_read(s, frame);
-    if (shaders == 1) read_late(mod, view, purpose, slot, frame);
+    if (shaders == 1) self_test_read(s, s.endFrames);
+    if (shaders == 1) read_late(mod, view, purpose, slot, s.endFrames);
 
     // The frame before's rules (D3D11's make_locked).
     const bool next = slot.called && frame == slot.frame + 1;
@@ -1120,10 +1177,10 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
         } else {
             if (!camBefore) copyBefore = next ? slot.cameraNow : same ? slot.cameraBefore : nullptr;
             // (the slot's own copies kept aside while choosing: the next frame's frame before and this one's)
-            copyNow = camera_copy(s, slot, frame);
-            if (copyNow && camBefore) copyHanded = camera_copy(s, slot, frame);  // (copyNow held: another one)
+            copyNow = camera_copy(s, slot, s.endFrames);
+            if (copyNow && camBefore) copyHanded = camera_copy(s, slot, s.endFrames);  // (copyNow held: another one)
             if (!copyNow || (camBefore && !copyHanded))
-                setAside("camera copies", "the GPU cameras' copies couldn't be had (16 in use?): none taken");
+                setAside("camera copies", "the GPU cameras' copies couldn't be had (32 in use?): none taken");
             else if (!camBefore && !copyBefore) {
                 note(mod, view, purpose, slot, "no camera before",
                      "no camera for the frame before (cameras on the GPU: the first call, after a gap or out of step, "
@@ -1164,7 +1221,7 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
             !(proxyDepth = depth_target(s, w, h, dsv))) {
             setAside("textures", "the volumes' textures couldn't be made: none taken");
         } else {
-            note_use(s, t, frame);  // (everything recorded from here on keeps this call among its users)
+            res.byFence = note_use(s, mod, t);  // (everything recorded from here on keeps this call among its users)
             if (!s.stateSaid) {
                 s.stateSaid = true;
                 logf(
@@ -1178,7 +1235,7 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
             cl->SetDescriptorHeaps(1, heaps);
             cl->SetGraphicsRootSignature(s.root.Get());
             cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            if (s.selfState == 0) self_test_draw(s, cl, frame);
+            if (s.selfState == 0) self_test_draw(s, cl, s.endFrames);
             // The GPU cameras' copies (fresh in this list, read as constant buffers after; never read back).
             if (gpu) {
                 const UINT64 nowBytes = (std::min)(camNow->GetDesc().Width, static_cast<UINT64>(kCameraBytes));
@@ -1356,7 +1413,7 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
                     barrier(cl, pairTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     barrier(cl, prep, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     slot.volPending = true;
-                    slot.volCopiedAt = slot.calls, slot.volCopiedFrame = frame;
+                    slot.volCopiedAt = slot.calls, slot.volCopiedFrame = s.endFrames;
                     slot.volProbeCount = volumeSet->count;
                     slot.volProbeMaxMove = vi.maxMove;
                     for (unsigned i = 0; i < 8; ++i)
@@ -1425,21 +1482,37 @@ uint64_t vram_bytes() {
     return s.bytes;
 }
 
+uint64_t live_bytes() {
+    State& s = st();
+    std::lock_guard guard(s.mutex);
+    return s.bytes - (std::min)(s.bytes, s.retired);
+}
+
 void shed_memory() {
     State& s = st();
     std::lock_guard guard(s.mutex);
-    if (s.device) {
-        reset(s);
-        logf(
-            "d3d12 vectors: the memory guard sheds: the volumes' objects retired (let go once the GPU is done with "
-            "them; made again at the next call that hands volumes)");
-    }
+    const uint64_t live = s.bytes - (std::min)(s.bytes, s.retired);
+    if (!s.device || !live) return;  // (nothing live: a shed again changes nothing)
+    reset(s);
+    sweep(s);
+    logf(
+        "d3d12 vectors: the memory guard sheds: the volumes' live objects (%.1f MB) retired, let go once the GPU is "
+        "done with them (%.1f MB waiting now; made again at the next call that hands volumes)",
+        live / 1048576.0, s.retired / 1048576.0);
 }
 
 void session_ended() {
     State& s = st();
     std::lock_guard guard(s.mutex);
     reset(s);
+    sweep(s);  // (what no call may still use goes now; the rest once its users passed, at the frames' ends)
+}
+
+void frame_ended() {
+    State& s = st();
+    std::lock_guard guard(s.mutex);
+    ++s.endFrames;
+    if (!s.graves.empty()) sweep(s);
 }
 
 void set_verbose(bool on) {

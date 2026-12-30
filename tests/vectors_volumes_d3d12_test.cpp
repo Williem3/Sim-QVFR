@@ -926,8 +926,10 @@ int SIM_QVFR_TEST_MAIN() {
         const int e = r12.errors();
         debugSeen += (std::max)(0, e);
         simqvfr::d3d12_volumes::Result rr;
+        simqvfr::vectors::frame_ended();  // (one core frame on)
         simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(m.Get(), 7001), &rr);
         const uint64_t oneOn = simqvfr::d3d12_volumes::vram_bytes();
+        for (int f = 0; f < 8; ++f) simqvfr::vectors::frame_ended();  // (past the 8 frames)
         simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(m.Get(), 7009), &rr);
         const uint64_t past = simqvfr::d3d12_volumes::vram_bytes();
         r12.flush();
@@ -945,6 +947,215 @@ int SIM_QVFR_TEST_MAIN() {
                       static_cast<unsigned long long>(oneOn), static_cast<unsigned long long>(b6),
                       oneOn >= b6 ? "FAIL as it must (still held)" : "PASSED (let go too early)");
         check(oneOn >= b6, line);
+    }
+
+    // 18. A fence value that has already passed (here the one the last flush signalled) can't tell when the list is
+    // done: the call counts by frames (said once), so with the frame not moving the rings stay refused after the list
+    // ran. Control: a pending value (the next flush's) is let go once the list ran.
+    {
+        const auto many = [&](const simqvfr::d3d12_volumes::Target& tg, int n, int& drawn, bool& byFence) {
+            drawn = 0, byFence = false;
+            for (int i = 0; i < n; ++i) {
+                simqvfr::d3d12_volumes::Result rr;
+                simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), tg, &rr);
+                drawn += rr.drawn ? 1 : 0, byFence = byFence || rr.byFence;
+            }
+        };
+        int drawn = 0, after = 0;
+        bool fenced = true, fencedAfter = true;
+        simqvfr::vectors::session_ended();
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Target tg = target(m.Get(), 9000);
+        tg.fence = r12.fence.Get(), tg.fenceValue = r12.value;  // (passed)
+        many(tg, 400, drawn, fenced);
+        r12.flush();
+        many(tg, 1, after, fencedAfter);
+        const bool said = log_has(log, "has already passed (completed");
+        char line[300];
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate a fence value already passed: by the fence=%d, %d of 400 drawn, after the "
+                      "list ran %d drawn (the frame not moving), said=%d -> %s",
+                      fenced ? 1 : 0, drawn, after, said ? 1 : 0,
+                      !fenced && drawn < 400 && after == 0 && said ? "PASS" : "CHECK");
+        check(!fenced && drawn < 400 && after == 0 && said, line);
+        simqvfr::vectors::session_ended();
+        const ComPtr<ID3D12Resource> m2 = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Target tp = target(m2.Get(), 9100);
+        tp.fence = r12.fence.Get(), tp.fenceValue = r12.value + 1;  // (pending: the next flush's)
+        many(tp, 400, drawn, fenced);
+        r12.flush();
+        tp.fenceValue = r12.value + 1;
+        many(tp, 1, after, fencedAfter);
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate a fence value already passed control (a pending one): by the fence=%d, "
+                      "after the list ran %d drawn -> %s",
+                      fenced ? 1 : 0, after,
+                      fenced && after == 1 ? "FAIL as it must (let go by the fence)" : "PASSED (can't tell)");
+        check(fenced && after == 1, line);
+        r12.flush();
+    }
+
+    // 19. Eight pending fences kept: a ninth while none of them passed counts by frames (said). Control: once one of
+    // the eight passed, a new fence takes its place (counted by its fence).
+    {
+        simqvfr::vectors::session_ended();
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        std::vector<ComPtr<ID3D12Fence>> fences(10);
+        for (auto& f : fences) r12.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f));
+        simqvfr::d3d12_volumes::Result rr;
+        bool eightFenced = true;
+        for (int i = 0; i < 9; ++i) {
+            simqvfr::d3d12_volumes::Target tg = target(m.Get(), 9200);
+            tg.fence = fences[i].Get(), tg.fenceValue = 1;
+            simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), tg, &rr);
+            if (i < 8) eightFenced = eightFenced && rr.byFence;
+        }
+        const bool ninth = !rr.byFence && rr.drawn;
+        const bool said = log_has(log, "a ninth fence while the eight kept are all still pending");
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate a ninth pending fence: the eight by their fences=%d, the ninth by frames=%d, "
+                      "said=%d -> %s",
+                      eightFenced ? 1 : 0, ninth ? 1 : 0, said ? 1 : 0,
+                      eightFenced && ninth && said ? "PASS" : "CHECK");
+        check(eightFenced && ninth && said, line);
+        fences[0]->Signal(1);  // (one of the eight passed)
+        simqvfr::d3d12_volumes::Target tg = target(m.Get(), 9200);
+        tg.fence = fences[9].Get(), tg.fenceValue = 1;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), tg, &rr);
+        std::snprintf(
+            line, sizeof(line),
+            "volumes d3d12 gate a ninth pending fence control: one of the eight passed, the new fence kept=%d "
+            "-> %s",
+            rr.byFence ? 1 : 0, rr.byFence ? "FAIL as it must" : "PASSED (can't tell)");
+        check(rr.byFence, line);
+        for (auto& f : fences) f->Signal(1);
+        r12.flush();
+    }
+
+    // 20. The GPU cameras' copies in steady state without a fence: a call a frame for 40 frames, each drawn but the
+    // first (no camera before), the pool reused. Control: the same 40 calls with the core's frames not moving: the
+    // copies can't come back, and the pool runs out (said).
+    {
+        std::vector<float> cams(64 * 4, 0.0f);
+        for (int i = 0; i < 16; ++i) {
+            cams[i] = static_cast<float>(t.V[i]), cams[16 + i] = static_cast<float>(t.P[i]);
+            cams[32 + i] = static_cast<float>(t.Vb[i]), cams[48 + i] = static_cast<float>(t.Pb[i]);
+        }
+        const ComPtr<ID3D12Resource> camBuf = r12.upload(cams.data(), cams.size() * 4);
+        const auto calls = [&](int view, bool frames) {
+            simqvfr::vectors::session_ended();
+            const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+            int drawn = 0;
+            for (int i = 0; i < 40; ++i) {
+                if (frames) simqvfr::vectors::frame_ended();
+                SqvfrVectorsView in = as12(fourCall, fourTex12.Get());
+                in.view = view, in.purpose = SQVFR_VECTORS_FRAMEGEN;
+                in.cameraBuffer = camBuf.Get(), in.viewOffset = 0, in.projectionOffset = 64, in.projectionForward = 1;
+                simqvfr::d3d12_volumes::Result rr;
+                simqvfr::d3d12_volumes::apply("a mod", in, target(m.Get(), 9300 + static_cast<unsigned>(i)), &rr);
+                drawn += rr.drawn ? 1 : 0;
+                if (i % 8 == 7) r12.flush();
+            }
+            r12.flush();
+            return drawn;
+        };
+        const int steady = calls(1, true);
+        const int stuck = calls(0, false);
+        const bool said = log_has(log, "the GPU cameras' copies couldn't be had (32 in use?)");
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate camera copies in steady state, no fence: %d of 40 drawn -> %s", steady,
+                      steady == 39 ? "PASS" : "CHECK");
+        check(steady == 39, line);
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate camera copies control (the frames not moving): %d of 40 drawn, the pool ran "
+                      "out said=%d -> %s",
+                      stuck, said ? 1 : 0, stuck < 39 && said ? "FAIL as it must" : "PASSED (can't tell)");
+        check(stuck < 39 && said, line);
+    }
+
+    // 21. The memory guard's shed, twice, and the session's end. A shed retires what is live (live 0, the bytes kept
+    // until the GPU is done); a second shed changes nothing (no growth). The session's end retires everything; let go
+    // after the 8 frames. Controls: before the shed there is something live; one frame after the end it still waits.
+    {
+        simqvfr::vectors::session_ended();
+        for (int f = 0; f < 9; ++f) simqvfr::vectors::frame_ended();  // (what earlier scenes retired, let go)
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Result rr;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(m.Get(), 9400), &rr);
+        r12.flush();
+        const uint64_t live0 = simqvfr::d3d12_volumes::live_bytes(), all0 = simqvfr::d3d12_volumes::vram_bytes();
+        simqvfr::d3d12_vectors::shed_memory();
+        const uint64_t live1 = simqvfr::d3d12_volumes::live_bytes(), all1 = simqvfr::d3d12_volumes::vram_bytes();
+        simqvfr::d3d12_vectors::shed_memory();
+        const uint64_t all2 = simqvfr::d3d12_volumes::vram_bytes();
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate shed twice: live %llu -> %llu, held %llu -> %llu -> %llu (the second shed "
+                      "the same) -> %s",
+                      static_cast<unsigned long long>(live0), static_cast<unsigned long long>(live1),
+                      static_cast<unsigned long long>(all0), static_cast<unsigned long long>(all1),
+                      static_cast<unsigned long long>(all2),
+                      live1 == 0 && all2 == all1 && all1 <= all0 ? "PASS" : "CHECK");
+        check(live1 == 0 && all2 == all1 && all1 <= all0, line);
+        std::snprintf(line, sizeof(line), "volumes d3d12 gate shed control: before it %llu bytes live -> %s",
+                      static_cast<unsigned long long>(live0), live0 > 0 ? "FAIL as it must" : "PASSED (can't tell)");
+        check(live0 > 0, line);
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(m.Get(), 9401), &rr);
+        r12.flush();
+        simqvfr::vectors::session_ended();
+        const uint64_t waiting = simqvfr::d3d12_volumes::vram_bytes(), liveEnd = simqvfr::d3d12_volumes::live_bytes();
+        simqvfr::vectors::frame_ended();
+        const uint64_t oneOn = simqvfr::d3d12_volumes::vram_bytes();
+        for (int f = 0; f < 8; ++f) simqvfr::vectors::frame_ended();
+        const uint64_t gone = simqvfr::d3d12_volumes::vram_bytes();
+        std::snprintf(
+            line, sizeof(line), "volumes d3d12 gate session end: live %llu, waiting %llu; past the frames %llu -> %s",
+            static_cast<unsigned long long>(liveEnd), static_cast<unsigned long long>(waiting),
+            static_cast<unsigned long long>(gone), liveEnd == 0 && waiting > 0 && gone == 0 ? "PASS" : "CHECK");
+        check(liveEnd == 0 && waiting > 0 && gone == 0, line);
+        std::snprintf(
+            line, sizeof(line), "volumes d3d12 gate session end control: one frame on %llu still waiting -> %s",
+            static_cast<unsigned long long>(oneOn), oneOn == waiting ? "FAIL as it must" : "PASSED (let go early)");
+        check(oneOn == waiting, line);
+    }
+
+    // 22. A typed depth (D32_FLOAT) takes no shader view: refused, said. Control: the same as R32_TYPELESS is drawn.
+    {
+        const auto depthOf = [&](DXGI_FORMAT f) {
+            D3D12_RESOURCE_DESC dd = fourTex12->GetDesc();
+            dd.Format = f, dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_CLEAR_VALUE c{};
+            c.Format = DXGI_FORMAT_D32_FLOAT, c.DepthStencil.Depth = 0;
+            ComPtr<ID3D12Resource> d;
+            r12.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                f == DXGI_FORMAT_D32_FLOAT ? &c : nullptr, IID_PPV_ARGS(&d));
+            return d;
+        };
+        const ComPtr<ID3D12Resource> typed = depthOf(DXGI_FORMAT_D32_FLOAT),
+                                     typeless = depthOf(DXGI_FORMAT_R32_TYPELESS);
+        {  // (the typeless one filled from the scene's depth, as scene 13's)
+            const D3D12_RESOURCE_STATES srvState =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            r12.barrier(typeless.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_DEST);
+            r12.barrier(fourTex12.Get(), srvState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            r12.list->CopyResource(typeless.Get(), fourTex12.Get());
+            r12.barrier(fourTex12.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, srvState);
+            r12.barrier(typeless.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        }
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Result ra, rb;
+        SqvfrVectorsView in = as12(fourCall, typed.Get());
+        in.depthState = static_cast<int32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        simqvfr::d3d12_volumes::apply("a mod", in, target(m.Get(), 9500), &ra);
+        in.depth = typeless.Get();
+        simqvfr::d3d12_volumes::apply("a mod", in, target(m.Get(), 9501), &rb);
+        r12.flush();
+        check(!ra.drawn && log_has(log, "the depth can't be read (format 40,"),
+              "volumes d3d12: a typed D32_FLOAT depth: refused, said");
+        check(rb.drawn, "volumes d3d12: a typed depth control: R32_TYPELESS is drawn -> FAIL as it must");
     }
 
     // 16. A matrix of NaNs on the GPU (not seen on the CPU): the late line says it can't be used (the probe's
