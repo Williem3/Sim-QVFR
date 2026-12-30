@@ -9,6 +9,7 @@
 
 #include "../mod_api/mod_api.h"
 
+struct ID3D12Fence;
 struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 
@@ -47,6 +48,11 @@ struct Target {
     // The frame before's matrices at another offset of their buffer (`in.volumeBufferBefore`, which may be
     // `in.volumeBuffer` itself: world at +0 and the frame before's at +64 of one block): kNone, as `in.volumeOffset`.
     uint32_t volumeOffsetBefore = kNone;
+    // Optional: the fence the caller signals with `fenceValue` once this list's work is done. With it the core lets
+    // go of what this call used (its sets, copies, rings, retired textures) once the fence has passed, besides the
+    // frames counted for calls without one; null: frames alone (kept 8 core frames after the last such call).
+    ID3D12Fence* fence = nullptr;
+    uint64_t fenceValue = 0;
     static constexpr uint32_t kNone = 0xffffffffu;
 };
 
@@ -67,13 +73,22 @@ struct Result {
 // (shared with compute), primitive topology, viewports, scissor rects, render targets and the shader-visible
 // CBV/SRV/UAV heap (compute's tables too) are ours: the caller sets its own again. The compute root signature is not
 // touched. Every resource handed is back in the state handed (motion, depth, buffers). Nothing waits; nothing
-// mapped for upload is read on the CPU (late counts come from a readback buffer, frames later).
+// mapped for upload is read on the CPU (late counts come from a readback buffer, frames later). Nothing the GPU may
+// still read is let go or written again: retired objects wait for the fences and frames above (a frame counter that
+// never moves keeps them, and a ring that would be overwritten refuses the call, said). Volumes need a DIRECT list,
+// a one-sample R16G16_FLOAT `t.motion` with ALLOW_RENDER_TARGET at least the view's size and a one-sample readable
+// depth; otherwise none are taken (said).
 bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result* r);
 
 // The volume shaders compiled (started now if not), waiting up to `ms` (the tests'; a game's first call starts it and
 // skips volumes until it is done).
 bool shaders_wait(unsigned ms);
+// The bytes the volumes hold (live and retired, not yet let go).
 uint64_t vram_bytes();
+// The memory guard's shed, the session's end: everything retired (let go once the GPU is done with it).
+void shed_memory();
 void session_ended();
+// [experiment] vectors_service_log=1: the late probe's line every 90 calls, as D3D11's.
+void set_verbose(bool on);
 
 }  // namespace simqvfr::d3d12_volumes

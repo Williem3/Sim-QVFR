@@ -197,4 +197,5 @@ void d3d12_multiview_append();
 void host_focus_mask_mesh();
 void host_vectors_older_mod();
 void host_vectors_volumes_older_mod();
+void host_vectors_volumes_d3d12_older_mod();
 void host_upscale_older_mod();

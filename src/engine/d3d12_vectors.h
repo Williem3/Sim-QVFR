@@ -36,7 +36,10 @@ void set_queue(ID3D12CommandQueue* queue);
 
 // SqvfrHost::vectors_make for api == 1 (D3D12). `cmdListPtr` is ID3D12GraphicsCommandList*.
 // Returns 1 on success, 0 on refusal/failure (reason logged once).
-int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, SqvfrVectorsOut* out);
+// `frame`, `serial`: the core's frame counter and the eyes' pose sample at the call (the moving volumes' frame before's
+// rules, engine/d3d12_volumes.h); the volumes are drawn onto the vectors after the geometric pass, before the flow.
+int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, SqvfrVectorsOut* out,
+             unsigned long long frame = 0, unsigned long long serial = 0);
 
 // Total GPU bytes currently allocated by this service (for VRAM guard accounting).
 uint64_t vram_bytes();

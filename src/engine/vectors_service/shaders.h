@@ -2,6 +2,8 @@
 // passes (kVolumeShader), compiled by device.cpp and volumes.cpp.
 #pragma once
 
+#include "../../mod_api/mod_api.h"
+
 namespace simqvfr::vectors {
 
 namespace vectors_impl {
@@ -207,6 +209,17 @@ Out ps(float4 pos : SV_Position) { return vectors(pos, R, R2, T, true); }
 //  - selftest (4 x 1, once per device): the two-float helpers and the GPU cameras' relative translation on values that
 //    show reassociation or fused operations, read back late (vectors_volumes.h self_test).
 // Registers: t0 depth, t1 prep, t2 shapes now, t3 shapes before, t4 matrices now, t5 matrices before, t6 pairing.
+// kVolumeShader's cbuffer V (the D3D11 and D3D12 volume passes fill it alike).
+struct VolConstants {
+    float headRel[16], headInv[16], post[16], postBefore[16];
+    float vHi[16], vLo[16], vbHi[16], vbLo[16], pNow[16], pBefore[16];
+    float js[4], origin[4], head[4], boxMin[4], boxMax[4];
+    float cam[4], camFlags[4];
+    float counts[4], nowLayout[4], beforeLayout[4];
+};
+static_assert(sizeof(VolConstants) == 800, "the volume shader's constants as HLSL packs them");
+constexpr unsigned kMaxVolumes = SQVFR_VECTORS_MAX_VOLUMES;
+constexpr unsigned kPrepWidth = kMaxVolumes + 1, kPrepHeight = 14;
 inline constexpr char kVolumeShader[] = R"(
 cbuffer V : register(b0) {
     row_major float4x4 headRel;     // inverse(head view now) x head view before
