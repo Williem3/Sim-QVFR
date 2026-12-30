@@ -6,6 +6,7 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/d3d12_multiview_live_eyes.h"
+#include "engine/periphery_mip.h"
 #include "engine/upscale_service.h"
 #include "engine/vectors_service.h"
 #include "games/qvfr_off.h"
@@ -96,6 +97,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
             }
         }
         if (n == 2) mv12::msaa_vectors_frame(eyes);  // (off: one load; on: our list before the layer's own work)
+        mv12::object_motion_frame();                 // ([experiment] ace_object_motion_log; off: one load)
         mv12::submitted(views, n);
     }
     hang_watch_stage("overlay and menu: before");
