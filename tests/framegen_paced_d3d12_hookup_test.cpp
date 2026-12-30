@@ -358,6 +358,7 @@ struct Run {
     bool rawBinding = false;       // the binding's queue the game's own, not the counting wrapper (another vtable)
     bool refuseOurQueue = false;   // the fake runtime takes no session on another queue than the game's: refused
     bool otherQueueFirst = false;  // after each wait the game submits on a second queue of its own first
+    bool computeWrappedFirst = false;  // ... through a wrapper of a compute queue (the counting one's vtable) first
     fg::Faults faults;
 };
 struct Seen {
@@ -817,6 +818,23 @@ Seen play(const Run& r) {
         afterWait = [&] {
             ID3D12CommandList* lists[] = {secondList.Get()};
             second->ExecuteCommandLists(1, lists);
+        };
+    }
+    ComPtr<ID3D12CommandQueue> compute;  // (computeWrappedFirst: an empty compute list through its wrapper)
+    ComPtr<ID3D12CommandAllocator> computeAlloc;
+    ComPtr<ID3D12GraphicsCommandList> computeList;
+    std::unique_ptr<CountingQueue> computeWrapper;
+    if (r.computeWrappedFirst) {
+        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_COMPUTE};
+        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&compute));
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc.Get(), nullptr,
+                                  IID_PPV_ARGS(&computeList));
+        computeList->Close();
+        computeWrapper = std::make_unique<CountingQueue>(compute.Get());
+        afterWait = [&] {
+            ID3D12CommandList* lists[] = {computeList.Get()};
+            computeWrapper->ExecuteCommandLists(1, lists);
         };
     }
     SplitWait waiter;
@@ -1808,6 +1826,44 @@ void frame_trace_sessions() {
     const Seen d = play(refused);
     gate("frame_trace_refused", count_of(d.log, "frame trace: hooked") == 0,
          "a session the runtime refuses: the trace started " + n(count_of(d.log, "frame trace: hooked")) + " times");
+    // Two wrapped queues: a compute queue's wrapper (the counting wrapper's vtable) submits first after each wait, passing
+    // on to its real queue; the direct queue is still the one under the game's binding.
+    fg::trace::set_launch_value(1);
+    Run two = trace_run(8, 15, 7, 120);
+    two.computeWrappedFirst = true;
+    const Seen e = play(two);
+    char expected[160];
+    std::snprintf(expected, sizeof(expected), "the game's queue %p passes on to %p", static_cast<void*>(counting),
+                  static_cast<void*>(gameQueue.Get()));
+    gate("frame_trace_two_wrapped", !e.errors && count_of(e.log, expected) == 1,
+         std::string("a compute queue's wrapper submitting first: \"") + expected + "\" said " +
+             n(count_of(e.log, expected)) + ", any other \"passes on\" " +
+             n(count_of(e.log, "passes on to") - count_of(e.log, expected)));
+    // An object given a copy of a vtable we patched (a wrapper built from one): every submission reaches its original.
+    {
+        CountingQueue copy(gameQueue.Get());
+        void** const table = *reinterpret_cast<void***>(&copy);
+        void* copied[19];  // (ID3D12CommandQueue's 19 methods)
+        std::memcpy(copied, table, sizeof(copied));
+        *reinterpret_cast<void***>(&copy) = copied;
+        fg::trace::set_recording_for_tests(true);
+        ComPtr<ID3D12CommandAllocator> al;
+        ComPtr<ID3D12GraphicsCommandList> li;
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al.Get(), nullptr, IID_PPV_ARGS(&li));
+        li->Close();
+        ID3D12CommandList* lists[] = {li.Get()};
+        for (int i = 0; i < 50; ++i) copy.ExecuteCommandLists(1, lists);
+        fg::trace::set_recording_for_tests(false);
+        // (the copied slot is our hook's: the trace hooked the counting wrapper's vtable in the runs above)
+        const bool ours = fg::trace::execute_slot_for_tests(reinterpret_cast<ID3D12CommandQueue*>(&copy)) ==
+                          fg::trace::execute_slot_for_tests(counting);
+        const bool done = wait_queue(gameQueue.Get());
+        *reinterpret_cast<void***>(&copy) = table;
+        gate("frame_trace_copied_vtable", ours && copy.executes == 50 && done,
+             "50 submissions through an object with a copied vtable (its slot our hook's " + n(ours) +
+                 "): " + n(copy.executes) + " reached its original, the queue went on " + n(done));
+    }
     fg::trace::set_launch_value(0);
     std::fflush(stdout);
 }

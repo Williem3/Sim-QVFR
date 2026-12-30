@@ -565,7 +565,7 @@ XrResult XRAPI_CALL fake_view_configuration_views(XrInstance, XrSystemId, XrView
 class CountingQueue final : public ID3D12CommandQueue {
   public:
     explicit CountingQueue(ID3D12CommandQueue* real) : real_(real) {}
-    std::atomic<int> waits{0}, signals{0};
+    std::atomic<int> waits{0}, signals{0}, executes{0};
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
         if (riid == __uuidof(ID3D12CommandQueue) || riid == __uuidof(ID3D12Pageable) ||
@@ -601,6 +601,7 @@ class CountingQueue final : public ID3D12CommandQueue {
         real_->CopyTileMappings(d, dc, s, sc, r, f);
     }
     void STDMETHODCALLTYPE ExecuteCommandLists(UINT n, ID3D12CommandList* const* l) override {
+        ++executes;
         real_->ExecuteCommandLists(n, l);
     }
     void STDMETHODCALLTYPE SetMarker(UINT m, const void* d, UINT s) override { real_->SetMarker(m, d, s); }
