@@ -1341,11 +1341,13 @@ bool automatic_step(int, int& work) {
 }
 // Automatic at the full rate when the headset's refresh changes (50 to 33 Hz). It falls back to 2x by itself while the
 // change lasts (the refreshes come late), so the start-over shows afterwards: Automatic keeps the shortest period it saw
-// (automatic.h), so without starting over it counts a 30 ms refresh as two 20 ms ones (as 15 ms) and the light game never
-// fits again; started over, it returns to the full rate. Control: Automatic left as it was at the fresh pace.
+// (automatic.h), so without starting over it counts a 30 ms refresh as two 20 ms ones (as 15 ms): the light game's need
+// fits that, but at the full rate it delivers half of such a refresh, so it returns there and drops back; started over,
+// it stays there. Control: Automatic left as it was at the fresh pace.
 struct AutoRefresh {
     bool fullBefore = false, fullAgain = false;
     int after = -1, framesToFull = 0;
+    int dropsBack = 0, framesAtTwo = 0;  // once at the full rate again, in the 120 frames after
 };
 AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
     Run r;
@@ -1354,6 +1356,7 @@ AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
     r.gpuMs = 2.0;
     r.faults = faults;
     int phase = 0, count = 0;
+    bool wasTwo = false;
     uint64_t restartsAt = 0;
     AutoRefresh out;
     r.each = [&](int, int&) {
@@ -1372,9 +1375,14 @@ AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
         } else if (phase == 3 && !two) {  // the full rate again at the new refresh
             out.fullAgain = true;
             out.framesToFull = count;
-            return false;
+            phase = 4, count = 0;
+        } else if (phase == 4) {  // does it stay there?
+            out.dropsBack += two && !wasTwo;
+            out.framesAtTwo += two;
+            if (count >= 120) return false;
         }
-        return count < (phase == 3 ? 500 : 400);
+        wasTwo = two;
+        return count < (phase >= 3 ? 500 : 400);
     };
     seen = play(r);
     fakeXr->frames.set_period(kPeriod);
@@ -1383,17 +1391,18 @@ AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
 void automatic_refresh() {
     Seen s;
     const AutoRefresh a = automatic_refresh_run({}, s);
-    gate("automatic_refresh", !s.errors && !s.debug && a.fullBefore && a.after == 2 && a.fullAgain,
+    gate("automatic_refresh", !s.errors && !s.debug && a.fullBefore && a.after == 2 && a.fullAgain && a.dropsBack == 0,
          "at the full rate before the change " + n(a.fullBefore) + "; at the fresh pace " + n(a.after) +
              " frames a game frame; the full rate again at 33 Hz " + n(a.fullAgain) + " after " + n(a.framesToFull) +
-             " frames");
+             " frames, then back to 2x " + n(a.dropsBack) + " times, " + n(a.framesAtTwo) + " of 120 frames at 2x");
     fg::Faults kept;
     kept.automaticKept = true;
     Seen k;
     const AutoRefresh c = automatic_refresh_run(kept, k);
-    control("automatic_refresh", c.fullBefore && !c.fullAgain,
+    control("automatic_refresh", c.fullBefore && (!c.fullAgain || c.dropsBack > 0),
             "Automatic left as it was at the fresh pace (its shortest period 20 ms): the full rate again " +
-                n(c.fullAgain) + " in 500 frames");
+                n(c.fullAgain) + ", then back to 2x " + n(c.dropsBack) + " times, " + n(c.framesAtTwo) +
+                " of 120 frames at 2x");
 }
 
 Seen automatic_run(double gpuMs, int cap, const fg::Faults& faults = {}) {
