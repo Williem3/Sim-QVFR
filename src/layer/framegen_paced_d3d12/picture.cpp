@@ -330,8 +330,10 @@ bool make_copy(ID3D12Device* device, const D3D12_RESOURCE_DESC& like, uint32_t w
     d.Flags = D3D12_RESOURCE_FLAG_NONE;
     d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, warp12::kShaderRead, nullptr,
-                                                     IID_PPV_ARGS(&to)));
+    const bool made = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, warp12::kShaderRead,
+                                                                nullptr, IID_PPV_ARGS(&to)));
+    if (made) to->SetName(L"Sim-QVFR paced frame generation: a copy slot of the mod's inputs");
+    return made;
 }
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {

@@ -141,15 +141,15 @@ class FakeFrames12 {
 
 // Waits on the CPU for a fence value.
 // (a wait that ran out of time is said: whatever the caller does next with that fence's allocator is then unsafe)
-inline bool wait_value(ID3D12Fence* f, uint64_t v, DWORD ms = 5000) {
+inline bool wait_value(ID3D12Fence* f, uint64_t v, DWORD ms = 5000, const char* what = "") {
     if (f->GetCompletedValue() >= v) return true;
     HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     f->SetEventOnCompletion(v, e);
     const bool ok = WaitForSingleObject(e, ms) == WAIT_OBJECT_0 || f->GetCompletedValue() >= v;
     CloseHandle(e);
     if (!ok)
-        std::printf("  wait_value: fence %p not at %llu after %lu ms (at %llu)\n", (void*)f, (unsigned long long)v,
-                    (unsigned long)ms, (unsigned long long)f->GetCompletedValue());
+        std::printf("  wait_value: fence %p not at %llu after %lu ms (at %llu)%s\n", (void*)f, (unsigned long long)v,
+                    (unsigned long)ms, (unsigned long long)f->GetCompletedValue(), what);
     return ok;
 }
 
@@ -204,7 +204,7 @@ struct FakeXr12 {
     bool resetOnTimeout = false;
     bool read_free() {
         if (resetOnTimeout || fence->GetCompletedValue() >= lastRead) return true;
-        if (wait_value(fence.Get(), lastRead)) return true;
+        if (wait_value(fence.Get(), lastRead, 5000, ": the fake runtime's read-back")) return true;
         ++readTimeouts;
         return false;
     }
@@ -272,7 +272,7 @@ struct FakeXr12 {
         std::lock_guard lock(m);
         if (own && fence) {
             own->Signal(fence.Get(), ++fenceValue);
-            wait_value(fence.Get(), fenceValue);
+            wait_value(fence.Get(), fenceValue, 5000, ": the fake runtime's session end, our queue");
         }
         chains.clear();
         list.Reset(), alloc.Reset(), own.Reset(), binding.Reset(), dev.Reset();
@@ -344,7 +344,8 @@ struct FakeXr12 {
         // The runtime may still be reading it for a frame of ours: wait for our queue first, as a compositor does.
         if (binding) {
             binding->Signal(fence.Get(), ++fenceValue);
-            if (!wait_value(fence.Get(), fenceValue)) ++destroyedBusy;  // (destroyed while our queue still has work)
+            if (!wait_value(fence.Get(), fenceValue, 5000, ": a swapchain's destroy, our queue"))
+                ++destroyedBusy;  // (destroyed while our queue still has work)
         }
         destroyed.push_back(h);
         // Its images kept alive (a test that destroys one too early must count it, not crash on it): any later use of
@@ -564,7 +565,7 @@ XrResult XRAPI_CALL fake_view_configuration_views(XrInstance, XrSystemId, XrView
 class CountingQueue final : public ID3D12CommandQueue {
   public:
     explicit CountingQueue(ID3D12CommandQueue* real) : real_(real) {}
-    std::atomic<int> waits{0}, signals{0};
+    std::atomic<int> waits{0}, signals{0}, executes{0};
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
         if (riid == __uuidof(ID3D12CommandQueue) || riid == __uuidof(ID3D12Pageable) ||
@@ -600,6 +601,7 @@ class CountingQueue final : public ID3D12CommandQueue {
         real_->CopyTileMappings(d, dc, s, sc, r, f);
     }
     void STDMETHODCALLTYPE ExecuteCommandLists(UINT n, ID3D12CommandList* const* l) override {
+        ++executes;
         real_->ExecuteCommandLists(n, l);
     }
     void STDMETHODCALLTYPE SetMarker(UINT m, const void* d, UINT s) override { real_->SetMarker(m, d, s); }

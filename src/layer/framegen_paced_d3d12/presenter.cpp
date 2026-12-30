@@ -13,6 +13,7 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
+#include "layer/framegen_paced_d3d12/frame_trace.h"
 #include "layer/framegen_paced_d3d12/state.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
@@ -757,6 +758,7 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     const int64_t endNs = clock_ns();
     const XrResult r = api.end(s.h, &info);
     const int64_t endedNs = clock_ns();
+    trace::presenter_end_return();
     if (XR_FAILED(r) && s.endLogs++ < kErrorLogs) logf("framegen paced d3d12: the runtime refused a frame: %d", (int)r);
     bury(s, api, false);
 

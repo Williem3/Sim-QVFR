@@ -353,6 +353,7 @@ struct LiveSettings {
     bool fgPacedReactive = true;       // [experiment] framegen_paced_d3d12_reactive (live)
     bool fgPacedFromBefore = true;     // [experiment] framegen_paced_d3d12_from_before (live)
     bool fgPacedDark = false;          // [experiment] framegen_paced_d3d12_dark (live; off until a run has shown it)
+    int fgPacedFrameTrace = 0;  // [experiment] framegen_paced_d3d12_frame_trace (live; hooks only if not 0 at start)
     uint64_t fgPacedDump = 0;          // [experiment] framegen_paced_dump (live: a new value dumps the next frames)
     uint32_t fgPacedDumpCount = 1;     // [experiment] framegen_paced_dump_count (1-4)
     int fgHeadRemoval = 1;             // [experiment] framegen_head_removal (live; framegen_warp.h warp_head_removal_of)

@@ -4,6 +4,7 @@
 // Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 #include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/frame_trace.h"
 
 #include <dxgi1_4.h>
 
@@ -623,6 +624,7 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
     }
     s->h = *session;
     logf("framegen paced d3d12: session on our own queue (DIRECT, high priority) on the game's device");
+    trace::start(binding->device, binding->queue, s->ours.get());  // (only for a session the runtime took)
     mv12::set_framegen_takes_live_eyes(true);  // live eyes: the core's input rings of a new size made on threads of theirs
     std::lock_guard lock(g.m);
     g.s = s;
@@ -659,6 +661,7 @@ void session_begun(XrSession session) {
 }
 
 void session_ending(XrSession session) {
+    trace::session_ended();
     stop(own(session), "xrEndSession");
     framesPerGameFrame = 1;
 }
@@ -806,6 +809,7 @@ bool picture_broken_for_tests() {
 }
 
 void session_released() {
+    trace::stop();  // (also where the session ended without xrEndSession)
     std::lock_guard lock(g.m);
     g.released = nullptr;
 }
@@ -813,6 +817,7 @@ void session_released() {
 // ---------------------------------------------------------------- the game's frame calls
 
 XrResult wait_frame(XrSession session, XrFrameState* state) {
+    trace::wait_call();
     const SessionPtr s = own(session);
     if (!s) return XR_ERROR_HANDLE_INVALID;
     if (s->lost) return XR_ERROR_SESSION_LOST;
@@ -862,6 +867,7 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     state->predictedDisplayTime = f.at.time;
     state->predictedDisplayPeriod = s->pace.period();
     state->shouldRender = f.shouldRender ? XR_TRUE : XR_FALSE;
+    trace::wait_return();
     return XR_SUCCESS;
 }
 
@@ -869,6 +875,10 @@ XrResult begin_frame(XrSession session) {
     const SessionPtr s = own(session);
     if (!s) return XR_ERROR_HANDLE_INVALID;
     if (s->lost) return XR_ERROR_SESSION_LOST;
+    trace::begin_call();
+    struct Returned {  // (every return of the call: the trace's begin return)
+        ~Returned() { trace::begin_return(); }
+    } returned;
     const int64_t callNs = clock_ns();
     std::unique_lock lock(g.m);
     if (XR_FAILED(s->error)) return s->error;
@@ -915,6 +925,10 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     const SessionPtr s = own(session);
     if (!s || !info) return XR_ERROR_HANDLE_INVALID;
     if (s->lost) return XR_ERROR_SESSION_LOST;
+    trace::end_call();
+    struct Ended {  // (every return of the call)
+        ~Ended() { trace::end_return(); }
+    } ended;
     const FramePtr f = std::make_shared<Frame>();
     f->pictureBroken = s->pictureBrokenShared;
     bool whole = f->kept.copy(*info);
@@ -1022,6 +1036,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     // before it: its copies of the mod's textures must be on the game's queue ahead of the Signal that marks the frame
     // drawn, so a frame the presenter takes (game fence passed) has its inputs copied too.
     f->done = s->gameFence.signal(s->gameQueue.Get());
+    trace::end_signal(s->gameFence.fence(), f->done);
     ++gameTotal;
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
     std::lock_guard lock(g.m);

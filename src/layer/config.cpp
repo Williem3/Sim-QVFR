@@ -209,6 +209,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.fgPacedReactive = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_reactive", 1, ini) != 0;
     l.fgPacedFromBefore = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_from_before", 1, ini) != 0;
     l.fgPacedDark = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_dark", 0, ini) != 0;
+    l.fgPacedFrameTrace = (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_frame_trace", 0, ini);
     l.fgPacedDump = (uint64_t)std::max(0, (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump", 0, ini));
     l.fgPacedDumpCount =
         std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump_count", 1, ini), 1, 4);

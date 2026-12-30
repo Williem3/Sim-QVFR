@@ -66,6 +66,7 @@ bool make_stand_in(ID3D12Device* device, const Chain& c, bool writes, ComPtr<ID3
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, c.rest, nullptr, IID_PPV_ARGS(&out))))
         return false;
+    out->SetName(L"Sim-QVFR paced frame generation: a stand-in image");  // (named in the debug layer's and PIX's lines)
     bytes += device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
     return true;
 }

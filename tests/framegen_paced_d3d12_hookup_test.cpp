@@ -55,6 +55,7 @@
 #include "games/adapter.h"
 #include "games/game.h"
 #include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/frame_trace.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/warp.h"
@@ -348,6 +349,16 @@ struct Run {
     int switchWaitAt = 0;        // ... from this wait on another waiting thread (the game's waiting thread changes)
     bool waitAfterEnd = false;   // ... the next wait only once the rendering thread ended its frame (AC EVO's pattern)
     int waitCpuMs = 0;           // ... the waiting thread's own CPU work after each wait
+    // A game whose CPU waits for its GPU (AC EVO, suspected): each frame's GPU work `gpuMs` long on its queue (a queue
+    // Wait on a fence a thread of the test's signals that long after the queue reached it); after its xrWaitFrame the
+    // waiting thread first waits on the CPU for the frame before's GPU work, then works `simMs` before the frame begins.
+    int chainGpuMs = 0, chainSimMs = 0;
+    int chainLag = 1;  // ... the GPU frame waited for: 1 the frame before, 2 the one before that (two in flight)
+    int64_t periodNs = 0;  // the headset's refresh for this run (0: the harness's 50 Hz)
+    bool rawBinding = false;       // the binding's queue the game's own, not the counting wrapper (another vtable)
+    bool refuseOurQueue = false;   // the fake runtime takes no session on another queue than the game's: refused
+    bool otherQueueFirst = false;  // after each wait the game submits on a second queue of its own first
+    bool computeWrappedFirst = false;  // ... through a wrapper of a compute queue (the counting one's vtable) first
     fg::Faults faults;
 };
 struct Seen {
@@ -377,16 +388,23 @@ bool removalExpected = false;  // (the harness control's run: its device removed
 
 // A game that waits for its frames on a thread of its own (AC EVO's game thread) and begins, draws and ends them on
 // another: the wait for frame N+1 once frame N is begun. `switchAt`: from that wait on another waiting thread.
+// After each of SplitWait's waits (a test's): a submission on a queue other than the game's, say.
+std::function<void()> afterWait;
+
 class SplitWait {
   public:
     // `afterEnd`: the next wait once frame N ended (AC EVO's game thread waits in its own code for its rendering
     // thread), else once it began. `cpuMs`: the waiting thread hands its frame on, then works so long on the CPU (a
     // game thread a frame ahead of its renderer), and waits again once the rendering thread took that frame, so its
     // work and our hold on the rendering thread overlap.
-    void start(XrSession session, int switchAt, bool afterEnd = false, int cpuMs = 0) {
+    void start(XrSession session, int switchAt, bool afterEnd = false, int cpuMs = 0, int simMs = 0,
+               ID3D12Fence* gpuDone = nullptr, int lag = 1) {
+        lag_ = lag;
         session_ = session;
         afterEnd_ = afterEnd;
         cpuMs_ = cpuMs;
+        simMs_ = simMs;
+        gpuDone_ = gpuDone;
         threads_.emplace_back([this, switchAt] { run(switchAt ? switchAt : INT32_MAX); });
     }
     void ended() {
@@ -442,6 +460,20 @@ class SplitWait {
             }
             XrFrameState st{XR_TYPE_FRAME_STATE};
             const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
+            if (afterWait) afterWait();
+            if (gpuDone_) {  // the frame before's GPU work first (frame `asked_ - 1`: its done value), on the CPU
+                const uint64_t before = (uint64_t)std::max(0, asked_ - lag_);
+                if (gpuDone_->GetCompletedValue() < before) {
+                    const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    if (SUCCEEDED(gpuDone_->SetEventOnCompletion(before, e))) WaitForSingleObject(e, 2000);
+                    CloseHandle(e);
+                }
+            }
+            if (simMs_) {  // then its own work on the CPU, before the frame may begin
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(simMs_);
+                while (std::chrono::steady_clock::now() < until) {
+                }
+            }
             {
                 std::lock_guard lock(m_);
                 if (XR_FAILED(r)) {
@@ -463,20 +495,67 @@ class SplitWait {
     std::condition_variable cv_;
     std::deque<XrFrameState> ready_;
     std::deque<std::thread> threads_;  // (under m_)
-    int asked_ = 0, begun_ = 0, ended_ = 0, taken_ = 0, cpuMs_ = 0;
+    int asked_ = 0, begun_ = 0, ended_ = 0, taken_ = 0, cpuMs_ = 0, simMs_ = 0;
+    ID3D12Fence* gpuDone_ = nullptr;
+    int lag_ = 1;
     bool quit_ = false, afterEnd_ = false;
+};
+
+// A GPU frame of a set length on the game's queue: the queue Signals `reached`, then Waits on `released`, which a thread
+// of the test Signals `ms` after the queue reached it; `done` Signalled after (the game's frame done on its GPU).
+class GpuFrames {
+  public:
+    explicit GpuFrames(int ms) : ms_(ms) {
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reached_));
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&released_));
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done));
+        thread_ = std::thread([this] { run(); });
+    }
+    ~GpuFrames() {
+        quit_ = true;
+        released_->Signal(UINT64_MAX);  // (a queue still waiting goes on)
+        thread_.join();
+    }
+    void submit(ID3D12CommandQueue* q) {
+        const uint64_t n = ++sent_;
+        q->Signal(reached_.Get(), n);
+        q->Wait(released_.Get(), n);
+        q->Signal(done.Get(), n);
+    }
+    ComPtr<ID3D12Fence> done;
+
+  private:
+    void run() {
+        const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        for (uint64_t n = 1; !quit_; ++n) {
+            while (!quit_ && reached_->GetCompletedValue() < n) {
+                reached_->SetEventOnCompletion(n, e);
+                WaitForSingleObject(e, 50);
+            }
+            if (quit_) break;
+            hold_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(ms_));
+            released_->Signal(n);
+        }
+        CloseHandle(e);
+    }
+    int ms_;
+    ComPtr<ID3D12Fence> reached_, released_;
+    std::atomic<uint64_t> sent_{0};
+    std::atomic<bool> quit_{false};
+    std::thread thread_;
 };
 
 class Game {
   public:
     explicit Game(const Run& r) : run_(r) {}
+    GpuFrames* gpu = nullptr;
     SplitWait* split = nullptr;
     XrSession session() const { return session_; }
 
     bool start() {
         XrGraphicsBindingD3D12KHR b{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
         b.device = device.Get();
-        b.queue = counting;
+        b.queue = run_.rawBinding ? gameQueue.Get() : counting;
         XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO};
         ci.next = &b;
         ci.systemId = 1;
@@ -571,6 +650,7 @@ class Game {
             quads[i].size = {0.1f, 0.1f};
             layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[i]));
         }
+        if (gpu) gpu->submit(gameQueue.Get());  // (its GPU frame, after its draw)
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = st.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -618,7 +698,7 @@ class Game {
     void end(Seen& seen) {
         const auto from = std::chrono::steady_clock::now();
         runtime.EndSession(session_);
-        wait_value(fence_.Get(), value_);
+        wait_value(fence_.Get(), value_, 5000, ": the test game's queue at its session's end");
         runtime.DestroySwapchain(chain_);
         if (extra_) runtime.DestroySwapchain(extra_);
         for (XrSwapchain h : extras_) runtime.DestroySwapchain(h);
@@ -657,7 +737,7 @@ class Game {
     // False: the allocator's last list still runs past the wait's limit (said): never reset under it.
     bool draw(int x) {
         const int slot = (int)(value_ % 3);
-        if (!wait_value(fence_.Get(), allocValue_[slot])) return false;
+        if (!wait_value(fence_.Get(), allocValue_[slot], 5000, ": the test game's allocator")) return false;
         allocs_[slot]->Reset();
         list_->Reset(allocs_[slot].Get(), nullptr);
         const float ground[4] = {40 / 255.0f, 0.2f, 0.2f, 1}, bar[4] = {1, 1, 1, 1};
@@ -689,6 +769,8 @@ class Game {
 
 Seen play(const Run& r) {
     fakeXr = new FakeXr12(kPeriod, Blocks::InWait);  // left behind with a session the control leaves stuck
+    if (r.periodNs) fakeXr->frames.set_period(r.periodNs);
+    if (r.refuseOurQueue) fakeXr->onlyQueue = gameQueue.Get();
     fakeXr->readRowW = r.stuckAt || r.noReadBack ? 0 : kEyeW;  // (a read-back waits for our queue: stuck then)
     fakeXr->readBack = !r.stuckAt && !r.noReadBack;
     fakeXr->readRowY = kH / 2;
@@ -720,9 +802,45 @@ Seen play(const Run& r) {
             if (log.find("framegen", at) < end) std::printf("  log: %s\n", log.substr(at, end - at).c_str());
         return seen;
     }
+    std::unique_ptr<GpuFrames> gpuFrames;
+    if (r.chainGpuMs) gpuFrames = std::make_unique<GpuFrames>(r.chainGpuMs);
+    player.gpu = gpuFrames.get();
+    ComPtr<ID3D12CommandQueue> second;  // (otherQueueFirst: its empty list after each wait)
+    ComPtr<ID3D12CommandAllocator> secondAlloc;
+    ComPtr<ID3D12GraphicsCommandList> secondList;
+    if (r.otherQueueFirst) {
+        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&second));
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&secondAlloc));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, secondAlloc.Get(), nullptr,
+                                  IID_PPV_ARGS(&secondList));
+        secondList->Close();
+        afterWait = [&] {
+            ID3D12CommandList* lists[] = {secondList.Get()};
+            second->ExecuteCommandLists(1, lists);
+        };
+    }
+    ComPtr<ID3D12CommandQueue> compute;  // (computeWrappedFirst: an empty compute list through its wrapper)
+    ComPtr<ID3D12CommandAllocator> computeAlloc;
+    ComPtr<ID3D12GraphicsCommandList> computeList;
+    std::unique_ptr<CountingQueue> computeWrapper;
+    if (r.computeWrappedFirst) {
+        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_COMPUTE};
+        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&compute));
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc.Get(), nullptr,
+                                  IID_PPV_ARGS(&computeList));
+        computeList->Close();
+        computeWrapper = std::make_unique<CountingQueue>(compute.Get());
+        afterWait = [&] {
+            ID3D12CommandList* lists[] = {computeList.Get()};
+            computeWrapper->ExecuteCommandLists(1, lists);
+        };
+    }
     SplitWait waiter;
     if (r.splitWait) {
-        waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs);
+        waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs, r.chainSimMs,
+                     gpuFrames ? gpuFrames->done.Get() : nullptr, r.chainLag);
         player.split = &waiter;
     }
     for (int k = 0; k < r.frames; ++k) {
@@ -842,6 +960,9 @@ Seen play(const Run& r) {
         player.split = nullptr;
         waiter.stop();
     }
+    afterWait = nullptr;
+    gpuFrames.reset();  // (its last frames let go on the game's queue before the session ends)
+    player.gpu = nullptr;
     seen.broken = fg::picture_broken_for_tests();
     seen.blockAtEnd = fg::block_now();
     seen.lockHeld = fg::picture_lock_held_for_tests();
@@ -1611,6 +1732,195 @@ void automatic_split() {
                 std::to_string(noCpuNeed).substr(0, 5) + " ms");
 }
 
+// ---------------------------------------------------------------- the frame trace (frame_trace.h)
+
+// The per-second frame trace lines' averages: `what` followed by a number of ms ("wait return to begin call ").
+std::vector<double> trace_values(const std::string& log, const std::string& what) {
+    std::vector<double> out;
+    for (size_t at = 0; (at = log.find("framegen paced d3d12: frame trace, ", at)) != std::string::npos; ++at) {
+        const size_t end = log.find('\n', at), k = log.find(what, at);
+        if (k < end && log.compare(k + what.size(), 9, "not known") != 0)
+            out.push_back(std::strtod(log.c_str() + k + what.size(), nullptr));
+    }
+    return out;
+}
+double mean_of(const std::vector<double>& v, size_t skip = 2) {  // (the first seconds: the warp still being made)
+    double s = 0;
+    size_t n = 0;
+    for (size_t i = skip; i < v.size(); ++i) s += v[i], ++n;
+    return n ? s / (double)n : -1;
+}
+// The game's frames each second and our hold in xrBeginFrame each second, as the engine's lines give them.
+std::string seconds_of(const std::string& log) {
+    std::string out;
+    for (size_t at = 0; (at = log.find("framegen paced d3d12: the game: held to its pace", at)) != std::string::npos;
+         ++at) {
+        const size_t b = log.find("held in begin ", at);
+        const size_t fps = log.rfind("frames (", at);
+        if (b == std::string::npos || fps == std::string::npos) continue;
+        char one[48];
+        std::snprintf(one, sizeof(one), "%.1f/%.1f ", std::strtod(log.c_str() + fps + 8, nullptr),
+                      std::strtod(log.c_str() + b + 14, nullptr));
+        out += one;
+    }
+    return out;  // "fps/held ms" a second
+}
+Run trace_run(int simMs, int gpuMs, int renderMs, int frames, int lag = 1) {
+    Run r;
+    r.chainLag = lag;
+    r.frames = frames;
+    r.splitWait = true;
+    r.waitAfterEnd = true;
+    r.chainSimMs = simMs;
+    r.chainGpuMs = gpuMs;
+    r.periodNs = 13'888'889;  // 72 Hz
+    r.each = [renderMs](int k, int& work) {
+        work = renderMs;
+        if (k == 100) fg::trace::live(3);  // (a live change, 1 to 3: the next 64 frames dumped)
+        return true;
+    };
+    return r;
+}
+
+// A game whose CPU waits for its own GPU work (AC EVO's pattern of threads: the pacer waits after the rendering thread's
+// end; 8 ms of the game's CPU after the wait, 7 ms on the rendering thread, 15 ms of GPU) at 72 Hz 2x, with one GPU frame
+// in flight (the CPU waits for the frame before's) and with two (for the one before that). The trace names the chain:
+// with one in flight the frame before's GPU done about its CPU's 8 ms before this xrBeginFrame, 0 frames in flight at
+// it; with two, 1 in flight and the begin before the frame before's GPU end. Control: the two chains told apart by that
+// one figure. The key at 0 at the start: nothing hooked, no line.
+void frame_trace() {
+    fg::trace::set_launch_value(1);
+    const Seen chain = play(trace_run(8, 15, 7, 420));
+    fg::trace::set_launch_value(1);
+    const Seen chain2 = play(trace_run(8, 15, 7, 900, 2));
+    fg::trace::set_launch_value(0);
+    const Seen off = play(trace_run(8, 15, 7, 60));
+    const auto mean = [](const Seen& x, const char* what) { return mean_of(trace_values(x.log, what)); };
+    const double prev1 = mean(chain, "the frame before's GPU done to this begin "),
+                 prev2 = mean(chain2, "the frame before's GPU done to this begin "),
+                 flight1 = mean(chain, "its frames in flight at its begin "),
+                 flight2 = mean(chain2, "its frames in flight at its begin "),
+                 endToWait = mean(chain, "end to next wait "), waitBegin = mean(chain, "wait return to begin call "),
+                 waitSubmit = mean(chain, "wait return to first submit "),
+                 gpuAfter = mean(chain, " after the end call (");
+    const int lines = count_of(chain.log, "framegen paced d3d12: frame trace, "),
+              dumped = count_of(chain.log, "framegen paced d3d12: frame trace dump: "),
+              noPresent = count_of(chain.log, "DXGI's Present not hooked (framegen_paced_d3d12_frame_trace=2");
+    std::printf(
+        "framegen_paced_d3d12_hookup frame trace: one GPU frame in flight, a second's fps / held in begin ms: "
+        "%s\n",
+        seconds_of(chain.log).c_str());
+    std::printf(
+        "framegen_paced_d3d12_hookup frame trace: two GPU frames in flight, a second's fps / held in begin ms: "
+        "%s\n",
+        seconds_of(chain2.log).c_str());
+    gate("frame_trace_chain",
+         !chain.errors && lines >= 5 && prev1 > 6 && prev1 < 12 && endToWait >= 0 && endToWait < 3 && waitSubmit >= 0 &&
+             count_of(chain.log, "frame trace: hooked: the game queue") == 1 && dumped == 64 && noPresent == 1,
+         "one GPU frame in flight: the frame before's GPU done to this begin " + std::to_string(prev1).substr(0, 5) +
+             " ms (its CPU's 8), end to next wait " + std::to_string(endToWait).substr(0, 5) +
+             ", wait return to begin " + std::to_string(waitBegin).substr(0, 5) + ", to its first submit " +
+             std::to_string(waitSubmit).substr(0, 5) + ", its GPU done " + std::to_string(gpuAfter).substr(0, 5) +
+             " ms after the end call; " + n(lines) + " lines, " + n(dumped) +
+             " frames dumped after a live 1 to 3, DXGI's Present not hooked at 1 (" + n(noPresent) + ")");
+    gate("frame_trace_in_flight", flight1 >= 0 && flight1 < 0.3 && flight2 > 0.7 && flight2 < 1.3,
+         "the game's frames in flight at its xrBeginFrame: " + std::to_string(flight1).substr(0, 4) +
+             " with one GPU frame in flight, " + std::to_string(flight2).substr(0, 4) + " with two");
+    control("frame_trace_chain", std::fabs(prev1 - prev2) > 4,
+            "the frame before's GPU done to this begin, one in flight " + std::to_string(prev1).substr(0, 5) +
+                " ms, two " + std::to_string(prev2).substr(0, 5) +
+                " ms (a trace that can't tell the chains apart would give the same)");
+    gate("frame_trace_off", !off.errors && count_of(off.log, "framegen paced d3d12: frame trace") == 0,
+         "the key at 0 at the start: trace lines " + n(count_of(off.log, "framegen paced d3d12: frame trace")));
+    std::fflush(stdout);
+}
+
+// The trace's sessions and queues (frame_trace.cpp): a second queue submitting first after each wait gets no Signal and
+// is counted apart, the GPU start still the game's queue's; the binding queue the counting wrapper (its own vtable, every
+// run above) and then the game's own (another vtable, a second entry); the session ended and begun again, the trace on
+// afterwards; a session the runtime refuses: no trace started.
+void frame_trace_sessions() {
+    const auto mean = [](const Seen& x, const char* what) { return mean_of(trace_values(x.log, what)); };
+    fg::trace::set_launch_value(1);
+    Run first = trace_run(8, 15, 7, 240);
+    first.otherQueueFirst = true;
+    const Seen a = play(first);
+    const double lag = mean(a, "its queue "),
+                 elsewhereFirst = mean(a, "first submissions not on the game's direct queue ");
+    gate("frame_trace_other_queue",
+         !a.errors && lag >= 0 && lag < 3 && elsewhereFirst > 20 &&
+             mean(a, "the frame before's GPU done to this begin ") > 6,
+         "a second queue first after each wait: the game's queue reached " + std::to_string(lag).substr(0, 5) +
+             " ms after its first submit, first submissions elsewhere " + std::to_string(elsewhereFirst).substr(0, 5) +
+             " a second, the frame before's GPU done to this begin " +
+             std::to_string(mean(a, "the frame before's GPU done to this begin ")).substr(0, 5) + " ms");
+    fg::trace::set_launch_value(1);
+    Run raw = trace_run(8, 15, 7, 240);
+    raw.rawBinding = true;
+    const Seen b = play(raw);
+    gate(
+        "frame_trace_raw_binding",
+        !b.errors && count_of(b.log, "frame trace, ") >= 4 && mean(b, "the frame before's GPU done to this begin ") > 6,
+        "a second session on the game's own queue (another vtable than the wrapper's): " +
+            n(count_of(b.log, "frame trace, ")) + " lines, the frame before's GPU done to this begin " +
+            std::to_string(mean(b, "the frame before's GPU done to this begin ")).substr(0, 5) + " ms");
+    fg::trace::set_launch_value(1);
+    Run again = trace_run(8, 15, 7, 360);
+    again.restartAt = 120;
+    again.splitWait = false;  // (the harness's waiting thread ends with a wait the ended session refuses)
+    const Seen c = play(again);
+    const size_t at = c.log.find("frame trace: the session's end");
+    const int after = at == std::string::npos ? 0 : count_of(c.log.substr(at), "framegen paced d3d12: frame trace, ");
+    gate("frame_trace_restart", !c.errors && at != std::string::npos && after >= 3,
+         "the session ended and begun again: per-second lines after its end " + n(after));
+    fg::trace::set_launch_value(1);
+    Run refused = trace_run(8, 15, 7, 20);
+    refused.refuseOurQueue = true;
+    const Seen d = play(refused);
+    gate("frame_trace_refused", count_of(d.log, "frame trace: hooked") == 0,
+         "a session the runtime refuses: the trace started " + n(count_of(d.log, "frame trace: hooked")) + " times");
+    // Two wrapped queues: a compute queue's wrapper (the counting wrapper's vtable) submits first after each wait, passing
+    // on to its real queue; the direct queue is still the one under the game's binding.
+    fg::trace::set_launch_value(1);
+    Run two = trace_run(8, 15, 7, 120);
+    two.computeWrappedFirst = true;
+    const Seen e = play(two);
+    char expected[160];
+    std::snprintf(expected, sizeof(expected), "the game's queue %p passes on to %p", static_cast<void*>(counting),
+                  static_cast<void*>(gameQueue.Get()));
+    gate("frame_trace_two_wrapped", !e.errors && count_of(e.log, expected) == 1,
+         std::string("a compute queue's wrapper submitting first: \"") + expected + "\" said " +
+             n(count_of(e.log, expected)) + ", any other \"passes on\" " +
+             n(count_of(e.log, "passes on to") - count_of(e.log, expected)));
+    // An object given a copy of a vtable we patched (a wrapper built from one): every submission reaches its original.
+    {
+        CountingQueue copy(gameQueue.Get());
+        void** const table = *reinterpret_cast<void***>(&copy);
+        void* copied[19];  // (ID3D12CommandQueue's 19 methods)
+        std::memcpy(copied, table, sizeof(copied));
+        *reinterpret_cast<void***>(&copy) = copied;
+        fg::trace::set_recording_for_tests(true);
+        ComPtr<ID3D12CommandAllocator> al;
+        ComPtr<ID3D12GraphicsCommandList> li;
+        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al.Get(), nullptr, IID_PPV_ARGS(&li));
+        li->Close();
+        ID3D12CommandList* lists[] = {li.Get()};
+        for (int i = 0; i < 50; ++i) copy.ExecuteCommandLists(1, lists);
+        fg::trace::set_recording_for_tests(false);
+        // (the copied slot is our hook's: the trace hooked the counting wrapper's vtable in the runs above)
+        const bool ours = fg::trace::execute_slot_for_tests(reinterpret_cast<ID3D12CommandQueue*>(&copy)) ==
+                          fg::trace::execute_slot_for_tests(counting);
+        const bool done = wait_queue(gameQueue.Get());
+        *reinterpret_cast<void***>(&copy) = table;
+        gate("frame_trace_copied_vtable", ours && copy.executes == 50 && done,
+             "50 submissions through an object with a copied vtable (its slot our hook's " + n(ours) +
+                 "): " + n(copy.executes) + " reached its original, the queue went on " + n(done));
+    }
+    fg::trace::set_launch_value(0);
+    std::fflush(stdout);
+}
+
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.
 void overlay() {
     Run r;
@@ -1816,6 +2126,8 @@ int SIM_QVFR_TEST_MAIN() {
     within("automatic", 300, automatic);
     within("automatic_refresh", 240, automatic_refresh);
     within("automatic_split", 240, automatic_split);
+    within("frame_trace", 240, frame_trace);
+    within("frame_trace_sessions", 240, frame_trace_sessions);
     within("overlay", 90, overlay);
     within("switch_live", 90, switch_live);
     within("held_two_frames", 90, held_two_frames);
