@@ -1739,12 +1739,17 @@ Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames) {
 // next wait right after the end. The limiter: the next wait long after the end (the limiter's step), its Present
 // counted. Control: the key at 0 at the start: nothing hooked, no line.
 void frame_trace() {
+    char skipChain[32] = {};
+    GetEnvironmentVariableA("SQVFR_TRACE_SKIP", skipChain, sizeof(skipChain));
     fg::trace::set_launch_value(1);
-    const Seen chain = play(trace_run(8, 15, 7, 0, 420));
+    const Seen chain = std::strcmp(skipChain, "chain") == 0 ? Seen{} : play(trace_run(8, 15, 7, 0, 420));
     std::printf("framegen_paced_d3d12_hookup frame trace: the chain's run done (errors %d)\n", chain.errors);
     std::fflush(stdout);
+    // SQVFR_TRACE_SKIP=limiter or chain: that run left out (each judged on its own while one of them is looked at)
+    char skip[32] = {};
+    GetEnvironmentVariableA("SQVFR_TRACE_SKIP", skip, sizeof(skip));
     fg::trace::set_launch_value(1);
-    const Seen limiter = play(trace_run(0, 0, 4, 60, 300));
+    const Seen limiter = std::strcmp(skip, "limiter") == 0 ? Seen{} : play(trace_run(0, 0, 4, 60, 300));
     std::printf("framegen_paced_d3d12_hookup frame trace: the limiter's run done (errors %d)\n", limiter.errors);
     std::fflush(stdout);
     fg::trace::set_launch_value(0);
