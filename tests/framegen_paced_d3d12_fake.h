@@ -440,7 +440,7 @@ struct FakeXr12 {
         own->ExecuteCommandLists(1, lists);
         own->Signal(fence.Get(), ++fenceValue);
         lastRead = fenceValue;
-        if (!wait_value(fence.Get(), fenceValue)) {
+        if (!wait_value(fence.Get(), fenceValue, 5000, ": the fake runtime's texel read")) {
             ++readTimeouts;
             return -1;
         }
@@ -481,7 +481,7 @@ struct FakeXr12 {
         own->ExecuteCommandLists(1, lists);
         own->Signal(fence.Get(), ++fenceValue);
         lastRead = fenceValue;
-        if (!wait_value(fence.Get(), fenceValue)) {
+        if (!wait_value(fence.Get(), fenceValue, 5000, ": the fake runtime's row read")) {
             ++readTimeouts;
             return out;
         }

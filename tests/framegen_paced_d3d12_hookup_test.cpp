@@ -43,7 +43,9 @@
 #include <dxgi1_4.h>
 #include <timeapi.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -211,7 +213,7 @@ bool wait_queue(ID3D12CommandQueue* q) {
     ComPtr<ID3D12Fence> f;
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) return false;
     q->Signal(f.Get(), 1);
-    return wait_value(f.Get(), 1);
+    return wait_value(f.Get(), 1, 5000, ": a queue drained");
 }
 
 // A texture of `w` x kH filled with one 32-bit texel value, resting in shader reads.
@@ -670,7 +672,7 @@ class Game {
 
     // The eyes' swapchain made again at `w` an eye; the record follows it unless told not to.
     bool remake(UINT w, bool keepRecord) {
-        wait_value(fence_.Get(), value_);
+        wait_value(fence_.Get(), value_, 5000, ": the test game's queue before a remake");
         runtime.DestroySwapchain(chain_);
         const XrSwapchain old = recordChain_;
         if (!make_chain(w)) return false;
@@ -679,7 +681,7 @@ class Game {
     }
     // Live eyes: the eyes `w` texels wide inside the same swapchain from now on, the mod's vectors of that size.
     bool live_eyes(UINT w) {
-        wait_value(fence_.Get(), value_);
+        wait_value(fence_.Get(), value_, 5000, ": the test game's queue before live eyes");
         eyeW_ = w;
         return mod->make(w);
     }
@@ -2138,25 +2140,20 @@ void held_queue_control() {
 }
 
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
-// SQVFR_HOOKUP_PART (ctest sets it, three entries under ctest's limit): "automatic" the scenes named automatic*,
-// "trace" those named frame_trace*, "rest" all the others, unset all; the warm-up always.
+// SQVFR_HOOKUP_PART (ctest sets it, one entry a part): the scenes of that part (kScenes), unset all; the warm-up always.
 int scenesRan = 0;
-void within(const char* scene, int seconds, void (*run)()) {
+void within(const char* scene, int seconds, void (*run)(), const char* scenePart = "") {
     const bool warm = std::strcmp(scene, "warm_up") == 0;
     char part[32] = {};
-    if (!warm && GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part))) {
-        const std::string name(scene);
-        const bool automatic = name.rfind("automatic", 0) == 0, trace = name.rfind("frame_trace", 0) == 0;
-        if ((std::strcmp(part, "automatic") == 0 && !automatic) || (std::strcmp(part, "trace") == 0 && !trace) ||
-            (std::strcmp(part, "rest") == 0 && (automatic || trace)))
-            return;
-    }
+    if (!warm && GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part)) && std::strcmp(part, scenePart) != 0)
+        return;
     char only[256] = {};  // SQVFR_HOOKUP_ONLY=<scene>[,<scene>...]: those scenes alone (and the warm-up)
     if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && !warm) {
         const std::string list = "," + std::string(only) + ",";
         if (list.find("," + std::string(scene) + ",") == std::string::npos) return;
     }
     if (!warm) ++scenesRan;
+    const auto from = std::chrono::steady_clock::now();
     std::atomic<bool> done{false};
     std::thread t([&] {
         run();
@@ -2169,6 +2166,8 @@ void within(const char* scene, int seconds, void (*run)()) {
         ExitProcess(1);
     }
     t.join();
+    std::printf("framegen_paced_d3d12_hookup scene %s: %.1f s\n", scene,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
 }
 
 // A first session that makes the warp (its shaders compiled once a process) and is not judged.
@@ -2205,10 +2204,112 @@ void fault_in_the_mod() {
     control("fault_in_the_mod", ka.moved > 0, "the picture taken again after the fault: moved on after it " + n(ka.moved));
 }
 
+// Every scene once, with its limit and its part: ctest runs one entry a part (CMakeLists.txt's SIM_QVFR_HOOKUP_PARTS),
+// each under 200 s of ctest's 300 on WARP. A part's scenes run in this order.
+struct Scene {
+    const char* name;
+    int seconds;
+    void (*run)();
+    const char* part;
+};
+const Scene kScenes[] = {
+    {"bars_rule", 10, bars_rule, "rest_a"},
+    {"own_rate", 120, own_rate, "rest_a"},
+    {"automatic", 300, automatic, "automatic_a"},
+    {"automatic_refresh", 420, automatic_refresh, "automatic_b"},
+    {"automatic_split", 240, automatic_split, "automatic_c"},
+    {"frame_trace", 240, frame_trace, "trace"},
+    {"frame_trace_sessions", 240, frame_trace_sessions, "trace"},
+    {"frame_trace_passthrough", 240, frame_trace_passthrough, "trace"},
+    {"overlay", 90, overlay, "rest_a"},
+    {"switch_live", 90, switch_live, "rest_a"},
+    {"held_two_frames", 90, held_two_frames, "rest_a"},
+    {"held_two_frames_pp", 90, pp<held_two_frames>, "rest_a"},
+    // Picture Perfect (framegen_mode=interpolate) through the scenes whose picture or pacing the mode changes.
+    {"off_and_on_live_pp", 90, pp<off_and_on>, "rest_a"},
+    {"size_live_pp", 90, pp<size_live>, "rest_a"},
+    {"memory_short_moving_pp", 90, pp<memory_short_moving>, "rest_b"},
+    {"session_end_pending_pp", 60, pp<end_with_copies_pending>, "rest_b"},
+    {"late_frame_pp", 90, pp<late_frame>, "rest_b"},
+    {"maker_retry_pp", 90, pp<maker_retry>, "rest_b"},
+    {"ended_and_begun_pp", 120, pp<ended_and_begun>, "rest_b"},
+    {"live_sizes_pp", 90, pp<live_sizes>, "rest_b"},
+    {"moved_on", 120, moving, "rest_b"},
+    {"picture_perfect", 90, picture_perfect, "rest_b"},
+    {"off_and_on_live", 90, off_and_on, "rest_c"},
+    {"size_live", 90, size_live, "rest_c"},
+    {"memory_short_moving", 90, memory_short_moving, "rest_c"},
+    {"session_end_pending", 60, end_with_copies_pending, "rest_c"},
+    {"late_frame", 90, late_frame, "rest_c"},
+    {"maker_hangs", 90, maker_hangs, "rest_c"},
+    {"maker_retry", 90, maker_retry, "rest_c"},
+    {"ended_and_begun", 120, ended_and_begun, "rest_c"},
+    {"end_deadline", 150, end_deadline, "rest_d"},
+    {"runtime_calls_marked", 90, runtime_calls_marked, "rest_d"},
+    {"live_sizes", 90, live_sizes, "rest_d"},
+    {"fault_in_the_mod", 120, fault_in_the_mod, "rest_d"},
+    {"held_queue", 240, held_queue, "rest_d"},
+    {"held_queue_control", 120, held_queue_control, "rest_d"},  // (last of its part: its device is removed)
+};
+
+// SQVFR_HOOKUP_CHECK_PARTS=<part>,<part>...: ctest's entries cover every scene once (no device): each scene's part is
+// one entry, each entry has a scene, no entry twice, no scene name twice.
+bool parts_cover(const std::string& list, std::string& why) {
+    std::vector<std::string> parts;
+    for (size_t at = 0; at <= list.size();) {
+        const size_t end = std::min(list.find(',', at), list.size());
+        if (end > at) parts.push_back(list.substr(at, end - at));
+        at = end + 1;
+    }
+    for (size_t i = 0; i < parts.size(); ++i)
+        for (size_t j = i + 1; j < parts.size(); ++j)
+            if (parts[i] == parts[j]) {
+                why = "the entry " + parts[i] + " twice";
+                return false;
+            }
+    for (const std::string& p : parts) {
+        bool used = false;
+        for (const Scene& sc : kScenes) used = used || p == sc.part;
+        if (!used) {
+            why = "the entry " + p + " has no scene";
+            return false;
+        }
+    }
+    for (const Scene& sc : kScenes) {
+        bool in = false;
+        for (const std::string& p : parts) in = in || p == sc.part;
+        if (!in) {
+            why = std::string("the scene ") + sc.name + " in no entry (its part " + sc.part + ")";
+            return false;
+        }
+        for (const Scene& other : kScenes)
+            if (&other != &sc && std::strcmp(other.name, sc.name) == 0) {
+                why = std::string("the scene ") + sc.name + " twice";
+                return false;
+            }
+    }
+    return true;
+}
+int check_parts(const std::string& list) {
+    std::string why;
+    const bool ok = parts_cover(list, why);
+    std::printf("framegen_paced_d3d12_hookup gate parts: %zu scenes, entries %s -> %s\n", std::size(kScenes),
+                list.c_str(), ok ? "PASS" : ("CHECK (" + why + ")").c_str());
+    // The control: the list without its last entry leaves that entry's scenes in none.
+    const std::string cut = list.substr(0, list.rfind(','));
+    std::string cutWhy;
+    const bool caught = !parts_cover(cut, cutWhy);
+    std::printf("framegen_paced_d3d12_hookup gate parts control: the last entry left out: %s -> %s\n", cutWhy.c_str(),
+                caught ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    return ok && caught ? 0 : 1;
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (char list[512] = {}; GetEnvironmentVariableA("SQVFR_HOOKUP_CHECK_PARTS", list, sizeof(list)))
+        return check_parts(list);
     timeBeginPeriod(1);
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
@@ -2233,44 +2334,7 @@ int SIM_QVFR_TEST_MAIN() {
     on.fgOn = true;
     fg::wrap_dispatch(runtime, on);
     within("warm_up", 60, warm_up);
-    // This work's scenes first (SQVFR_HOOKUP_ONLY picks among them as among the others).
-    within("bars_rule", 10, bars_rule);
-    within("own_rate", 120, own_rate);
-    within("automatic", 300, automatic);
-    within("automatic_refresh", 420, automatic_refresh);
-    within("automatic_split", 240, automatic_split);
-    within("frame_trace", 240, frame_trace);
-    within("frame_trace_sessions", 240, frame_trace_sessions);
-    within("frame_trace_passthrough", 240, frame_trace_passthrough);
-    within("overlay", 90, overlay);
-    within("switch_live", 90, switch_live);
-    within("held_two_frames", 90, held_two_frames);
-    within("held_two_frames_pp", 90, pp<held_two_frames>);
-    // Picture Perfect (framegen_mode=interpolate) through the scenes whose picture or pacing the mode changes.
-    within("off_and_on_live_pp", 90, pp<off_and_on>);
-    within("size_live_pp", 90, pp<size_live>);
-    within("memory_short_moving_pp", 90, pp<memory_short_moving>);
-    within("session_end_pending_pp", 60, pp<end_with_copies_pending>);
-    within("late_frame_pp", 90, pp<late_frame>);
-    within("maker_retry_pp", 90, pp<maker_retry>);
-    within("ended_and_begun_pp", 120, pp<ended_and_begun>);
-    within("live_sizes_pp", 90, pp<live_sizes>);
-    within("moved_on", 120, moving);
-    within("picture_perfect", 90, picture_perfect);
-    within("off_and_on_live", 90, off_and_on);
-    within("size_live", 90, size_live);
-    within("memory_short_moving", 90, memory_short_moving);
-    within("session_end_pending", 60, end_with_copies_pending);
-    within("late_frame", 90, late_frame);
-    within("maker_hangs", 90, maker_hangs);
-    within("maker_retry", 90, maker_retry);
-    within("ended_and_begun", 120, ended_and_begun);
-    within("end_deadline", 150, end_deadline);
-    within("runtime_calls_marked", 90, runtime_calls_marked);
-    within("live_sizes", 90, live_sizes);
-    within("fault_in_the_mod", 120, fault_in_the_mod);
-    within("held_queue", 240, held_queue);
-    within("held_queue_control", 120, held_queue_control);  // (last: its device is removed)
+    for (const Scene& sc : kScenes) within(sc.name, sc.seconds, sc.run, sc.part);
     char part[32] = {};
     GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part));
     std::printf("framegen_paced_d3d12_hookup: %d scenes ran (part %s)\n", scenesRan, part[0] ? part : "all");
