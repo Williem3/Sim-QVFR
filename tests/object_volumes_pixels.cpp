@@ -5,7 +5,7 @@
 // Built once per scene (OVP_SCENE): 1 motion of ACE's size, 2 a turning head in our own car, 3 a spinning and steered
 // wheel, 4 a formula-like car, a GT and an SUV side by side. Pixels no volume should touch (the road, the sky) are
 // checked unchanged. Each gate has a control: the world's vectors as handed (zero here) at the same pixels.
-// (NOT registered in CMakeLists.txt yet: written while the lock was closed; recon: ace/object-motion)
+// (recon: ace/object-motion)
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
