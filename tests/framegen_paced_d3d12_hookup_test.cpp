@@ -1732,12 +1732,23 @@ void held_queue_control() {
 }
 
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
+// SQVFR_HOOKUP_PART (ctest sets it, two entries under ctest's limit): "automatic" the scenes named automatic* and
+// frame_trace*, "rest" all the others, unset all; the warm-up always.
+int scenesRan = 0;
 void within(const char* scene, int seconds, void (*run)()) {
+    const bool warm = std::strcmp(scene, "warm_up") == 0;
+    char part[32] = {};
+    if (!warm && GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part))) {
+        const std::string name(scene);
+        const bool own = name.rfind("automatic", 0) == 0 || name.rfind("frame_trace", 0) == 0;
+        if ((std::strcmp(part, "automatic") == 0 && !own) || (std::strcmp(part, "rest") == 0 && own)) return;
+    }
     char only[256] = {};  // SQVFR_HOOKUP_ONLY=<scene>[,<scene>...]: those scenes alone (and the warm-up)
-    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && std::strcmp(scene, "warm_up") != 0) {
+    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && !warm) {
         const std::string list = "," + std::string(only) + ",";
         if (list.find("," + std::string(scene) + ",") == std::string::npos) return;
     }
+    if (!warm) ++scenesRan;
     std::atomic<bool> done{false};
     std::thread t([&] {
         run();
@@ -1849,6 +1860,9 @@ int SIM_QVFR_TEST_MAIN() {
     within("fault_in_the_mod", 120, fault_in_the_mod);
     within("held_queue", 240, held_queue);
     within("held_queue_control", 120, held_queue_control);  // (last: its device is removed)
+    char part[32] = {};
+    GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part));
+    std::printf("framegen_paced_d3d12_hookup: %d scenes ran (part %s)\n", scenesRan, part[0] ? part : "all");
     timeEndPeriod(1);
     return test_result();
 }
