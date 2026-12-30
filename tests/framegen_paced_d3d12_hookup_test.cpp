@@ -358,7 +358,9 @@ struct Run {
     bool rawBinding = false;       // the binding's queue the game's own, not the counting wrapper (another vtable)
     bool refuseOurQueue = false;   // the fake runtime takes no session on another queue than the game's: refused
     bool otherQueueFirst = false;  // after each wait the game submits on a second queue of its own first
-    bool computeWrappedFirst = false;  // ... through a wrapper of a compute queue (the counting one's vtable) first
+    bool computeWrappedFirst = false;
+    int framegenOffAt =
+        0;  // frame generation switched off live at this frame (framegen=0, the engine still in place)  // ... through a wrapper of a compute queue (the counting one's vtable) first
     fg::Faults faults;
 };
 struct Seen {
@@ -846,6 +848,11 @@ Seen play(const Run& r) {
     for (int k = 0; k < r.frames; ++k) {
         int workMs = 0;
         if (r.each && !r.each(k, workMs)) break;
+        if (r.framegenOffAt && k == r.framegenOffAt) {
+            fg::Settings off = on;
+            off.on = false;
+            fg::set_settings(off);
+        }
         if (r.vectorsOffAt && k == r.vectorsOffAt) {
             mod->vectors = false;
             seen.vectorsOffNs = steady_ns();
@@ -1793,6 +1800,29 @@ void frame_trace() {
     const Seen chain = play(trace_run(8, 15, 7, 420));
     fg::trace::set_launch_value(1);
     const Seen chain2 = play(trace_run(8, 15, 7, 900, 2));
+    // The CSV: a row a second beside the log, also with frame generation switched off live.
+    fg::trace::set_launch_value(1);
+    Run offLive = trace_run(8, 15, 7, 360);
+    offLive.framegenOffAt = 150;
+    const Seen fgOff = play(offLive);
+    const std::string csv = read_text(fg::trace::csv_path());
+    int rows = 0, offRows = 0, offKnown = 0;
+    for (size_t at = csv.find('\n'); at != std::string::npos && at + 1 < csv.size(); at = csv.find('\n', at + 1)) {
+        const std::string row = csv.substr(at + 1, csv.find('\n', at + 1) - at - 1);
+        if (row.empty() || row[0] == '#') continue;
+        ++rows;
+        if (row.find(",off,") != std::string::npos) {
+            ++offRows;
+            // (wait_to_begin_ms is the 12th column: time,seconds,fps,new,again,held,held,framegen,picture,mode,frames,)
+            size_t c = 0;
+            for (int i = 0; i < 11 && c != std::string::npos; ++i) c = row.find(',', c + 1);
+            offKnown += c != std::string::npos && c + 1 < row.size() && row[c + 1] != ',';
+        }
+    }
+    gate("frame_trace_csv",
+         !fgOff.errors && csv.rfind("time,seconds,game_fps,", 0) == 0 && rows >= 10 && offRows >= 3 && offKnown >= 3,
+         "the CSV " + std::string(csv.empty() ? "empty" : "written") + ": " + n(rows) + " rows, " + n(offRows) +
+             " of them with frame generation off live (" + n(offKnown) + " with the wait-to-begin known)");
     fg::trace::set_launch_value(0);
     const Seen off = play(trace_run(8, 15, 7, 60));
     const auto mean = [](const Seen& x, const char* what) { return mean_of(trace_values(x.log, what)); };

@@ -49,6 +49,7 @@ struct Segments {
     double inSlot = -1;          // its xrBeginFrame call after our presenter's last xrEndFrame return
     double presentBlocked = -1;  // its desktop Present, in to out
     double inFlight = -1;        // its frames in flight at its xrBeginFrame
+    double beginToEnd = -1;      // its xrBeginFrame call to its xrEndFrame call
 };
 
 inline double ms_between(int64_t from, int64_t to) {
@@ -68,6 +69,7 @@ inline Segments segments_of(const FrameRecord& f) {
     s.inSlot = ms_between(f.presenterEnd, f.beginCall);
     s.presentBlocked = ms_between(f.presentIn, f.presentOut);
     s.inFlight = f.inFlight;
+    s.beginToEnd = ms_between(f.beginCall, f.endCall);
     return s;
 }
 
@@ -79,7 +81,7 @@ class Summary {
         ++frames_;
         const double v[kCount] = {s.waitToBegin, s.waitToSubmit,   s.submitToEnd, s.endToWait,
                                   s.queueLag,    s.gpuAfterEnd,    s.gpu,         s.prevGpuToBegin,
-                                  s.inSlot,      s.presentBlocked, s.inFlight};
+                                  s.inSlot,      s.presentBlocked, s.inFlight,    s.beginToEnd};
         if (f.inFlight >= 0) ++inFlightOf_[std::min(f.inFlight, 3)];
         elsewhere_ += f.elsewhere;
         for (int i = 0; i < kCount; ++i)
@@ -108,9 +110,28 @@ class Summary {
                " after the end call (" + ms(6) + " busy), the frame before's GPU done to this begin " + ms(7) +
                "; this begin " + ms(8) + " after our xrEndFrame return; its Present " + ms(9) + " ms blocked (" + sync +
                "); its frames in flight at its begin " + flight + "; submissions not on the binding's queue " +
-               std::to_string(elsewhere_);
+               std::to_string(elsewhere_) + "; begin to end " + ms(11);
     }
-    static constexpr int kCount = 11, kPrevGpu = 7;
+    // The CSV's columns of it (csv_header's order): the frames, each average (empty: not known), the frames in flight
+    // by count, the submissions elsewhere, the presents.
+    std::string csv() const {
+        std::string out = std::to_string(frames_);
+        for (int i = 0; i < kCount; ++i) {
+            char b[24] = "";
+            if (n_[i]) std::snprintf(b, sizeof(b), "%.3f", average(i));
+            out += ",";
+            out += b;
+        }
+        for (const int k : inFlightOf_) out += "," + std::to_string(k);
+        return out + "," + std::to_string(elsewhere_) + "," + std::to_string(presents_);
+    }
+    static const char* csv_header() {
+        return "frames,wait_to_begin_ms,wait_to_first_submit_ms,last_submit_to_end_ms,end_to_next_wait_ms,"
+               "queue_lag_ms,gpu_done_after_end_ms,gpu_busy_ms,prev_gpu_done_to_begin_ms,begin_after_our_end_ms,"
+               "present_blocked_ms,in_flight_avg,begin_to_end_ms,in_flight_0,in_flight_1,in_flight_2,"
+               "in_flight_3_or_more,submissions_elsewhere,presents";
+    }
+    static constexpr int kCount = 12, kPrevGpu = 7;
 
   private:
     int frames_ = 0, presents_ = 0, sync_ = -1, elsewhere_ = 0;
@@ -167,6 +188,17 @@ void end_call();
 void end_return();  // (the engine's own submissions on the game's queue in between are counted apart)
 void end_signal(ID3D12Fence* fence, uint64_t value);  // the frame's end Signal on the game's queue
 void presenter_end_return();
+// The engine's second (log_window), for the CSV row: its length, the game's frames a second, the refreshes new and shown
+// again, our holds (to the pace, in begin), 2x or the game's own rate, frame generation on, the picture's mode.
+struct EngineSecond {
+    double seconds = 0, gameFps = 0, heldPaceMs = 0, heldBeginMs = 0;
+    uint64_t fresh = 0, again = 0;
+    bool twoX = false, on = false;
+    const char* mode = "";
+};
+void engine_second(const EngineSecond& e);
+// The CSV of this session's seconds (frame-trace-<stamp>.csv beside the log; empty: none).
+std::wstring csv_path();
 // For the tests (frame_trace_present_test): DXGI's Present hooked as `2` does it (nullptr: done, else why not); the
 // recording switched without a session; the presents the hooks recorded.
 const char* hook_present_for_tests(ID3D12Device* device);
