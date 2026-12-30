@@ -1272,6 +1272,7 @@ int SIM_QVFR_TEST_MAIN() {
     scene("stuck_runtime", false, stuck_runtime);
     std::printf("framegen_paced_d3d12_presenter: %d scenes ran (part %s)\n", ran,
                 which.empty() ? "all" : which.c_str());
+    check(ran > 0, "framegen_paced_d3d12_presenter: at least one scene ran");  // (a run of none is no pass)
     timeEndPeriod(1);
     return test_result();
 }

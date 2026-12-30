@@ -2639,14 +2639,17 @@ add_test(NAME framegen_paced_d3d12_presenter_refresh_test COMMAND sim_qvfr_tests
 set_tests_properties(framegen_paced_d3d12_presenter_refresh_test PROPERTIES
   ENVIRONMENT "TEMP=${_scratch};TMP=${_scratch};SIM_QVFR_LOG=${_scratch}\\test.log;SQVFR_PRESENTER_PART=refresh"
   FIXTURES_REQUIRED test_scratch)
-# The same for the hook-up test: its automatic* and frame_trace* scenes alone, and the rest (SQVFR_HOOKUP_PART).
+# The same for the hook-up test, in three: its automatic* scenes, its frame_trace* ones, the rest (SQVFR_HOOKUP_PART).
 set_property(TEST framegen_paced_d3d12_hookup_test APPEND PROPERTY ENVIRONMENT "SQVFR_HOOKUP_PART=rest")
-file(TO_NATIVE_PATH ${_scratch_root}/framegen_paced_d3d12_hookup_automatic_test _scratch)
-list(APPEND _scratch_folders ${_scratch})
-add_test(NAME framegen_paced_d3d12_hookup_automatic_test COMMAND sim_qvfr_tests framegen_paced_d3d12_hookup_test)
-set_tests_properties(framegen_paced_d3d12_hookup_automatic_test PROPERTIES
-  ENVIRONMENT "TEMP=${_scratch};TMP=${_scratch};SIM_QVFR_LOG=${_scratch}\\test.log;SQVFR_HOOKUP_PART=automatic"
-  FIXTURES_REQUIRED test_scratch)
+foreach(_hookup_part automatic trace)
+  set(_name framegen_paced_d3d12_hookup_${_hookup_part}_test)
+  file(TO_NATIVE_PATH ${_scratch_root}/${_name} _scratch)
+  list(APPEND _scratch_folders ${_scratch})
+  add_test(NAME ${_name} COMMAND sim_qvfr_tests framegen_paced_d3d12_hookup_test)
+  set_tests_properties(${_name} PROPERTIES
+    ENVIRONMENT "TEMP=${_scratch};TMP=${_scratch};SIM_QVFR_LOG=${_scratch}\\test.log;SQVFR_HOOKUP_PART=${_hookup_part}"
+    FIXTURES_REQUIRED test_scratch)
+endforeach()
 add_test(NAME d3d12_multiview_parts_test COMMAND sim_qvfr_tests d3d12_multiview_test --check-parts
   ${SIM_QVFR_MULTIVIEW_PARTS})
 set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
@@ -2661,7 +2664,8 @@ set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
 # All passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
   framegen_paced_d3d12_presenter_refresh_test framegen_paced_d3d12_hookup_test
-  framegen_paced_d3d12_hookup_automatic_test framegen_paced_d3d12_flow_test PROPERTIES RUN_SERIAL TRUE)
+  framegen_paced_d3d12_hookup_automatic_test framegen_paced_d3d12_hookup_trace_test framegen_paced_d3d12_flow_test
+  PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
@@ -2671,6 +2675,7 @@ set(SIM_QVFR_GPU_TESTS
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test d3d12_multiview_framegen_test object_motion_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_thin_test
   framegen_paced_d3d12_presenter_refresh_test framegen_paced_d3d12_hookup_automatic_test
+  framegen_paced_d3d12_hookup_trace_test
   framegen_paced_d3d12_dump_replay_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
   framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
