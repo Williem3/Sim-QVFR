@@ -1234,35 +1234,44 @@ int SIM_QVFR_TEST_MAIN() {
     fg::wrap_dispatch(runtime, on);
     check(runtime.WaitFrame != before.WaitFrame && runtime.CreateSession != before.CreateSession,
           "the engine is in the runtime's place");
-    if (wanted("refresh_lowered")) refresh_lowered();
-    if (wanted("refresh_halved")) refresh_halved();
-    if (wanted("refresh_held")) refresh_held();
-    if (wanted("refresh_picture_perfect")) refresh_picture_perfect();
-    if (wanted("refresh_rate_call")) refresh_rate_call();
-    if (std::getenv("SQVFR_PRESENTER_ONLY")) {
-        timeEndPeriod(1);
-        return test_result();
-    }
-    runs();
-    slow_game();
-    read_fence();
-    image_wait();
-    game_queue();
-    barriers();
-    alternating();
-    eyes_whole();
-    image_never_ready();
-    image_wait_limit();
-    acquire_early();
-    unreleased_layer();
-    headset_off();
-    empty_on_purpose();
-    remade_chain();
-    restarted();
-    memory_sizes();
-    memory_short();
-    refused_queue();
-    stuck_runtime();
+    // SQVFR_PRESENTER_PART (ctest sets it, two entries under ctest's limit): "refresh" the refresh scenes alone, "rest"
+    // all the others, unset all; SQVFR_PRESENTER_ONLY picks scenes by name within it.
+    char part[32] = {};
+    GetEnvironmentVariableA("SQVFR_PRESENTER_PART", part, sizeof(part));
+    const std::string which(part);
+    int ran = 0;
+    const auto scene = [&](const char* name, bool isRefresh, void (*play_scene)()) {
+        if ((which == "refresh" && !isRefresh) || (which == "rest" && isRefresh) || !wanted(name)) return;
+        play_scene();
+        ++ran;
+    };
+    scene("refresh_lowered", true, refresh_lowered);
+    scene("refresh_halved", true, refresh_halved);
+    scene("refresh_held", true, refresh_held);
+    scene("refresh_picture_perfect", true, refresh_picture_perfect);
+    scene("refresh_rate_call", true, refresh_rate_call);
+    scene("runs", false, runs);
+    scene("slow_game", false, slow_game);
+    scene("read_fence", false, read_fence);
+    scene("image_wait", false, image_wait);
+    scene("game_queue", false, game_queue);
+    scene("barriers", false, barriers);
+    scene("alternating", false, alternating);
+    scene("eyes_whole", false, eyes_whole);
+    scene("image_never_ready", false, image_never_ready);
+    scene("image_wait_limit", false, image_wait_limit);
+    scene("acquire_early", false, acquire_early);
+    scene("unreleased_layer", false, unreleased_layer);
+    scene("headset_off", false, headset_off);
+    scene("empty_on_purpose", false, empty_on_purpose);
+    scene("remade_chain", false, remade_chain);
+    scene("restarted", false, restarted);
+    scene("memory_sizes", false, memory_sizes);
+    scene("memory_short", false, memory_short);
+    scene("refused_queue", false, refused_queue);
+    scene("stuck_runtime", false, stuck_runtime);
+    std::printf("framegen_paced_d3d12_presenter: %d scenes ran (part %s)\n", ran,
+                which.empty() ? "all" : which.c_str());
     timeEndPeriod(1);
     return test_result();
 }
