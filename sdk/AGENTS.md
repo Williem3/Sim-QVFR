@@ -2661,6 +2661,24 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   game's swapchain images have the same trap: read the game's own render targets, never a released swapchain image.
 - **Field:** none.
 
+### The game runs at the full refresh with nothing generated after the headset's refresh is lowered (paced engine)
+
+- **See it:** with `framegen_engine=paced` (Le Mans Ultimate, Assetto Corsa), after the headset's refresh is lowered
+  while the game runs (120 Hz to 80 or 72 Hz, 144 Hz to 90 or 72 Hz), the game's frame rate jumps to the refresh and
+  no pictures are generated, until the game restarts.
+- **Log:** the second's `framegen paced: 2x, ...` line counts about as many refreshes `lost by the runtime` as
+  refreshes, and `generated` falls to about 0.
+- **Cause:** in the core: the pace (and Automatic) keeps the shortest refresh period it ever saw, since a runtime
+  reports twice the period for a late application; after a change to a period 1.5 times as long or more it counted
+  each refresh as two slots. Changes to a higher refresh, or to one under 1.5 times as long (120 to 90 Hz), were fine.
+- **Fix:** in the core: a reported period that lasts 2 s of refreshes really at it starts a fresh pace with the frames
+  in flight carried over, and Automatic starts over at 2x (`framegen paced: the headset's refresh changed: ...`). 2x or
+  3x the period (also what a runtime reports while it shows a late game every other refresh) only with the runtime's
+  word, from XR_FB_display_refresh_rate if the game enabled it (`framegen paced: the display's rate ...` at the start);
+  else `framegen paced: the runtime's period ... taken for frames shown every other refresh ..., the pace kept`, once.
+  Nothing for your mod to do.
+- **Field:** none.
+
 ## 12. When working on this as an agent
 
 - Follow sections 2 and 6 strictly. If a feature seems to need a code patch, stop and say so before writing one.
