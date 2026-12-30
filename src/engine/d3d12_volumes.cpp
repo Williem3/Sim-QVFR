@@ -134,7 +134,8 @@ struct Slot {
     uint32_t volProbeGroups[8] = {};
     std::vector<char> volProbeParent;
     std::map<std::string, unsigned long long> volSaid;
-    std::string volForm, volProbeKey, volProbeForm;
+    std::string volForm;
+    uint64_t volProbeSig = 0;  // (the form's state, for the late line's gate)
     vectors::LineGate formGate, lateGate;  // (the two per-view lines: first at once, changes at most once a second)
     int latePaired = -1, lateJumped = -1, lateUnpaired = -1, lateNoInverse = -1, lateGeneral = -1, lateParent = -1;
     unsigned long long lateAt = 0, volLoggedAt = 0;
@@ -968,11 +969,10 @@ void read_late(const char* mod, int view, int purpose, Slot& slot, unsigned long
     slot.latePaired = c.paired, slot.lateJumped = c.jumped, slot.lateUnpaired = c.unpaired;
     slot.lateNoInverse = c.noInverse, slot.lateGeneral = c.general, slot.lateParent = c.throughParent;
     slot.lateAt = slot.volCopiedAt;
-    const std::string key = vectors::late_key(slot.volProbeForm, c);
     const bool verboseDue = verbose.load(std::memory_order_relaxed) && slot.calls >= slot.volLoggedAt + 90;
     // (its key from the form without the move limit, which follows the frame time; at most once a second a view)
-    if (!verboseDue && !vectors::line_due(slot.lateGate, key, GetTickCount64())) return;
-    slot.volProbeKey = key;
+    if (!vectors::line_due(slot.lateGate, vectors::late_sig(slot.volProbeSig, c), GetTickCount64()) && !verboseDue)
+        return;
     slot.volLoggedAt = slot.calls;
     std::string limit;
     const std::string each =
@@ -1463,12 +1463,11 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
     res.lateCalls = slot.latePaired < 0 ? -1 : static_cast<int32_t>(slot.calls - slot.lateAt);
     res.drawn = drawn;
     if (in.volumeCount) {
-        const std::string key = vectors::volume_form_key(vi, vi.buffer != nullptr);
         // (the change looked for without the move limit, which follows the frame time and moves every frame; the
-        // first line and changes logged at most once a second a view)
-        const std::string state = vectors::volume_state_key(vi, vi.buffer != nullptr);
-        slot.volProbeForm = state;
-        if (vectors::line_due(slot.formGate, state, GetTickCount64())) {
+        // first line and changes logged at most once a second a view; the text built only then)
+        slot.volProbeSig = vectors::volume_state_sig(vi, vi.buffer != nullptr);
+        if (vectors::line_due(slot.formGate, slot.volProbeSig, GetTickCount64())) {
+            const std::string key = vectors::volume_form_key(vi, vi.buffer != nullptr);
             slot.volForm = key;
             logf("vectors: %s: view %d (%s): volumes: %u handed, %u taken, %u skipped (%u matrices); %s", mod, view,
                  purpose_text(purpose), vi.handed, volumeSet ? vi.taken : 0u, vi.skipped, vi.matrixCount, key.c_str());

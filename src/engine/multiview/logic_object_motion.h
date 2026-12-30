@@ -814,13 +814,24 @@ struct ObjPlanVolume {
     uint32_t slot = 0;  // the draw whose matrix it takes
     float lo[3] = {}, hi[3] = {};
     bool spins = false;
+    uint32_t object = 0;  // (its object in the plan: the floor cut is decided against that object's lowest floor)
 };
+// The floor cut reaches only volumes whose floor (in the world, along up) lies this near the object's own lowest: a
+// part above it (a wing, a mirror, a driver, a raised wheel) keeps its whole box and moves with the car.
+inline constexpr float kObjFloorNear = 0.03f;  // metres
+// A box's lowest point along the world's up (y) through its world (row vectors).
+inline float obj_world_floor(const ObjMatrix& world, const float (&lo)[3], const float (&hi)[3]) {
+    float y = world.m[3][1];
+    for (int k = 0; k < 3; ++k) y += std::min(lo[k] * world.m[k][1], hi[k] * world.m[k][1]);
+    return y;
+}
 struct ObjPlan {
     std::vector<ObjPlanVolume> v;
     uint32_t objects = 0, inView = 0, perPart = 0, perPartDraws = 0, perGroup = 0, groups = 0, perObject = 0;
     uint32_t leftOut = 0, leftOutDraws = 0;
     uint32_t repeats = 0, inCockpit = 0, levelChanges = 0;  // (other passes' repeats, nearer than the cockpit)
     uint32_t sameBox = 0, floorCut = 0;  // (draws of one matrix and one box after the first; volumes with a floor cut)
+    uint32_t raisedKept = 0;             // (volumes above their object's lowest floor: kept whole)
 };
 // What a plan keeps of an object for the next frames (its level held a while: no flipping between levels).
 struct ObjLevelMemo {
@@ -880,7 +891,9 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
     p.objects = static_cast<uint32_t>(objs.size());
     p.repeats = repeats, p.inCockpit = inCockpit;
     const auto meshOf = [&](uint32_t s) -> const ObjMesh& { return meshes.at(slots[s]); };
-    for (const Obj& o : objs) {
+    for (size_t oi = 0; oi < objs.size(); ++oi) {
+        const Obj& o = objs[oi];
+        const size_t first = p.v.size();
         p.inView += o.inView ? 1 : 0;
         const uint32_t left = most - static_cast<uint32_t>(std::min<size_t>(p.v.size(), most));
         // (its matrix groups: one volume each, the meshes' boxes joined; the group's first draw gives the matrix)
@@ -961,9 +974,25 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
         } else {
             ++p.leftOut, p.leftOutDraws += static_cast<uint32_t>(o.slots.size());
         }
+        for (size_t i = first; i < p.v.size(); ++i) p.v[i].object = static_cast<uint32_t>(oi);
     }
-    for (ObjPlanVolume& v : p.v)  // (every volume's floor raised above the road: a general rule, nothing per model)
-        if (!v.spins && obj_floor_cut(meshOf(v.slot).world, v.lo, v.hi, kObjFloorCut + floorExtra) >= 0) ++p.floorCut;
+    // (the floor raised above the road only for volumes at their object's lowest floor: a general rule, nothing per
+    // model; a part above keeps its whole box)
+    std::vector<float> lowest(objs.size(), 1e30f), floorOf(p.v.size());
+    for (size_t i = 0; i < p.v.size(); ++i) {
+        const ObjPlanVolume& v = p.v[i];
+        floorOf[i] = obj_world_floor(meshOf(v.slot).world, v.lo, v.hi);
+        lowest[v.object] = std::min(lowest[v.object], floorOf[i]);
+    }
+    for (size_t i = 0; i < p.v.size(); ++i) {
+        ObjPlanVolume& v = p.v[i];
+        if (v.spins) continue;
+        if (!(floorOf[i] <= lowest[v.object] + kObjFloorNear)) {
+            ++p.raisedKept;
+            continue;
+        }
+        if (obj_floor_cut(meshOf(v.slot).world, v.lo, v.hi, kObjFloorCut + floorExtra) >= 0) ++p.floorCut;
+    }
     return p;
 }
 

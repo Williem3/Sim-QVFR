@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -492,6 +493,7 @@ void frame(Gpu& g, const Scene& s, int f) {
     g.q->Signal(g.routeFence.Get(), ++g.routeValue);
     mv::impl::vol_submitted(g.q.Get(), now);
     g.wait();
+    simqvfr::d3d12_volumes::frame_ended();  // (the core's xrEndFrame: the volumes' lifetimes and late probe count it)
     mv::Geometry geo;
     geo.box = 0.5;
     mv::frame_from(geo, 1.0, 0);
@@ -849,6 +851,48 @@ int SIM_QVFR_TEST_MAIN() {
         gate("after_cut", after[0] == 0 && after[3] > 0,
              "eye 0's pixels off the camera's vectors in the frames after a cut: " + std::to_string(after[0]) + ", " +
                  std::to_string(after[1]) + ", " + std::to_string(after[2]) + ", " + std::to_string(after[3]));
+        // The volumes' two per-view lines through the real apply and its late probe over real seconds, the move limit
+        // following the measured frame time (changing nearly every frame): the first lines and then at most one of
+        // each a view a second. Control: the limit's changes, each of which the rule before logged.
+        {
+            const size_t mark = read_text(simqvfr::log_file()).size();
+            const auto t0 = std::chrono::steady_clock::now();
+            int frames = 0, limitChanges = 0;
+            float lastLimit = -1;
+            double secs = 0;
+            while ((secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()) < 3.0) {
+                // (the frame time as a game's at 80-100 fps, a little different each frame)
+                mv::object_volumes_frame_seconds_for_tests(1.0f / (80.0f + static_cast<float>(frames % 21)));
+                run(g, s, f, 1, 0.25, 1.5, false);
+                ++frames;
+                const float lim = mv::object_volumes_counts_for_tests().moveLimit;
+                char a[32], b2[32];
+                std::snprintf(a, sizeof(a), "%.3g", lim), std::snprintf(b2, sizeof(b2), "%.3g", lastLimit);
+                if (std::strcmp(a, b2) != 0) ++limitChanges;
+                lastLimit = lim;
+            }
+            mv::object_volumes_frame_seconds_for_tests(0);
+            const std::string log = read_text(simqvfr::log_file()).substr(mark);
+            const auto count = [&](const char* text) {
+                int c = 0;
+                for (size_t at = 0; (at = log.find(text, at)) != std::string::npos; at += std::strlen(text)) ++c;
+                return c;
+            };
+            const int formLines = count("): volumes: "), lateLines = count("): volumes (read back ");
+            const std::string whole = read_text(simqvfr::log_file());
+            const bool firstSeen = whole.find("): volumes: ") != std::string::npos &&
+                                   whole.find("): volumes (read back ") != std::string::npos;
+            const uint32_t handed = mv::object_volumes_counts_for_tests().taken;
+            const int cap = 2 * (static_cast<int>(secs) + 2);  // (two views, one a second each, the first lines)
+            gate("volume_lines", frames >= 20 && formLines <= cap && lateLines <= cap && firstSeen && handed > 0,
+                 std::string(firstSeen ? "both lines logged when the volumes began; " : "a first line MISSING; ") +
+                     std::to_string(handed) + " volumes taken by apply so far; " + std::to_string(frames) +
+                     " frames in " + std::to_string(secs) + " s: the volumes line " + std::to_string(formLines) +
+                     " times, the late line " + std::to_string(lateLines) + " (at most " + std::to_string(cap) + ")");
+            control("volume_lines", limitChanges > cap,
+                    "the move limit's text changed " + std::to_string(limitChanges) +
+                        " times (the rule before logged each)");
+        }
     }
 #endif
     mv::set_object_motion(false);

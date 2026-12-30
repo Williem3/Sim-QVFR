@@ -158,7 +158,15 @@ void lease_ring() {
     mv12::framegen_ring_for_tests(0, device.Get(), 2);  // entries 0-2, the newest 2, the next copy into 2
     const mv12::FgLeaseCounts c0 = mv12::framegen_lease_counts();
     ID3D12Resource* two = handed();
-    const bool leased = mv12::framegen_lease(two, fence.Get(), mv12::kFgLeaseHeld) == mv12::FgLeaseResult::Leased;
+    uint64_t twoFrame = 0;
+    const bool leased =
+        mv12::framegen_lease(two, fence.Get(), mv12::kFgLeaseHeld, &twoFrame) == mv12::FgLeaseResult::Leased;
+    // (the picture's own multiview frame: the leased entry's, entry 2 holds 102; the dump labels its blocks by it)
+    gate("lease_frame", twoFrame == 102, "the leased entry's frame=" + n(twoFrame) + " (102 wanted)",
+         "the lease doesn't say which multiview frame the picture holds");
+    uint64_t notRingFrame = 7;
+    mv12::framegen_lease(nullptr, fence.Get(), mv12::kFgLeaseHeld, &notRingFrame);
+    control("lease_frame", notRingFrame == 7, "no ring texture: the frame left as it was (" + n(notRingFrame) + ")");
     const int past = mv12::framegen_copy_for_tests(0);  // past 2 (leased) into 0
     ID3D12Resource* zero = handed();
     mv12::framegen_lease(zero, fence.Get(), mv12::kFgLeaseHeld);

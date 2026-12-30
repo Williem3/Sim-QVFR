@@ -138,6 +138,7 @@ struct Vol {
     uint32_t currentFlips = 0;
     LONGLONG frameAt = 0;  // (the last frame's QPC time; the smoothed frame time; the move limit last said)
     float frameS = 0, moveSaid = 0;
+    float frameForTests = 0;         // (the tests' frame time for the move limit: 0 the measured one)
     uint32_t secMask = 0xffffffffu;  // (the second's line without the log key: its counts that weren't zero)
     VolumesTestCounts counts;
     std::vector<SqvfrVectorsVolume> volumes;
@@ -842,7 +843,8 @@ bool vol_apply(const VolCall& c) {
     in.volumes = vol.volumes.data();
     in.volumeCount = static_cast<uint32_t>(vol.volumes.size());
     in.volumeLayout = vol.columns ? 1u : 0u;
-    in.volumeMaxMove = obj_max_move(vol.frameS);  // (what a car can do in this frame: a jump beyond it is no motion)
+    // (what a car can do in this frame: a jump beyond it is no motion)
+    in.volumeMaxMove = obj_max_move(vol.frameForTests > 0 ? vol.frameForTests : vol.frameS);
     in.volumeBuffer = f.blocks.Get();
     in.volumeBufferBefore = f.blocks.Get();
     in.volumeOffset = 0;
@@ -942,10 +944,12 @@ void set_object_motion(bool on) {
         "draws as volumes on the eyes' vectors once the session proves the block's layout, prevWorld and the space");
 }
 
-uint32_t object_motion_dump(uint64_t dump) {
-    // (the frame already ended: its route copy is the picture the paced generator dumps at the game's frame end; the
-    // counter has moved past it by then. Dumps of start 18 paired the next frame's blocks: one frame late.)
-    const uint32_t stamp = static_cast<uint32_t>(impl::frames.load(std::memory_order_relaxed));
+uint32_t object_motion_dump(uint64_t dump, uint64_t pictureFrame, uint32_t* counter) {
+    // (the picture's own frame, from its ring entries; without one the frame already ended by the counter, right only
+    // while the presenter takes a frame before the game ends the next. Start 18's dumps took the counter + 1: late.)
+    const uint32_t now = static_cast<uint32_t>(impl::frames.load(std::memory_order_relaxed));
+    if (counter) *counter = now;
+    const uint32_t stamp = pictureFrame ? static_cast<uint32_t>(pictureFrame) : now;
     std::lock_guard<std::mutex> lock(impl::vol.lock);
     if (!impl::vol.fence) {
         logf(
@@ -968,7 +972,17 @@ VolumesTestCounts object_volumes_counts_for_tests() {
     c.offWhy = impl::vol.offWhy;
     c.held = impl::vol.fence != nullptr;
     c.relative = impl::vol.relative;
+    c.moveLimit = obj_max_move(impl::vol.frameForTests > 0 ? impl::vol.frameForTests : impl::vol.frameS);
     return c;
+}
+void object_volumes_frame_seconds_for_tests(float seconds) {
+    std::lock_guard<std::mutex> lock(impl::vol.lock);
+    impl::vol.frameForTests = seconds;
+}
+bool object_volumes_check_rows_for_tests(const float* slot, uint32_t inverseRow) {
+    std::lock_guard<std::mutex> lock(impl::vol.lock);
+    impl::check_rows(slot, inverseRow);
+    return impl::vol.currentOk;
 }
 void object_volumes_apply_for_tests(bool (*fn)(const char*, const SqvfrVectorsView&, const d3d12_volumes::Target&,
                                                d3d12_volumes::Result*)) {

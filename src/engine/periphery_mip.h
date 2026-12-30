@@ -59,9 +59,10 @@ void set_object_motion(bool on);
 // The same with its mode (1 the volumes, 2 the copies and proofs only, the volumes held off) and whether our own car's
 // parts are volumes too ([experiment] ace_object_motion_own; else the route's cockpit rule keeps them).
 void set_object_motion_mode(int mode, bool ownParts);
-// The paced frame generator dumps this frame as `dump`: its blocks and rows written beside it once read back (with
-// ace_object_motion 1 or 2). Returns the multiview frame it is (for the dump's inputs).
-uint32_t object_motion_dump(uint64_t dump);
+// The paced frame generator dumps a picture as `dump`: the blocks and rows of `pictureFrame` (the multiview frame its
+// leased ring entries hold; 0: not known, the frame already ended by the core's counter) written beside it once read
+// back (with ace_object_motion 1 or 2). Returns the multiview frame taken; `counter` (optional) the core's counter.
+uint32_t object_motion_dump(uint64_t dump, uint64_t pictureFrame, uint32_t* counter = nullptr);
 void object_motion_frame();
 // [experiment] ace_multiview_sky_own_map (live): d3d12_multiview.h's.
 void set_sky_own_map(bool on);

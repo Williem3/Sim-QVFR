@@ -157,9 +157,11 @@ struct Plan {
 Why input_of(FramePicture& out, Plan& plan, ID3D12Fence* ours, int view, int which, ID3D12Resource* from,
              const D3D12_RESOURCE_DESC& d, int state, uint32_t w, uint32_t h, ID3D12Resource*& to,
              D3D12_RESOURCE_STATES& toState) {
-    const mv12::FgLeaseResult lease = mv12::framegen_lease(from, ours, mv12::kFgLeaseHeld);
+    uint64_t frame = 0;
+    const mv12::FgLeaseResult lease = mv12::framegen_lease(from, ours, mv12::kFgLeaseHeld, &frame);
     if (lease == mv12::FgLeaseResult::Rewritten) return Why::Rewritten;
     if (lease == mv12::FgLeaseResult::Leased) {
+        if (view == 0 && which == 0) out.mvFrame = frame;  // (the picture's own frame: its first eye's vectors)
         out.leased.push_back(from);
         to = from;
         toState = (D3D12_RESOURCE_STATES)state;
@@ -662,6 +664,7 @@ void FramePicture::give_back() {
 void FramePicture::reset() {
     give_back();
     moves = dump = false;
+    mvFrame = 0;
     for (warp12::EyeSource& e : eye) e = warp12::EyeSource{};
     eyeUse[0] = eyeUse[1] = -1;
     useViews.clear();

@@ -498,21 +498,23 @@ inline std::string volume_form_key(const VolumeInputBase& vi, bool buffer) {
     return key;
 }
 
-// The form's key without the move limit (D3D12's line gate: a limit that follows the frame time is no change of state).
-inline std::string volume_state_key(const VolumeInputBase& vi, bool buffer) {
-    VolumeInputBase s;  // (only the fields the form's text reads: no copy of the records or numbers)
-    s.numbers = vi.numbers, s.offset = vi.offset, s.stride = vi.stride, s.columnMajor = vi.columnMajor;
-    s.beforeHanded = vi.beforeHanded, s.nearest = vi.nearest;
-    return volume_form_key(s, buffer);
+// The form's state as a number, without the move limit (D3D12's line gate: a limit that follows the frame time is no
+// change of state; no string is built unless the line is due).
+inline uint64_t volume_state_sig(const VolumeInputBase& vi, bool buffer) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(vi.numbers), mix(buffer), mix(vi.offset), mix(vi.stride), mix(vi.columnMajor), mix(vi.beforeHanded);
+    mix(vi.nearest && !vi.beforeHanded);
+    return h;
 }
 // A per-view line's gate (D3D12): the first call logs; after that a changed key logs at most once a second (a change
-// inside the second is logged once it has passed: none is lost, none floods).
+// inside the second is logged once it has passed; one that went back within it may stay unlogged).
 struct LineGate {
-    std::string key;
+    uint64_t key = 0;
     unsigned long long atMs = 0;
     bool said = false;
 };
-inline bool line_due(LineGate& g, const std::string& key, unsigned long long nowMs) {
+inline bool line_due(LineGate& g, uint64_t key, unsigned long long nowMs) {
     if (g.said && (key == g.key || nowMs - g.atMs < 1000)) return false;
     g.said = true, g.key = key, g.atMs = nowMs;
     return true;
@@ -539,6 +541,12 @@ inline LateCounts late_counts(const float* pairing, const float* info, unsigned 
     return c;
 }
 // What the late probe's line compares (a change logs again).
+// The late probe's state: the form's and which kinds of pairing it found (as late_key names them).
+inline uint64_t late_sig(uint64_t form, const LateCounts& c) {
+    const uint64_t kinds =
+        (c.noInverse ? 1u : 0u) | (c.paired ? 2u : 0u) | (c.general ? 4u : 0u) | (c.throughParent ? 8u : 0u);
+    return (form ^ kinds) * 1099511628211ull;
+}
 inline std::string late_key(const std::string& form, const LateCounts& c) {
     return form + (c.noInverse ? "; some can't be used" : "") + (c.paired ? "; paired" : "") +
            (c.general ? "; general" : "") + (c.throughParent ? "; parents" : "");

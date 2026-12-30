@@ -188,6 +188,7 @@ struct FramePicture {
 
     bool moves = false, dump = false;
     uint64_t dumpAt = 0;  // the game frame with inputs it is (framegen_paced_dump counts them)
+    uint64_t mvFrame = 0;  // the multiview frame its leased ring entries hold (0: not leased, copies of the mod's own)
     warp12::EyeSource eye[2];
     int eyeUse[2] = {-1, -1};       // into the frame's uses
     std::vector<int> useViews;      // per use: the layers' images in it

@@ -1167,7 +1167,7 @@ void framegen_session_for_tests(ID3D12Device* d) {
     fg_session(d);
 }
 
-FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value) {
+FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value, uint64_t* frame) {
     if (!resource) return FgLeaseResult::NotRing;
     std::lock_guard<std::mutex> lock(fg.lock);
     int view = -1, entry = -1;
@@ -1185,6 +1185,7 @@ FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint6
         return FgLeaseResult::Rewritten;
     }
     ++fgLeaseCounts.leases;
+    if (frame) *frame = e.tag.frame;
     if (fence && value) fgLeases.push_back({resource, fence, value});
     return FgLeaseResult::Leased;
 }
@@ -1223,6 +1224,7 @@ void framegen_ring_for_tests(int view, ID3D12Device* on, int next) {
         e.w = e.h = 8;
         e.tag.made = true;
         e.tag.seq = ++v.seq;
+        e.tag.frame = 100 + static_cast<uint64_t>(i);  // (each entry its own multiview frame: the lease reports it)
     }
     v.next = next % kFgRing;
 }

@@ -1295,7 +1295,7 @@ void move_limit() {
 struct VpPair {
     float inv[16], cur[16];
 };
-VpPair vp_at(double x, double z, double yawDeg) {
+VpPair vp_at(double x, double z, double yawDeg, bool floatInverse = false) {
     const double a = yawDeg * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
     double view[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1};  // (rows: the camera's axes transposed)
     const double t[3] = {x, 1.2, z};
@@ -1325,7 +1325,116 @@ VpPair vp_at(double x, double z, double yawDeg) {
     VpPair v;
     for (int i = 0; i < 16; ++i)
         v.cur[i] = static_cast<float>(m[i]), v.inv[i] = static_cast<float>(aug[i / 4][4 + i % 4]);
+    if (floatInverse) {  // (the inverse made in float, as a game may: more rounding than storage alone)
+        float g[4][8] = {};
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) g[i][j] = v.cur[i * 4 + j], g[i][4 + j] = i == j ? 1.0f : 0.0f;
+        for (int col = 0; col < 4; ++col) {
+            int piv = col;
+            for (int r = col + 1; r < 4; ++r)
+                if (std::fabs(g[r][col]) > std::fabs(g[piv][col])) piv = r;
+            for (int j = 0; j < 8; ++j) std::swap(g[col][j], g[piv][j]);
+            const float d = g[col][col];
+            for (int j = 0; j < 8; ++j) g[col][j] /= d;
+            for (int r = 0; r < 4; ++r)
+                if (r != col) {
+                    const float f = g[r][col];
+                    for (int j = 0; j < 8; ++j) g[r][j] -= f * g[col][j];
+                }
+        }
+        for (int i = 0; i < 16; ++i) v.inv[i] = g[i / 4][4 + i % 4];
+    }
     return v;
+}
+// The rows of one slot as the route lays them: a 16-byte header, then 32 rows; the inverse block at `inverseRow`, the
+// current block after it, the previous block after that.
+std::vector<float> route_slot(const VpPair& now, const float* previous, uint32_t inverseRow) {
+    std::vector<float> s(4 + 32 * 4, 0.0f);
+    std::memcpy(&s[4 + 4 * inverseRow], now.inv, 64);
+    std::memcpy(&s[4 + 4 * (inverseRow + 4)], now.cur, 64);
+    std::memcpy(&s[4 + 4 * (inverseRow + 8)], previous, 64);
+    return s;
+}
+// check_rows with the route's rows: the right block taken, the frame before's at speed refused; at 1.2 km an inverse
+// made in float leaves the right block over the old fixed 1e-3 (the control: that limit refuses it).
+void check_rows_route() {
+    std::string line;
+    bool ok = true;
+    double worst12 = 0;
+    for (double dist : {0.0, 1200.0}) {
+        const double x = dist * 0.6, z = dist * 0.8, yaw = 37;
+        const VpPair now = vp_at(x, z, yaw, true);
+        double w = 0;
+        mv::obj_current_check(now.inv, now.cur, nullptr, &w);
+        if (dist > 0) worst12 = w;
+        const bool right = mv::object_volumes_check_rows_for_tests(route_slot(now, now.cur, 3).data(), 3);
+        bool refusedAll = true;
+        for (double mps : {10.0, 90.0}) {
+            const double step = mps / 90, sa = std::sin(yaw * 3.14159265358979 / 180),
+                         ca = std::cos(yaw * 3.14159265358979 / 180);
+            VpPair stale = now;  // (the current block left as the frame before's)
+            std::memcpy(stale.cur, vp_at(x - step * sa, z - step * ca, yaw, true).cur, 64);
+            const std::vector<float> slot = route_slot(stale, now.cur, 3);
+            refusedAll = refusedAll && !mv::object_volumes_check_rows_for_tests(slot.data(), 3);
+        }
+        ok = ok && right && refusedAll;
+        char t[200];
+        std::snprintf(t, sizeof(t),
+                      "%s%.0f m: the right block %s (residual %.2g), the frame before at 10 and 90 m/s %s",
+                      line.empty() ? "" : "; ", dist, right ? "taken" : "REFUSED", w,
+                      refusedAll ? "refused" : "TAKEN");
+        line += t;
+    }
+    gate("check_rows_route", ok && worst12 > 1e-3, line + " (at 1.2 km over the old 1e-3: " +
+                                                     std::string(worst12 > 1e-3 ? "yes" : "no") + ")");
+    control("check_rows_route", worst12 >= 1e-3,
+            "the fixed 1e-3 limit tried before on the right block at 1.2 km (residual " + std::to_string(worst12) +
+                "): refused");
+}
+// The dump's label: the picture's own multiview frame, also with the core's counter run ahead (a late presenter);
+// the counter only for a picture that holds copies. Control: the label before (the counter + 1).
+void dump_label() {
+    const uint64_t was = mv::impl::frames.load();
+    mv::impl::frames.store(500);  // (the presenter late: the counter two frames past the picture's 498)
+    uint32_t counter = 0;
+    const uint32_t own = mv::object_motion_dump(9001, 498, &counter);
+    const uint32_t copies = mv::object_motion_dump(9002, 0);
+    mv::impl::frames.store(was);
+    gate("dump_label", own == 498 && copies == 500 && counter == 500,
+         "the picture's frame 498 with the counter at " + std::to_string(counter) + ": labelled " +
+             std::to_string(own) + "; a picture of copies labelled " + std::to_string(copies) + " (the counter)");
+    control("dump_label", counter + 1 != 498, "the label before (the counter + 1): " + std::to_string(counter + 1));
+}
+// A raised part keeps its whole box: one car of a body at the floor and a rear wing 0.8 m up as its own group (the
+// per-part level): the body's floor cut, the wing's box whole. Control: the rule before (every volume cut).
+void raised_part() {
+    std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+    std::vector<uint64_t> slots;
+    for (int part = 0; part < 2; ++part) {
+        mv::ObjMesh m;
+        m.bounds = true, m.lastMoved = m.lastSeen = 100;
+        if (part == 0)
+            m.lo[0] = -1, m.hi[0] = 1, m.lo[1] = -0.05f, m.hi[1] = 1.2f, m.lo[2] = -2.3f, m.hi[2] = 2.3f;
+        else
+            m.lo[0] = -0.8f, m.hi[0] = 0.8f, m.lo[1] = -0.05f, m.hi[1] = 0.05f, m.lo[2] = -0.2f, m.hi[2] = 0.2f;
+        m.place[2] = 10, m.place[1] = part ? 0.85f : 0;
+        m.world.m[0][0] = m.world.m[1][1] = m.world.m[2][2] = m.world.m[3][3] = 1;
+        m.world.m[3][1] = m.place[1], m.world.m[3][2] = 10;
+        m.group = 77 + part, m.object = 1;
+        meshes[500 + part] = m, slots.push_back(500 + part);
+    }
+    const float cam[3] = {}, fwd[3] = {0, 0, 1};
+    const mv::ObjPlan plan = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
+    float bodyLo = 0, wingLo = 0;
+    for (const mv::ObjPlanVolume& v : plan.v) (v.slot == 0 ? bodyLo : wingLo) = v.lo[1];
+    gate("raised_part", plan.v.size() == 2 && bodyLo > -0.05f + mv::kObjFloorCut && wingLo == -0.05f &&
+                            plan.raisedKept == 1 && plan.floorCut == 1,
+         "body floor " + std::to_string(bodyLo) + " (cut), wing floor " + std::to_string(wingLo) +
+             " (whole: -0.05 wanted); raised parts kept whole " + std::to_string(plan.raisedKept));
+    float lo[3] = {-0.8f, -0.05f, -0.2f}, hi[3] = {0.8f, 0.05f, 0.2f};
+    mv::obj_floor_cut(meshes[501].world, lo, hi);
+    control("raised_part", lo[1] != -0.05f,
+            "the rule before (every volume cut): the wing's floor " + std::to_string(lo[1]));
 }
 void current_block_rounding() {
     std::string line;
@@ -1391,7 +1500,7 @@ void volume_line_gate() {
         if (f == 3000) vi.beforeHanded = false;                   // (a real change of the form)
         const std::string text = simqvfr::vectors::volume_form_key(vi, true);
         if (text != before) ++oldLines, before = text;
-        const std::string state = simqvfr::vectors::volume_state_key(vi, true);
+        const uint64_t state = simqvfr::vectors::volume_state_sig(vi, true);
         if (simqvfr::vectors::line_due(form, state, ms)) {
             ++formLines;
             if (f == 0) firstAt = 1;
@@ -1399,7 +1508,7 @@ void volume_line_gate() {
         }
         simqvfr::vectors::LateCounts c;
         c.paired = (f & 1) ? 3 : 0, c.unpaired = (f & 1) ? 0 : 3;  // (group ids alternating: pairs come and go)
-        if (simqvfr::vectors::line_due(late, simqvfr::vectors::late_key(state, c), ms)) ++lateLines;
+        if (simqvfr::vectors::line_due(late, simqvfr::vectors::late_sig(state, c), ms)) ++lateLines;
     }
     char t[300];
     std::snprintf(t, sizeof(t),
@@ -1439,6 +1548,22 @@ void floor_and_overlap() {
     control("floor_cut", sumRoadNoCut > sumRoad,
             "no floor cut: road up to " + std::to_string(100 * worstRoadNoCut) + "%, over all cases " +
                 std::to_string(100 * sumRoadNoCut) + " against " + std::to_string(100 * sumRoad) + " (summed shares)");
+    // Measured on ACE (start 18): the bounds floor 3.4 to 6 cm under the road. The 8 cm cut leaves no road and the
+    // whole car; 5 cm leaves road under the 6 cm case (the control).
+    {
+        float road8 = 0, car8 = 1, road5 = 0;
+        for (float off : {-0.034f, -0.06f}) {
+            TiltCar c{pose3(0, 0, 0, 0, road_y(0, 0, 10), 10), 4.73f, 2.37f, 1.86f, off};
+            const FloorShare s8 = measure_floor({c}, 0, mv::kObjFloorCut), s5 = measure_floor({c}, 0, 0.05f);
+            road8 = std::max(road8, s8.volPx ? static_cast<float>(s8.roadIn) / s8.volPx : 0.0f);
+            car8 = std::min(car8, s8.carPx ? static_cast<float>(s8.carIn) / s8.carPx : 1.0f);
+            road5 = std::max(road5, s5.volPx ? static_cast<float>(s5.roadIn) / s5.volPx : 0.0f);
+        }
+        gate("floor_measured", road8 <= 0.001f && car8 >= 0.99f,
+             "bounds floor 3.4 and 6 cm under the road, the 8 cm cut: road " + std::to_string(100 * road8) +
+                 "% of the volume, the car caught " + std::to_string(100 * car8) + "%");
+        control("floor_measured", road5 > 0.01f, "a 5 cm cut: road " + std::to_string(100 * road5) + "% of the volume");
+    }
     // Two boxes touching at an angle: an SF-25 (5.62 x 2.00 x 1.93) and a G 63 (4.86 x 2.19 x 1.99) side by side,
     // the G 63 yawed 8 degrees into the gap; a car close behind another. Pixels of one car taken by the other's
     // volume (the smaller wins, apply's rule).
@@ -1468,6 +1593,9 @@ void floor_and_overlap() {
 void volume_rules() {
     floor_and_overlap();
     current_block_rounding();
+    check_rows_route();
+    dump_label();
+    raised_part();
     volume_line_gate();
     move_limit();
     review_rules();

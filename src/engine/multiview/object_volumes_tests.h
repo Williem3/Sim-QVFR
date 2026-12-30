@@ -19,6 +19,7 @@ struct VolumesTestCounts {
     uint32_t otherWay = 0;  // (the last read-back's blocks stored the other way, left out)
     ObjPlan plan;           // (the last call's budget)
     const char* offWhy = nullptr;
+    float moveLimit = 0;  // (the move limit handed now: metres a frame)
 };
 VolumesTestCounts object_volumes_counts_for_tests();
 // The volumes' entry as the tests hand it (null: none, the volumes off), and the last list of volumes handed to it.
@@ -26,5 +27,9 @@ void object_volumes_apply_for_tests(bool (*fn)(const char*, const SqvfrVectorsVi
                                                d3d12_volumes::Result*));
 std::vector<SqvfrVectorsVolume> object_volumes_last_for_tests();
 void object_volumes_any_pass_for_tests(bool on);  // (the tests' draws bind no eye room: taken as eye passes)
+// The resolve's rows of one slot as the route lays them (a 16-byte header, then 32 rows of 4 floats) through the
+// volumes' own check: whether the current block is taken as the view-projection of now.
+bool object_volumes_check_rows_for_tests(const float* slot, uint32_t inverseRow);
+void object_volumes_frame_seconds_for_tests(float seconds);  // (the move limit's frame time; 0: the measured one)
 
 }  // namespace simqvfr::mv12

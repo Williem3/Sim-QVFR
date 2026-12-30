@@ -21,7 +21,8 @@ enum class FgLeaseResult {
     NotRing,    // not one of the rings' textures (the reader copies it itself)
     Rewritten,  // the entry holds another frame now than the one handed: no lease, the frame goes without
 };
-FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value);
+// `frame` (optional): the multiview frame the ring entry holds, when leased (the picture's own frame number).
+FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value, uint64_t* frame = nullptr);
 void framegen_leases_end();  // every lease let go (the reader's session ends)
 
 struct FgLeaseCounts {

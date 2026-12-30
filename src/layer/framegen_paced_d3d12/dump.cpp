@@ -98,8 +98,12 @@ bool Dump::record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const F
     recorded_ = true;
     frame_ = frame;
     {  // ([experiment] ace_object_motion: the same frame's blocks and rows beside the dump, for the object-box script)
-        char t[64];
-        std::snprintf(t, sizeof(t), "multiview frame %u\n", mv12::object_motion_dump(frame));
+        char t[200];
+        uint32_t counter = 0;
+        const uint32_t taken = mv12::object_motion_dump(frame, p.mvFrame, &counter);
+        std::snprintf(t, sizeof(t), "multiview frame %u\nmultiview frame source %s (the core's counter %u)\n", taken,
+                      p.mvFrame ? "the picture's ring entry" : "the core's counter (the picture holds copies)",
+                      counter);
         text_ += t;
     }
     bool ok = true;
