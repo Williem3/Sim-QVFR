@@ -3,6 +3,7 @@
 #include "engine/multiview/object_motion.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
+#include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
@@ -162,13 +163,17 @@ void log_tyres(const ObjFrame& f, const uint8_t* rb) {
                 text += one;
             }
         }
-        logf(
-            "d3d12 multiview: object motion log: frame %u one-instance draw %u (shader %016llx %016llx, %u indices): "
-            "root parameters%s -> %s",
-            f.stamp, t, static_cast<unsigned long long>(y.vs), static_cast<unsigned long long>(y.ps), y.indices,
-            text.c_str(),
-            matrix ? "an affine matrix in its root CBVs"
-                   : "no matrix in its root CBVs (behind a bindless index: the constants above): not reached");
+        char head[224];  // (the line can run long: log_line takes it whole)
+        std::snprintf(head, sizeof(head),
+                      "d3d12 multiview: object motion log: frame %u one-instance draw %u (shader %016llx %016llx, %u "
+                      "indices): root parameters",
+                      f.stamp, t, static_cast<unsigned long long>(y.vs), static_cast<unsigned long long>(y.ps),
+                      y.indices);
+        const std::string line = head + text + " -> " +
+                                 (matrix ? "an affine matrix in its root CBVs"
+                                         : "no matrix in its root CBVs (behind a bindless index: the constants above): "
+                                           "not reached");
+        log_line(line.c_str());
     }
 }
 
@@ -392,10 +397,10 @@ void object_motion_frame() {
     if (!is_active() || !device || !queue) return;
     std::lock_guard<std::mutex> lock(obj.lock);
     if (!aaStateHooked && aaListVtable) {  // (root CBVs followed: the list state hooks)
-        const bool hooked = aa_state_hooks(true);
+        const bool stateOn = aa_state_hooks(true);
         if (!obj.saidHooks) {
             obj.saidHooks = true;
-            logf("d3d12 multiview: object motion log: the list state hooks %s", hooked ? "on" : "NOT on: nothing read");
+            logf("d3d12 multiview: object motion log: the list state hooks %s", stateOn ? "on" : "NOT on: nothing read");
         }
     }
     if (!opts.liveEyes && !obj.saidUnready) {

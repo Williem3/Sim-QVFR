@@ -139,10 +139,12 @@ void logic() {
 // ---------------------------------------------------------------- the recorder on WARP, through the hooks
 
 constexpr char kVs[] = R"(
-cbuffer Frame : register(b0) { float4 a; };
-cbuffer Pass : register(b1) { float4 b; };
-cbuffer Object : register(b2) { float4x4 world; float4x4 prevWorld; };
+cbuffer FrameRows : register(b0) { float4 a; };
+cbuffer PassRows : register(b1) { float4 b; };
+cbuffer ObjectRows : register(b2) { float4x4 world; float4x4 prevWorld; };
 float4 main(uint id : SV_VertexID) : SV_Position { return mul(float4(id, 0, 0, 1), world) * 0 + a * 0 + b * 0; })";
+constexpr char kPs[] = R"(
+float4 main() : SV_Target { return 0; })";
 
 struct Gpu {
     ComPtr<ID3D12Device> dev;
@@ -173,24 +175,32 @@ bool make(Gpu& g) {
     g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.al.Get(), nullptr, IID_PPV_ARGS(&g.l));
     g.l->Close();
     g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence));
-    if (!mv::session(g.dev.Get(), g.q.Get())) return false;
+    if (!mv::session(g.dev.Get(), g.q.Get())) return std::puts("     no session"), false;
     D3D12_ROOT_PARAMETER p[3] = {};
     for (UINT i = 0; i < 3; ++i) p[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, p[i].Descriptor = {i, 0};
     const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    ComPtr<ID3DBlob> blob, err, vs;
+    ComPtr<ID3DBlob> blob, err, vs, ps;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
         FAILED(g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.root))) ||
-        FAILED(D3DCompile(kVs, sizeof(kVs) - 1, "vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, &err)))
-        return false;
+        FAILED(D3DCompile(kVs, sizeof(kVs) - 1, "vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, &err)) ||
+        FAILED(D3DCompile(kPs, sizeof(kPs) - 1, "ps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, &err)))
+        return std::printf("     root signature or shaders: %s\n",
+                           err ? static_cast<const char*>(err->GetBufferPointer()) : "?"),
+               false;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = g.root.Get();
     pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     pd.SampleMask = UINT_MAX;
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pd.SampleDesc.Count = 1;
-    if (FAILED(g.dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&g.pso)))) return false;
+    if (const HRESULT hr = g.dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&g.pso)); FAILED(hr))
+        return std::printf("     the pipeline: 0x%08lx\n", static_cast<unsigned long>(hr)), false;
     // ACE's per-frame upload chunk: 256 B a draw (both parities of a frame pair apart), and a 3-index buffer.
     const D3D12_HEAP_PROPERTIES upload{D3D12_HEAP_TYPE_UPLOAD};
     const auto buffer = [&](UINT64 bytes, ComPtr<ID3D12Resource>& out) {
@@ -207,7 +217,7 @@ bool make(Gpu& g) {
         return SUCCEEDED(g.dev->CreateCommittedResource(
             &upload, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&out)));
     };
-    if (!buffer(4ull << 20, g.up) || !buffer(64, g.ib)) return false;
+    if (!buffer(4ull << 20, g.up) || !buffer(64, g.ib)) return std::puts("     the buffers"), false;
     g.up->Map(0, nullptr, reinterpret_cast<void**>(&g.mapped));
     uint8_t* m = nullptr;
     g.ib->Map(0, nullptr, reinterpret_cast<void**>(&m));
@@ -267,6 +277,7 @@ void recorder() {
     // The per-draw CPU time: the key off, then on between pairs (one load), then on a sampled frame.
     double off = 0, on = 0, armed = 0;
     for (int f = 1; f <= 4; ++f) off += frame(g, f, kN, kMoving);
+    if (GetEnvironmentVariableW(L"OBJ_TEST_NO_KEY", nullptr, 0)) return;  // (TEMPORARY: the exit crash without the key)
     mv::set_object_motion_log(true);
     int f = 5;
     mv::ObjectMotionTestResult r{};
@@ -316,6 +327,7 @@ void recorder() {
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // (a crash keeps every line printed before it)
     logic();
     recorder();
     return test_result();
