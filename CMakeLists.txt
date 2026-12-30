@@ -2684,10 +2684,17 @@ add_test(NAME framegen_paced_d3d12_presenter_refresh_test COMMAND sim_qvfr_tests
 set_tests_properties(framegen_paced_d3d12_presenter_refresh_test PROPERTIES
   ENVIRONMENT "TEMP=${_scratch};TMP=${_scratch};SIM_QVFR_LOG=${_scratch}\\test.log;SQVFR_PRESENTER_PART=refresh"
   FIXTURES_REQUIRED test_scratch)
-# The same for the hook-up test, in three: its automatic* scenes, its frame_trace* ones, the rest (SQVFR_HOOKUP_PART).
-set_property(TEST framegen_paced_d3d12_hookup_test APPEND PROPERTY ENVIRONMENT "SQVFR_HOOKUP_PART=rest")
-foreach(_hookup_part automatic trace)
+# The same for the hook-up test, one entry a part (tests/framegen_paced_d3d12_hookup_test.cpp's kScenes, the same
+# names), each under 200 s of the 300 (measured 56-164 s): a scene takes 2-80 s, an automatic one 50-150 s, each session's
+# first warp about 7 s on WARP.
+# framegen_paced_d3d12_hookup_test itself makes no device: it checks these entries cover every scene once.
+set(SIM_QVFR_HOOKUP_PARTS rest_a rest_b rest_c rest_d automatic_a automatic_b automatic_c trace)
+string(REPLACE ";" "," _hookup_parts "${SIM_QVFR_HOOKUP_PARTS}")
+set_property(TEST framegen_paced_d3d12_hookup_test APPEND PROPERTY ENVIRONMENT "SQVFR_HOOKUP_CHECK_PARTS=${_hookup_parts}")
+set(_hookup_tests)
+foreach(_hookup_part IN LISTS SIM_QVFR_HOOKUP_PARTS)
   set(_name framegen_paced_d3d12_hookup_${_hookup_part}_test)
+  list(APPEND _hookup_tests ${_name})
   file(TO_NATIVE_PATH ${_scratch_root}/${_name} _scratch)
   list(APPEND _scratch_folders ${_scratch})
   add_test(NAME ${_name} COMMAND sim_qvfr_tests framegen_paced_d3d12_hookup_test)
@@ -2708,8 +2715,7 @@ set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
 # - framegen_paced_d3d12_flow_test's late_off needs its first look at a hung run within 100 ms of the run.
 # All passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
-  framegen_paced_d3d12_presenter_refresh_test framegen_paced_d3d12_hookup_test
-  framegen_paced_d3d12_hookup_automatic_test framegen_paced_d3d12_hookup_trace_test framegen_paced_d3d12_flow_test
+  framegen_paced_d3d12_presenter_refresh_test ${_hookup_tests} framegen_paced_d3d12_flow_test
   PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
@@ -2719,10 +2725,9 @@ set(SIM_QVFR_GPU_TESTS
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test d3d12_multiview_framegen_test object_motion_test object_volumes_motion_test object_volumes_head_test object_volumes_wheel_test object_volumes_cars_test object_volumes_relative_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_thin_test
-  framegen_paced_d3d12_presenter_refresh_test framegen_paced_d3d12_hookup_automatic_test
-  framegen_paced_d3d12_hookup_trace_test
+  framegen_paced_d3d12_presenter_refresh_test ${_hookup_tests}
   framegen_paced_d3d12_dump_replay_test
-  framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
+  framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test
   framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test vectors_volumes_d3d12_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
