@@ -1411,7 +1411,7 @@ target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${C
 foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_warp_test
         framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test framegen_paced_d3d12_sizes_test
         framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_paced_d3d12_thin_test
-        framegen_paced_d3d12_dump_replay_test)
+        framegen_paced_d3d12_dump_replay_test framegen_paced_d3d12_present_test)
   sim_qvfr_test(${_paced12} tests/${_paced12}.cpp)
   target_include_directories(${_paced12} PRIVATE src ${THIRD_PARTY}/openxr/include)
   target_compile_definitions(${_paced12} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

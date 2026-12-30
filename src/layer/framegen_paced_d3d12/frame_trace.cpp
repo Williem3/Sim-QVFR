@@ -160,7 +160,10 @@ void name_chain(IDXGISwapChain* chain) {
         waitable ? std::to_string(latency).c_str() : "");
 }
 
+std::atomic<uint64_t> presentsSeen{0};
+
 void present_record(int64_t in, int64_t out, UINT sync, UINT flags) {
+    ++presentsSeen;
     std::lock_guard lock(m);
     FrameRecord* f = open ? &cur : lastEnded ? &lastEnded->f : nullptr;  // (the window open, else the last one)
     if (!f) return;
@@ -489,6 +492,18 @@ void presenter_end_return() {
     const int64_t now = clock_ns();
     std::lock_guard lock(m);
     presenterEnd = now;
+}
+
+const char* hook_present_for_tests(ID3D12Device* device) {
+    return hook_present(device);
+}
+
+void set_recording_for_tests(bool on) {
+    recording = on;
+}
+
+uint64_t presents_seen_for_tests() {
+    return presentsSeen;
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::trace

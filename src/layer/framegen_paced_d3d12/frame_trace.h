@@ -165,5 +165,10 @@ void end_call();
 void end_return();  // (the engine's own submissions on the game's queue in between are counted apart)
 void end_signal(ID3D12Fence* fence, uint64_t value);  // the frame's end Signal on the game's queue
 void presenter_end_return();
+// For the tests (frame_trace_present_test): DXGI's Present hooked as `2` does it (nullptr: done, else why not); the
+// recording switched without a session; the presents the hooks recorded.
+const char* hook_present_for_tests(ID3D12Device* device);
+void set_recording_for_tests(bool on);
+uint64_t presents_seen_for_tests();
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::trace
