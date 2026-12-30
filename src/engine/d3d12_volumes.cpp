@@ -54,9 +54,8 @@ constexpr unsigned kCallTables = 8,
                    kCallConstants = 8;           // the most one call takes of each (pairing 5, prep, proxy, self)
 constexpr unsigned kRtvRing = 32, kDsvRing = 8;  // CPU descriptors, read when recorded
 constexpr unsigned long long kReuseFrames = 8;   // core frames after a call without a fence
-constexpr unsigned long long kProbeGiveUp = 120;
-constexpr unsigned long long kLongWait =
-    600;  // core frames a retired object may wait before it is said  // frames before a probe whose copy never ran is let go
+constexpr unsigned long long kProbeGiveUp = 120;          // frames before a probe whose copy never ran is let go
+constexpr unsigned long long kLongWait = 600;             // core frames a retired object may wait before it is said
 constexpr unsigned kMaxSets = 64, kMaxCameraCopies = 32;  // (two copies a call for 8 frames: 16 in use)
 constexpr D3D12_RESOURCE_STATES kSrv =
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -355,8 +354,8 @@ Res make_buffer(State& s, D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STA
     Res r;
     if (FAILED(s.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&r.r))))
         return Res{};
-    r.bytes = bytes;
-    s.bytes += bytes;
+    r.bytes = s.device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;  // (64 KB at least: what it really takes)
+    s.bytes += r.bytes;
     return r;
 }
 bool make_tex(State& s, Res& t, UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags,
@@ -369,7 +368,7 @@ bool make_tex(State& s, Res& t, UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_
     rd.Flags = flags;
     if (FAILED(s.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, clear, IID_PPV_ARGS(&t.r))))
         return false;
-    t.bytes = static_cast<uint64_t>(w) * h * (fmt == DXGI_FORMAT_R32G32B32A32_FLOAT ? 16 : 4);
+    t.bytes = s.device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
     s.bytes += t.bytes;
     return true;
 }
