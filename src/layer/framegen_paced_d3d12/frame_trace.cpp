@@ -66,6 +66,7 @@ uint64_t frameNo = 0;
 std::deque<Pending> waiting;  // ended, its GPU stamps to come
 int64_t lastWaitReturn = 0, lastWaitCall = 0, presenterEnd = 0, prevGpuEnd = 0;
 uint32_t lastWaitThread = 0;
+int64_t lastEndCall = 0;
 Pending* lastEnded = nullptr;  // for a Present after the end, and the pacer's next wait
 Summary second;
 int64_t secondFrom = 0;
@@ -85,7 +86,12 @@ void STDMETHODCALLTYPE execute_hook(ID3D12CommandQueue* q, UINT n, ID3D12Command
         ID3D12Fence* f = nullptr;
         {
             std::lock_guard lock(m);
-            if (!open) ++seenOutside;
+            if (!open && ++seenOutside <= 3)
+                logf(
+                    "framegen paced d3d12: frame trace: a submission on the game's queue outside a frame (thread %lu): "
+                    "%.2f ms after the last xrBeginFrame call, %.2f ms after the last xrEndFrame call",
+                    GetCurrentThreadId(), cur.beginCall ? (double)(now - cur.beginCall) / 1e6 : -1.0,
+                    lastEndCall ? (double)(now - lastEndCall) / 1e6 : -1.0);
             if (open) {
                 if (!cur.firstSubmit) {
                     cur.firstSubmit = now;
@@ -398,6 +404,7 @@ void end_call() {
     p.n = ++frameNo;
     p.startValue = cur.firstSubmit ? curStartValue : 0;
     p.f.endCall = now;
+    lastEndCall = now;
     p.endedNs = now;
     waiting.push_back(std::move(p));
     lastEnded = &waiting.back();

@@ -1730,8 +1730,9 @@ Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames, int l
     r.chainGpuMs = gpuMs;
     r.limitHz = limitHz;
     r.periodNs = 13'888'889;  // 72 Hz
-    r.each = [renderMs](int, int& work) {
+    r.each = [renderMs](int k, int& work) {
         work = renderMs;
+        if (k == 100) fg::trace::live(2);  // (a live change: the next 64 frames dumped)
         return true;
     };
     return r;
