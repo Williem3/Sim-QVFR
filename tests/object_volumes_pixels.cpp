@@ -212,9 +212,9 @@ struct Gpu {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12Resource> up, ib, rows, depth, zeros, back;
-    ComPtr<ID3D12Resource> motion[2], keep[2], word;
+    ComPtr<ID3D12Resource> motion[2], keep[2], word, wordUp;
     uint8_t* mapped = nullptr;
-    uint64_t* words = nullptr;  // (the route's proof words, an upload heap's: written each frame)
+    uint64_t* words = nullptr;  // (the route's proof words: written each frame, copied into `word` as the route's rest)
     void wait() {
         q->Signal(fence.Get(), ++value);
         while (fence->GetCompletedValue() < value) Sleep(1);
@@ -296,10 +296,11 @@ bool make(Gpu& g) {
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, nonPixel, g.motion[1]) ||
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, D3D12_RESOURCE_STATE_COMMON, g.keep[0]) ||
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, D3D12_RESOURCE_STATE_COMMON, g.keep[1]) ||
-        !buffer(d, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ, g.word))
+        !buffer(d, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ, g.wordUp) ||
+        !buffer(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COPY_SOURCE, g.word))
         return std::puts("     the buffers"), false;
     g.up->Map(0, nullptr, reinterpret_cast<void**>(&g.mapped));
-    g.word->Map(0, nullptr, reinterpret_cast<void**>(&g.words));
+    g.wordUp->Map(0, nullptr, reinterpret_cast<void**>(&g.words));
     {  // (the camera's vectors as the route hands them: here a constant 7, 7 px, so a volume's own shows)
         uint16_t* h = reinterpret_cast<uint16_t*>(g.mapped + kWorldAt);
         for (int i = 0; i < kW * kH * 2; ++i) h[i] = 0x4700;  // (7.0 in half floats)
@@ -455,6 +456,15 @@ void frame(Gpu& g, const Scene& s, int f) {
     g.ours->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     g.ours->CopyBufferRegion(g.rows.Get(), 0, g.up.Get(), kRowsAt, mv::kMvvRowsBufferBytes + 512);
     for (int e = 0; e < 2; ++e) g.ours->CopyResource(g.motion[e].Get(), g.zeros.Get());
+    {  // (the route's proof words, in the proof buffer's own rest there: COPY_SOURCE, so the barrier branch runs)
+        for (int e = 0; e < 2; ++e) g.words[e] = (unprovenEyes >> e) & 1;
+        D3D12_RESOURCE_BARRIER w{};
+        w.Transition = {g.word.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+        g.ours->ResourceBarrier(1, &w);
+        g.ours->CopyBufferRegion(g.word.Get(), 0, g.wordUp.Get(), 0, 16);
+        std::swap(w.Transition.StateBefore, w.Transition.StateAfter);
+        g.ours->ResourceBarrier(1, &w);
+    }
     for (D3D12_RESOURCE_BARRIER& b : x) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     g.ours->ResourceBarrier(4, x);
     for (int e = 0; e < 2; ++e) {
@@ -470,11 +480,10 @@ void frame(Gpu& g, const Scene& s, int f) {
             c.cameraBeforeOffset =
                 mv::kMvvRowsBufferBytes + ((beforeControl - 1) * 4 + static_cast<uint32_t>(e) * 2 + (now & 1)) * 64;
         c.fence = g.routeFence.Get(), c.fenceValue = g.routeValue + 1;
-        g.words[e] = (unprovenEyes >> e) & 1;  // (the route's proof word, as its vectors pass writes it)
         mv::impl::vol_keep(g.ours.Get(), g.motion[e].Get(), g.keep[e].Get());
         mv::impl::vol_apply(c);
         mv::impl::vol_put_back(g.ours.Get(), g.motion[e].Get(), g.keep[e].Get(), g.word.Get(), 8ull * e,
-                               D3D12_RESOURCE_STATE_GENERIC_READ);
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
     mv::impl::vol_after(g.ours.Get(), now, g.rows.Get(), mv::kMvvRowsBytes, 3, 0, 0, 0);
     g.ours->Close();
@@ -832,6 +841,14 @@ int SIM_QVFR_TEST_MAIN() {
                  "; eye 1 cut " + std::to_string(one0) + ", " + std::to_string(one1));
         control("camera_cut", !(none0 == 0),
                 "no cut: eye 0's pixels off the camera's vectors " + std::to_string(none0));
+        // After a cut the meshes' places and the camera are forgotten: no volumes until a frame from after it is
+        // read back, then volumes again.
+        mv::impl::vol_cut(static_cast<uint32_t>(mv::impl::frames.load()));
+        int after[4] = {};
+        for (int k = 0; k < 4; ++k) run(g, s, f, 1, 0.25, 1.5, false), after[k] = changed(0);
+        gate("after_cut", after[0] == 0 && after[3] > 0,
+             "eye 0's pixels off the camera's vectors in the frames after a cut: " + std::to_string(after[0]) + ", " +
+                 std::to_string(after[1]) + ", " + std::to_string(after[2]) + ", " + std::to_string(after[3]));
     }
 #endif
     mv::set_object_motion(false);

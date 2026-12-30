@@ -76,6 +76,12 @@ struct VolFrame {  // the draws of one frame stamp being recorded (by its parity
     std::atomic<ID3D12Resource*> blocksNow{nullptr};
     bool used = false, clean = true;  // (clean: every list holding its copies was proven: none can write it later)
 };
+struct VolDumpOut {  // a dumped frame's text, written outside vol.lock
+    uint64_t dump = 0;
+    uint32_t stamp = 0;
+    size_t blocks = 0;
+    std::string text;
+};
 struct VolBack {  // a frame's blocks and rows read back
     ComPtr<ID3D12Resource> rb;
     uint32_t stamp = 0, slots = 0;
@@ -112,6 +118,10 @@ struct Vol {
     uint64_t eyeGen = 0;                                // (the room generation those places were read in)
     std::unordered_map<uint64_t, ObjLevelMemo> levels;  // (each object's budget level, held a while)
     std::vector<std::pair<uint32_t, uint64_t>> dumps;   // (frames the paced generator dumped: stamp, dump number)
+    std::vector<VolDumpOut> dumpOut;                    // (their text, written outside the lock)
+    uint32_t cutAt = 0;                                 // (the last camera cut's frame: nothing learnt from before it)
+    bool waitCut = false;                               // (no volumes until a read-back from after the cut)
+    ULONGLONG moveSaidAt = 0;                           // (the move limit's line: at most once in 10 s)
     struct Second {                                     // (the once-a-second line's counts)
         ULONGLONG at = 0;
         uint32_t frames = 0, copied = 0, overflow = 0, listsFull = 0, unseen = 0, inPass = 0, inBundle = 0,
@@ -261,24 +271,25 @@ void check_rows(const float* slot, uint32_t inverseRow) {
 // offline object-box script lays each car's box into the dumped depth with them. (vol.lock)
 void write_dump(uint64_t dump, const VolBack& b, const uint8_t* p, const std::vector<ObjDraw>& draws,
                 const std::vector<uint64_t>& mesh) {
-    const std::wstring folder = log_directory() + L"\\framegen-paced-dump-" + std::to_wstring(dump);
-    CreateDirectoryW(folder.c_str(), nullptr);
-    std::ofstream out(folder + L"\\object_motion.txt", std::ios::binary);
+    VolDumpOut o;
+    o.dump = dump, o.stamp = b.stamp, o.blocks = draws.size();
+    std::string& out = o.text;
+    out.reserve(4096 + draws.size() * 560);
     char t[512];
     std::snprintf(t, sizeof(t),
                   "multiview frame %u\nspace %s\nlayout %s\ninverseRow %u\nviewport row %d component %d\n", b.stamp,
                   vol.relative ? "relative" : "absolute", vol.columns ? "columns" : "rows", b.inverseRow, b.offsetRow,
                   b.offsetComp);
-    out << t;
+    out += t;
     for (int e = 0; e < 2; ++e) {  // (each eye's slot of this stamp's parity: the resolve's 32 rows)
         const float* rows =
             reinterpret_cast<const float*>(p + kVolBlocksBytes + (e * 2 + (b.stamp & 1)) * kMvvSlotBytes) + 4;
-        out << "eye " << e << " rows";
+        out += "eye " + std::to_string(e) + " rows";
         for (int i = 0; i < 32 * 4; ++i) {
             std::snprintf(t, sizeof(t), " %.9g", rows[i]);
-            out << t;
+            out += t;
         }
-        out << "\n";
+        out += "\n";
     }
     for (size_t i = 0; i < draws.size(); ++i) {  // (the eyes' passes only: the others aren't copied)
         const ObjDraw& d = draws[i];
@@ -286,15 +297,40 @@ void write_dump(uint64_t dump, const VolBack& b, const uint8_t* p, const std::ve
         std::memcpy(&id, d.f + 32, 4);
         std::snprintf(t, sizeof(t), "draw %zu mesh %016llx landed %d orientation %d id %u pass eye block", i,
                       static_cast<unsigned long long>(mesh[i]), d.landed ? 1 : 0, obj_orientation(d.f), id);
-        out << t;
+        out += t;
         for (int k = 0; k < 48; ++k) {
             std::snprintf(t, sizeof(t), " %.9g", d.f[k]);
-            out << t;
+            out += t;
         }
-        out << "\n";
+        out += "\n";
     }
-    logf("d3d12 multiview: object motion: dump %llu (multiview frame %u): %zu blocks and both eyes' rows written",
-         static_cast<unsigned long long>(dump), b.stamp, draws.size());
+    vol.dumpOut.push_back(std::move(o));  // (written by vol_frame once vol.lock is let go)
+}
+// The dumps' text into their folders, outside vol.lock (on the game's thread at its frame's end: the time is said).
+void flush_dumps() {
+    std::vector<VolDumpOut> out;
+    {
+        std::lock_guard<std::mutex> lock(vol.lock);
+        out.swap(vol.dumpOut);
+    }
+    for (const VolDumpOut& o : out) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::wstring folder = log_directory() + L"\\framegen-paced-dump-" + std::to_wstring(o.dump);
+        CreateDirectoryW(folder.c_str(), nullptr);
+        std::ofstream f(folder + L"\\object_motion.txt", std::ios::binary);
+        const bool opened = f.is_open();
+        if (opened) f.write(o.text.data(), static_cast<std::streamsize>(o.text.size())), f.close();
+        const bool ok = opened && !f.fail();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ok)
+            logf(
+                "d3d12 multiview: object motion: dump %llu (multiview frame %u): %zu blocks and both eyes' rows "
+                "written (%zu KB in %.1f ms, on the game's thread)",
+                static_cast<unsigned long long>(o.dump), o.stamp, o.blocks, o.text.size() / 1024, ms);
+        else
+            logf("d3d12 multiview: object motion: dump %llu (multiview frame %u): object_motion.txt NOT written (%s)",
+                 static_cast<unsigned long long>(o.dump), o.stamp, opened ? "a write failed" : "not opened");
+    }
 }
 
 // A frame read back: the meshes learnt (bounds, place, moved lately, moving with the camera), the layout, prevWorld
@@ -346,6 +382,8 @@ void take_back(VolBack& b) {
     b.rb->Unmap(0, &none);
     if (draws.empty() && b.slots)
         return;  // (none of its lists proven: nothing of this frame read; the proofs as they were)
+    if (vol.waitCut && static_cast<int32_t>(b.stamp - vol.cutAt) <= 0)
+        return;  // (from before the camera cut: its places about the old camera, nothing learnt)
     // (the layout judged block by block: the way most blocks store their world is taken, the others are left out
     // of everything below; refused only when no way holds half the blocks)
     uint32_t rowsN = 0, colsN = 0, landedN = 0;
@@ -436,6 +474,11 @@ void take_back(VolBack& b) {
     vol.lastDraws = std::move(draws), vol.lastMesh = std::move(mesh);
     vol.lastStamp = b.stamp;
     std::memcpy(vol.lastCamera, vol.camera, sizeof(vol.camera));
+    if (vol.waitCut) {
+        vol.waitCut = false;
+        logf("d3d12 multiview: object motion: frame %u read back after the camera cut at %u: volumes again", b.stamp,
+             vol.cutAt);
+    }
     ++vol.counts.readBacks, ++vol.sec.readBacks;
 }
 
@@ -488,6 +531,18 @@ void vol_put_back(ID3D12GraphicsCommandList* cl, ID3D12Resource* motion, ID3D12R
     if (wordTurns) turn(cl, word, D3D12_RESOURCE_STATE_PREDICATION, wordRests);
     turn(cl, motion, D3D12_RESOURCE_STATE_COPY_DEST, rest);
     turn(cl, keep, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+}
+void vol_cut(uint32_t stamp) {
+    std::lock_guard<std::mutex> lock(vol.lock);
+    if (!vol.fence) return;
+    const bool fresh = !vol.waitCut;
+    vol.meshes.clear(), vol.levels.clear(), vol.lastDraws.clear(), vol.lastMesh.clear(), vol.lastStamp = 0;
+    vol.cutAt = stamp, vol.waitCut = true;
+    if (fresh)
+        logf(
+            "d3d12 multiview: object motion: camera cut at frame %u: the meshes' places, the camera and the budget "
+            "levels forgotten, no volumes until a frame from after it is read back",
+            stamp);
 }
 bool vol_drawing() {
     return volOn.load(std::memory_order_relaxed) && volMode.load(std::memory_order_relaxed) != 2;
@@ -570,7 +625,18 @@ void vol_frame(uint32_t now, bool active) {
         }
         return;
     }
+    struct Flush {  // (destroyed after the lock below: the dumps written with vol.lock let go)
+        ~Flush() { flush_dumps(); }
+    } flush;
     std::lock_guard<std::mutex> lock(vol.lock);
+    for (size_t w = 0; w < vol.dumps.size();)  // (a dumped frame never read back: let go, so later dumps still fit)
+        if (static_cast<int32_t>(now - vol.dumps[w].first) > 16) {
+            logf("d3d12 multiview: object motion: dump %llu (multiview frame %u): never read back: no blocks written",
+                 static_cast<unsigned long long>(vol.dumps[w].second), vol.dumps[w].first);
+            vol.dumps.erase(vol.dumps.begin() + static_cast<std::ptrdiff_t>(w));
+        } else {
+            ++w;
+        }
     {  // (the game's frame time, smoothed: the most a car may move in a frame scales with it)
         LARGE_INTEGER t, hz;
         QueryPerformanceCounter(&t), QueryPerformanceFrequency(&hz);
@@ -580,8 +646,10 @@ void vol_frame(uint32_t now, bool active) {
         }
         vol.frameAt = t.QuadPart;
         const float most = obj_max_move(vol.frameS);
-        if (vol.frameS > 0 && std::fabs(most - vol.moveSaid) > 0.25f * std::max(vol.moveSaid, 0.01f)) {
-            vol.moveSaid = most;
+        const ULONGLONG tick = GetTickCount64();
+        if (vol.frameS > 0 && std::fabs(most - vol.moveSaid) > 0.25f * std::max(vol.moveSaid, 0.01f) &&
+            (!vol.moveSaidAt || tick - vol.moveSaidAt >= 10000)) {
+            vol.moveSaid = most, vol.moveSaidAt = tick;
             logf(
                 "d3d12 multiview: object motion: a car may move %.2f m a frame (%.0f m/s over %.1f ms frames, 1.5 "
                 "times for a late one): a jump further takes no volume",
@@ -697,9 +765,12 @@ bool vol_apply(const VolCall& c) {
     if (!vol.currentOk) return say_off("the resolve's current block not proven the inverse's inverse"), false;
     if (!vol.eyeKnown[c.eye & 1] || vol.eyeGen != c.roomGen)
         return say_off("the eye's place in the depth copy not read back for this depth room yet"), false;
-    if (volMode.load(std::memory_order_relaxed) == 2)
-        return say_off("held off (ace_object_motion=2): the copies, read-backs and proofs run, no volume handed"),
+    if (!c.mayDraw)
+        return say_off(
+                   "held off (ace_object_motion=2 at the frame's start, or no copy of the camera's vectors to put "
+                   "back after a cut): the copies, read-backs and proofs run, no volume handed"),
                false;
+    if (vol.waitCut) return say_off("a camera cut: no volumes until a frame from after it is read back"), false;
     std::vector<uint64_t> meshes(f.mesh, f.mesh + slots);
     for (uint32_t s = 0; s < slots; ++s)
         if (!listOk[f.listOf[s]]) meshes[s] = 0;  // (no mesh: never picked)

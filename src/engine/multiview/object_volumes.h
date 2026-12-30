@@ -25,7 +25,10 @@ inline void vol_draw_hook(List* l, ListState& s, UINT indices, UINT startIndex, 
 }
 // Whether the key wants the vectors' motion textures drawable (R16G16_FLOAT with ALLOW_RENDER_TARGET).
 bool vol_wanted();
-bool vol_drawing();  // (the key on and not ace_object_motion=2: vol_apply may draw this frame)
+bool vol_drawing();
+// The route saw a camera cut at `stamp`: the meshes' places, the camera and the levels forgotten, no volumes until a
+// frame from after it is read back.
+void vol_cut(uint32_t stamp);  // (the key on and not ace_object_motion=2: vol_apply may draw this frame)
 // The frame's end, before our vectors pass: read-backs taken in, the next frame armed. (msaa_vectors_frame, no lock
 // of its held across a game call)
 void vol_frame(uint32_t now, bool active);
@@ -52,6 +55,7 @@ struct VolCall {
     uint64_t fenceValue = 0;
     float cockpitM = 0;    // the route's cockpit distance (its head-only pixels), metres
     uint64_t roomGen = 0;  // the depth room's generation (the eyes' places read back for it)
+    bool mayDraw = true;   // (false: hold off this call; the mode read once at the frame's start, or no kept copy)
 };
 bool vol_apply(const VolCall& c);
 // Around vol_apply: the camera's vectors (`motion`, resting in NON_PIXEL_SHADER_RESOURCE) kept in `keep` (the same
