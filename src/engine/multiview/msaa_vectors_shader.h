@@ -70,6 +70,9 @@ RWTexture2D<float> copyOut : register(u0);
 // frame's previous not the identity within the limits (or not finite), 16 a camera cut (the camera moved or turned
 // past the limits since last frame, by the inverse blocks' own camera place and axes).
 inline constexpr uint32_t kMvvProofEyeBytes = 32;
+// After both eyes' verdicts: per eye a 64-bit word, 0 when the eye's frame is proven, 1 when not (a camera cut among
+// the reasons): the camera's vectors are put back over the object volumes on it, so a frame shown as drawn gets none.
+inline constexpr uint32_t kMvvProofPredicateAt = 2 * kMvvProofEyeBytes;
 inline constexpr char kMvvVectorsCs[] = R"(
 ByteAddressBuffer rows : register(t0);
 Texture2DArray<float> depthIn : register(t1);
@@ -166,6 +169,7 @@ float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r
     if (id.x == 0 && id.y == 0) {
         proof.Store4(eye * 32, uint4(proven ? 1 : why, asuint(worst), hn.x, hb.x));
         proof.Store4(eye * 32 + 16, uint4(jv, asuint(carried.x), asuint(carried.y), 0));
+        proof.Store2(64 + eye * 8, uint2(proven ? 0 : 1, 0));  // (kMvvProofPredicateAt: the volumes' predicate)
     }
     if (id.x >= (uint)w || id.y >= (uint)h) return;
     const float4 vp = row_at(sn, R);

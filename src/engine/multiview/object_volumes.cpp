@@ -460,6 +460,38 @@ bool list_proven(const VolList& e) {
 bool vol_wanted() {
     return volOn.load(std::memory_order_relaxed);
 }
+namespace {
+void turn(ID3D12GraphicsCommandList* cl, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+    D3D12_RESOURCE_BARRIER rb{};
+    rb.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
+    cl->ResourceBarrier(1, &rb);
+}
+}  // namespace
+void vol_keep(ID3D12GraphicsCommandList* cl, ID3D12Resource* motion, ID3D12Resource* keep) {
+    const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    turn(cl, motion, rest, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    turn(cl, keep, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyResource(keep, motion);
+    turn(cl, keep, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    turn(cl, motion, D3D12_RESOURCE_STATE_COPY_SOURCE, rest);
+}
+void vol_put_back(ID3D12GraphicsCommandList* cl, ID3D12Resource* motion, ID3D12Resource* keep, ID3D12Resource* word,
+                  UINT64 offset, D3D12_RESOURCE_STATES wordRests) {
+    const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // (an upload heap's word rests in GENERIC_READ, which holds PREDICATION already: no barrier for it)
+    const bool wordTurns = (wordRests & D3D12_RESOURCE_STATE_PREDICATION) == 0;
+    turn(cl, motion, rest, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (wordTurns) turn(cl, word, wordRests, D3D12_RESOURCE_STATE_PREDICATION);
+    cl->SetPredication(word, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);  // (skipped when 0: the frame proven)
+    cl->CopyResource(motion, keep);
+    cl->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    if (wordTurns) turn(cl, word, D3D12_RESOURCE_STATE_PREDICATION, wordRests);
+    turn(cl, motion, D3D12_RESOURCE_STATE_COPY_DEST, rest);
+    turn(cl, keep, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+}
+bool vol_drawing() {
+    return volOn.load(std::memory_order_relaxed) && volMode.load(std::memory_order_relaxed) != 2;
+}
 
 void vol_draw(List* l, ListState& s, UINT indices, UINT startIndex, INT baseVertex) {
     const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
@@ -539,6 +571,23 @@ void vol_frame(uint32_t now, bool active) {
         return;
     }
     std::lock_guard<std::mutex> lock(vol.lock);
+    {  // (the game's frame time, smoothed: the most a car may move in a frame scales with it)
+        LARGE_INTEGER t, hz;
+        QueryPerformanceCounter(&t), QueryPerformanceFrequency(&hz);
+        if (vol.frameAt) {
+            const float s = static_cast<float>(t.QuadPart - vol.frameAt) / static_cast<float>(hz.QuadPart);
+            vol.frameS = vol.frameS > 0 ? 0.9f * vol.frameS + 0.1f * std::min(s, kObjFrameSecondsMax) : s;
+        }
+        vol.frameAt = t.QuadPart;
+        const float most = obj_max_move(vol.frameS);
+        if (vol.frameS > 0 && std::fabs(most - vol.moveSaid) > 0.25f * std::max(vol.moveSaid, 0.01f)) {
+            vol.moveSaid = most;
+            logf(
+                "d3d12 multiview: object motion: a car may move %.2f m a frame (%.0f m/s over %.1f ms frames, 1.5 "
+                "times for a late one): a jump further takes no volume",
+                most, kObjMaxSpeedMps, 1000.0f * vol.frameS);
+        }
+    }
     const auto off = [&](const char* why) {
         objVolArmed.store(0);
         say_off(why);
@@ -718,6 +767,7 @@ bool vol_apply(const VolCall& c) {
     in.volumes = vol.volumes.data();
     in.volumeCount = static_cast<uint32_t>(vol.volumes.size());
     in.volumeLayout = vol.columns ? 1u : 0u;
+    in.volumeMaxMove = obj_max_move(vol.frameS);  // (what a car can do in this frame: a jump beyond it is no motion)
     in.volumeBuffer = f.blocks.Get();
     in.volumeBufferBefore = f.blocks.Get();
     in.volumeOffset = 0;

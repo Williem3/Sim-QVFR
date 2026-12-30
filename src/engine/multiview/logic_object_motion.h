@@ -625,6 +625,16 @@ inline constexpr float kObjVolumeMargin = 0.02f;  // metres (the part's own unit
 // With worlds about the camera now: their single origin for both eyes isn't known (an eye, or between them); each eye's
 // own camera is taken, so a volume may sit up to half the eyes' distance off: this much more margin (half of 7 cm).
 inline constexpr float kObjRelativeMargin = 0.035f;
+// The most a car's world may move in a frame and still be paired with its prevWorld: this speed over the frame's time
+// (a racing car's top speed with room; a further jump, a reset or a teleport, takes no volume that frame).
+inline constexpr float kObjMaxSpeedMps = 120.0f;
+// The frame's time it is taken over: the game's measured frame, held to these bounds (a stall counts as the longest).
+inline constexpr float kObjFrameSecondsMin = 1.0f / 240, kObjFrameSecondsMax = 1.0f / 15;
+// A frame's most move in metres: the speed over the frame's time, 1.5 times for a frame that came late.
+inline float obj_max_move(float frameSeconds) {
+    const float s = std::isfinite(frameSeconds) ? frameSeconds : kObjFrameSecondsMax;
+    return kObjMaxSpeedMps * 1.5f * std::clamp(s, kObjFrameSecondsMin, kObjFrameSecondsMax);
+}
 // The floor cut: a volume's floor raised this far above its bounds' floor (the side down along the world's up, y), so
 // the road under a car keeps the road's motion (a whole-car box reaches the tyres' contact). AN ASSUMPTION until the
 // dumped frames of the next start show the true offset of ACE's bounds floor against the road under each car type

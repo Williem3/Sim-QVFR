@@ -212,8 +212,9 @@ struct Gpu {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12Resource> up, ib, rows, depth, zeros, back;
-    ComPtr<ID3D12Resource> motion[2];
+    ComPtr<ID3D12Resource> motion[2], keep[2], word;
     uint8_t* mapped = nullptr;
+    uint64_t* words = nullptr;  // (the route's proof words, an upload heap's: written each frame)
     void wait() {
         q->Signal(fence.Get(), ++value);
         while (fence->GetCompletedValue() < value) Sleep(1);
@@ -223,6 +224,7 @@ constexpr UINT64 kBlocksAt = 0, kRowsAt = 2ull << 20, kDepthAt = 3ull << 20, kWo
                  kUpBytes = 4ull << 20;
 constexpr float kWorldPx = 7;  // (the camera's vectors handed: a constant, so a pixel a volume left shows it)
 int beforeControl = 0;  // (the relative scene's controls: the frame before's view with the camera's step out or twice)
+int unprovenEyes = 0;   // (the route's proof word per eye, bit e: 1 the eye's frame not proven, a camera cut)
 
 bool buffer(ID3D12Device* d, D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES st,
             ComPtr<ID3D12Resource>& out) {
@@ -291,9 +293,13 @@ bool make(Gpu& g) {
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE,
                  g.zeros) ||
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, nonPixel, g.motion[0]) ||
-        !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, nonPixel, g.motion[1]))
+        !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, nonPixel, g.motion[1]) ||
+        !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, D3D12_RESOURCE_STATE_COMMON, g.keep[0]) ||
+        !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, rtUav, D3D12_RESOURCE_STATE_COMMON, g.keep[1]) ||
+        !buffer(d, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ, g.word))
         return std::puts("     the buffers"), false;
     g.up->Map(0, nullptr, reinterpret_cast<void**>(&g.mapped));
+    g.word->Map(0, nullptr, reinterpret_cast<void**>(&g.words));
     {  // (the camera's vectors as the route hands them: here a constant 7, 7 px, so a volume's own shows)
         uint16_t* h = reinterpret_cast<uint16_t*>(g.mapped + kWorldAt);
         for (int i = 0; i < kW * kH * 2; ++i) h[i] = 0x4700;  // (7.0 in half floats)
@@ -464,7 +470,11 @@ void frame(Gpu& g, const Scene& s, int f) {
             c.cameraBeforeOffset =
                 mv::kMvvRowsBufferBytes + ((beforeControl - 1) * 4 + static_cast<uint32_t>(e) * 2 + (now & 1)) * 64;
         c.fence = g.routeFence.Get(), c.fenceValue = g.routeValue + 1;
+        g.words[e] = (unprovenEyes >> e) & 1;  // (the route's proof word, as its vectors pass writes it)
+        mv::impl::vol_keep(g.ours.Get(), g.motion[e].Get(), g.keep[e].Get());
         mv::impl::vol_apply(c);
+        mv::impl::vol_put_back(g.ours.Get(), g.motion[e].Get(), g.keep[e].Get(), g.word.Get(), 8ull * e,
+                               D3D12_RESOURCE_STATE_GENERIC_READ);
     }
     mv::impl::vol_after(g.ours.Get(), now, g.rows.Get(), mv::kMvvRowsBytes, 3, 0, 0, 0);
     g.ours->Close();
@@ -800,6 +810,28 @@ int SIM_QVFR_TEST_MAIN() {
                 std::string(s.name) + ", " + names[c] + ": the worst part's p99 error " + std::to_string(p99) + " px");
         }
         beforeControl = 0;
+        // A camera cut (the route's proof word 1): the eye keeps the camera's vectors, not one pixel of a volume;
+        // only eye 1 cut: eye 0 keeps its volumes. Control: no cut, the volumes there.
+        const auto changed = [&](int eye) {
+            const std::vector<float> m = read_motion(g, eye);
+            int n = 0;
+            for (float v : m) n += std::fabs(v - kWorldPx) > 0.01f;
+            return n;
+        };
+        unprovenEyes = 3;
+        run(g, s, f, 2, 0.25, 1.5, false);
+        const int both0 = changed(0), both1 = changed(1);
+        unprovenEyes = 2;
+        run(g, s, f, 2, 0.25, 1.5, false);
+        const int one0 = changed(0), one1 = changed(1);
+        unprovenEyes = 0;
+        run(g, s, f, 2, 0.25, 1.5, false);
+        const int none0 = changed(0);
+        gate("camera_cut", both0 == 0 && both1 == 0 && one0 > 0 && one1 == 0,
+             "pixels off the camera's vectors: both eyes cut " + std::to_string(both0) + ", " + std::to_string(both1) +
+                 "; eye 1 cut " + std::to_string(one0) + ", " + std::to_string(one1));
+        control("camera_cut", !(none0 == 0),
+                "no cut: eye 0's pixels off the camera's vectors " + std::to_string(none0));
     }
 #endif
     mv::set_object_motion(false);

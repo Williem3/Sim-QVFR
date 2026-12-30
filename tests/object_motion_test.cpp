@@ -1142,6 +1142,22 @@ FloorShare measure_floor(const std::vector<TiltCar>& cars, int kind, float cut) 
         }
     return s;
 }
+// A car's jump limit: the speed over the frame's time. A formula car at 90 m/s at 22 frames a second is kept, a 25 m
+// jump at 60 is refused; the control is the core's default for a 4.7 m box (10 radii, about 25 m), which keeps it.
+void move_limit() {
+    const float slow = mv::obj_max_move(1.0f / 22), fast = mv::obj_max_move(1.0f / 60);
+    const float stall = mv::obj_max_move(1.0f), nan = mv::obj_max_move(NAN);
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "at 22 fps %.2f m (90 m/s needs 4.09), at 60 fps %.2f m (a 25 m jump), a 1 s stall %.2f m, no "
+                  "time %.2f m",
+                  slow, fast, stall, nan);
+    gate("move_limit", slow >= 90.0f / 22 && fast < 25 && stall <= 12.01f && nan <= 12.01f, line);
+    const float defaultLimit = 10 * 0.5f * std::sqrt(2.37f * 2.37f + 1.86f * 1.86f + 4.73f * 4.73f);
+    std::snprintf(line, sizeof(line), "the core's default for a GT3 box: %.1f m a frame", defaultLimit);
+    control("move_limit", !(defaultLimit < 25), line);
+}
+
 void floor_and_overlap() {
     // The floor: a GT3-sized car (4.73 x 2.37 x 1.86) tilted 0-3 degrees, on flat road, a kerb, a crest, a dip; its
     // bounds floor 8 cm below to 8 cm above its tyres' contact. Road share of the volume and car share caught, with
@@ -1198,6 +1214,7 @@ void floor_and_overlap() {
 
 void volume_rules() {
     floor_and_overlap();
+    move_limit();
     review_rules();
     loose_boxes();
     spin_and_budget();

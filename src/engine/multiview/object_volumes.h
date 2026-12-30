@@ -25,6 +25,7 @@ inline void vol_draw_hook(List* l, ListState& s, UINT indices, UINT startIndex, 
 }
 // Whether the key wants the vectors' motion textures drawable (R16G16_FLOAT with ALLOW_RENDER_TARGET).
 bool vol_wanted();
+bool vol_drawing();  // (the key on and not ace_object_motion=2: vol_apply may draw this frame)
 // The frame's end, before our vectors pass: read-backs taken in, the next frame armed. (msaa_vectors_frame, no lock
 // of its held across a game call)
 void vol_frame(uint32_t now, bool active);
@@ -53,6 +54,12 @@ struct VolCall {
     uint64_t roomGen = 0;  // the depth room's generation (the eyes' places read back for it)
 };
 bool vol_apply(const VolCall& c);
+// Around vol_apply: the camera's vectors (`motion`, resting in NON_PIXEL_SHADER_RESOURCE) kept in `keep` (the same
+// description, resting in COMMON), and put back unless the 64-bit word at `offset` in `word` (resting in `wordRests`)
+// is 0: the route's proof, so a frame it shows as drawn (a camera cut among the reasons) keeps no volume.
+void vol_keep(ID3D12GraphicsCommandList* cl, ID3D12Resource* motion, ID3D12Resource* keep);
+void vol_put_back(ID3D12GraphicsCommandList* cl, ID3D12Resource* motion, ID3D12Resource* keep, ID3D12Resource* word,
+                  UINT64 offset, D3D12_RESOURCE_STATES wordRests);
 // At the end of our list (after both eyes): this frame's blocks and the rows copied to a read-back of ours.
 void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows, uint32_t rowsBytes,
                uint32_t inverseRow, int offsetRow, int offsetComp, uint64_t roomGen);
