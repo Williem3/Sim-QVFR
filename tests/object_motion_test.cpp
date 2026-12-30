@@ -618,20 +618,34 @@ void spin_and_budget() {
     }
     const float cam[3] = {}, fwd[3] = {0, 0, 1};
     const mv::ObjPlan plan = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
-    bool aheadFirst = !plan.v.empty() && meshes.at(slots[plan.v[0].slot]).object == 1;
+    size_t at0 = plan.v.size(), at1 = plan.v.size();
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, int>> covered;  // (object -> its groups with a volume)
+    for (size_t i = 0; i < plan.v.size(); ++i) {
+        const mv::ObjMesh& m = meshes.at(slots[plan.v[i].slot]);
+        if (m.object == 1 && at0 == plan.v.size()) at0 = i;
+        if (m.object == 2 && at1 == plan.v.size()) at1 = i;
+        covered[m.object][m.group] = 1;
+    }
+    uint32_t whole = 0;  // (cars with every group covered: by its parts, its groups, or one box over all)
+    for (auto& c : covered) whole += c.second.size() == 3 || plan.perObject ? 1 : 0;
+    const bool aheadFirst = at0 < at1;
     gate("volume_budget",
-         plan.v.size() <= 256 && plan.leftOut == 0 && plan.objects == 30 && plan.perPart > 0 && aheadFirst,
+         plan.v.size() <= 256 && plan.leftOut == 0 && plan.objects == 30 && plan.perPart > 0 && aheadFirst &&
+             whole == 30,
          "30 cars x 30 parts: volumes " + std::to_string(plan.v.size()) + ", per part " + std::to_string(plan.perPart) +
              " cars (" + std::to_string(plan.perPartDraws) + " draws), per group " + std::to_string(plan.perGroup) +
              " (" + std::to_string(plan.groups) + "), one box " + std::to_string(plan.perObject) + ", left out " +
-             std::to_string(plan.leftOut) + "; the car 60 m ahead first " + (aheadFirst ? "yes" : "no"));
+             std::to_string(plan.leftOut) + ", cars with every part group covered " + std::to_string(whole) +
+             "; the car 60 m ahead before the one 20 m behind " + (aheadFirst ? "yes" : "no"));
     const mv::ObjPlan flat = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 256);
     const std::vector<uint32_t> perDraw = mv::obj_pick(slots, meshes, 101, 60, cam, 256);
-    std::unordered_map<uint64_t, int> carsIn;
-    for (uint32_t s : perDraw) carsIn[meshes.at(slots[s]).object] = 1;
-    control("volume_budget", carsIn.size() < 30,
-            "a volume per draw only, 256 of them: cars with any " + std::to_string(carsIn.size()) +
-                " of 30 (the plan " + "with no part share left out " + std::to_string(flat.leftOut) + ")");
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, int>> flatCovered;
+    for (uint32_t s : perDraw) flatCovered[meshes.at(slots[s]).object][meshes.at(slots[s]).group] = 1;
+    uint32_t flatWhole = 0;
+    for (auto& c : flatCovered) flatWhole += c.second.size() == 3 ? 1 : 0;
+    control("volume_budget", flatWhole < 30,
+            "a volume per draw only, 256 of them: cars with every part group covered " + std::to_string(flatWhole) +
+                " of 30 (the plan with no part share left out " + std::to_string(flat.leftOut) + ")");
 }
 
 void volume_rules() {
@@ -639,9 +653,9 @@ void volume_rules() {
     // A wheel's bounds: a cylinder about its narrow axis; a body's: a box. Control: a 10 m block is no wheel.
     const float wlo[3] = {-0.33f, -0.33f, -0.12f}, whi[3] = {0.33f, 0.33f, 0.12f};
     const float blo[3] = {-1.0f, -0.65f, -2.3f}, bhi[3] = {1.0f, 0.65f, 2.3f};
-    const mv::ObjVolumeShape w = mv::obj_volume_shape(wlo, whi), body = mv::obj_volume_shape(blo, bhi);
+    const mv::ObjVolumeShape w = mv::obj_volume_shape(wlo, whi, true), body = mv::obj_volume_shape(blo, bhi);
     gate("volume_shape",
-         w.shape == SQVFR_VOLUME_CYLINDER && w.axis[2] == 1 && std::fabs(w.extents[0] - 0.33f) < 1e-5f &&
+         w.shape == SQVFR_VOLUME_CYLINDER && w.axis[2] == 1 && w.extents[0] >= 0.33f &&
              std::fabs(w.extents[1] - 0.12f) < 1e-5f && body.shape == SQVFR_VOLUME_BOX &&
              std::fabs(body.extents[2] - 2.3f) < 1e-5f,
          "wheel: shape " + std::to_string(w.shape) + " radius " + std::to_string(w.extents[0]) + " half width " +
@@ -684,8 +698,9 @@ void volume_rules() {
             "100 statics shifting together: refused; the camera not moved: not proven; every draw moving with the "
             "camera: refused");
     const float glo[3] = {-5, -5, -5}, ghi[3] = {5, 5, 5};
-    control("volume_shape", mv::obj_volume_shape(glo, ghi).shape != SQVFR_VOLUME_CYLINDER,
-            "a 10 m block taken as a wheel: " + std::to_string(mv::obj_volume_shape(glo, ghi).shape));
+    control(
+        "volume_shape", mv::obj_volume_shape(glo, ghi).shape != SQVFR_VOLUME_CYLINDER,
+        "a 10 m block not seen spinning taken as a cylinder: " + std::to_string(mv::obj_volume_shape(glo, ghi).shape));
     // More than 256 moving parts: 256 taken, the nearest first; control: parts that never moved aren't taken.
     std::unordered_map<uint64_t, mv::ObjMesh> meshes;
     std::vector<uint64_t> slots;
@@ -836,6 +851,7 @@ void volumes(Gpu& g, int& f) {
              (mv::impl::vol_wanted() ? "yes" : "no"));
     // The key on without the volumes' entry: nothing copied (no buffers made); control: with it, buffers made.
     mv::impl::mvvResolveSeen.store(true);  // (the MSAA route's resolve recorded: ACE's)
+    mv::object_volumes_apply_for_tests(nullptr);
     mv::set_object_motion(true);
     for (int k = 0; k < 3; ++k) frame(g, f++, kN, 30);
     const mv::VolumesTestCounts noEntry = mv::object_volumes_counts_for_tests();

@@ -408,7 +408,9 @@ struct ObjMesh {
     bool bounds = false;
 };
 // Whether a part turned about its own narrowest axis between the frames (more than `minDeg` a frame, the turn's axis
-// within 25 degrees of it): a wheel or a disc spinning, told by its motion, not its size. `lo`/`hi` its bounds.
+// within 25 degrees of it), round about that axis: a wheel or a disc spinning, told by its motion. `lo`/`hi` its
+// bounds. (A wheel's turn a frame aliases past 180 degrees at speed; any frame seen spinning keeps it a cylinder for
+// the recent frames.)
 inline bool obj_spins(const ObjMatrix& now, const ObjMatrix& before, const float (&lo)[3], const float (&hi)[3],
                       float minDeg = 3.0f) {
     // (the turn in the part's own space: M = R_now x inverse(R_before), the rows normalised)
@@ -431,6 +433,9 @@ inline bool obj_spins(const ObjMatrix& now, const ObjMatrix& before, const float
     int k = 0;
     for (int j = 1; j < 3; ++j)
         if (hi[j] - lo[j] < hi[k] - lo[k]) k = j;
+    // (round about that axis: the other two sizes within 20%; a long body yawing about its height isn't)
+    const float s1 = hi[(k + 1) % 3] - lo[(k + 1) % 3], s2 = hi[(k + 2) % 3] - lo[(k + 2) % 3];
+    if (std::fabs(s1 - s2) > 0.2f * std::max(s1, s2)) return false;
     return n > 1e-6f && std::fabs(ax[k]) / n > 0.906f;  // (cos 25 degrees)
 }
 // A part's volume in its own space: the box of its bounds; a cylinder about its narrowest axis only for a part seen
