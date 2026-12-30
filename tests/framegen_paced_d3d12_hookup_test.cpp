@@ -1829,18 +1829,20 @@ void frame_trace() {
         ++rows;
         if (row.find(",off,") != std::string::npos) {
             ++offRows;
-            // (wait_to_begin_ms is the 13th column: time,state,seconds,fps,new,again,held,held,framegen,picture,mode,
-            // frames,)
+            // (wait_to_begin_ms is the 14th column: time,state,seconds,fps,new,again,held,held,framegen,picture,mode,
+            // state_changed,frames,)
             size_t c = 0;
-            for (int i = 0; i < 12 && c != std::string::npos; ++i) c = row.find(',', c + 1);
+            for (int i = 0; i < 13 && c != std::string::npos; ++i) c = row.find(',', c + 1);
             offKnown += c != std::string::npos && c + 1 < row.size() && row[c + 1] != ',';
         }
     }
     gate("frame_trace_csv",
          !fgOff.errors && csv.find("\ntime,state,seconds,game_fps,") != std::string::npos && rows >= 10 &&
-             offRows >= 3 && offKnown >= 3,
+             offRows >= 3 && offKnown >= 3 && csv.find(",changed,") != std::string::npos,
          "the CSV " + std::string(csv.empty() ? "empty" : "written") + ": " + n(rows) + " rows, " + n(offRows) +
-             " of them with frame generation off live (" + n(offKnown) + " with the wait-to-begin known)");
+             " of them with frame generation off live (" + n(offKnown) +
+             " with the wait-to-begin known), the switch's row " +
+             std::string(csv.find(",changed,") != std::string::npos ? "marked changed" : "not marked"));
     fg::trace::set_launch_value(0);
     const Seen off = play(trace_run(8, 15, 7, 60));
     const auto mean = [](const Seen& x, const char* what) { return mean_of(trace_values(x.log, what)); };
@@ -2000,8 +2002,8 @@ void frame_trace_passthrough() {
     int rows = 0, known = 0;
     for (size_t at = csv.find("passed through,"); at != std::string::npos; at = csv.find("passed through,", at + 1)) {
         ++rows;
-        size_t c = at;  // (wait_to_begin_ms: the 12th comma after the state's)
-        for (int i = 0; i < 11 && c != std::string::npos; ++i) c = csv.find(',', c + 1);
+        size_t c = at;  // (wait_to_begin_ms: the 13th comma after the state's)
+        for (int i = 0; i < 12 && c != std::string::npos; ++i) c = csv.find(',', c + 1);
         known += c != std::string::npos && csv[c + 1] != ',';
     }
     gate("trace_wrap_engine_session",

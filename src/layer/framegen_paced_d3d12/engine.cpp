@@ -515,7 +515,10 @@ void log_window(bool always) {
         e.heldPaceMs = s.interval.average();
         e.heldBeginMs = s.held.average();
         e.twoX = on;
-        e.on = settings().on;
+        const Block b = block_now();
+        e.framegen = !settings().on                                                     ? "off"
+                     : b == Block::Failed || b == Block::NoMemory || b == Block::Broken ? "off for the session"
+                                                                                        : "on";
         const PictureSettings p = picture_settings();
         e.mode = !p.warps ? "copy" : p.interpolate ? "interpolate" : "extrapolate";
         trace::engine_second(e);
