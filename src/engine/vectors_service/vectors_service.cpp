@@ -28,6 +28,7 @@
 #include "engine/d3d11_state.h"
 #include "engine/vectors_math.h"
 #include "engine/vectors_service/state.h"
+#include "engine/d3d12_volumes.h"
 #include "engine/vectors_volumes.h"
 
 namespace simqvfr::vectors {
@@ -199,7 +200,20 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
             std::lock_guard poses(s.poseMutex);
             serial = s.poseSerial;
         }
-        return d3d12_vectors::make(mod, contextPtr, in, out, s.frames.load(std::memory_order_relaxed), serial);
+        // Volumes on D3D12 came with the buffers' states (2026-12-29): a mod built before them gets what it got then,
+        // its volumes ignored (counts 0, nothing recorded for them).
+        SqvfrVectorsView in12 = in;
+        constexpr size_t kD3d12Volumes = offsetof(SqvfrVectorsView, volumeBufferBeforeState) + sizeof(int32_t);
+        if (inPtr->size < kD3d12Volumes && in12.volumeCount) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                logf(
+                    "vectors: %s: view %d (%s): volumes handed in a view struct of %u bytes, built before the D3D12 "
+                    "volumes (%zu bytes): ignored on D3D12, as before (said once)",
+                    mod, view, purpose_text(purpose), inPtr->size, kD3d12Volumes);
+            in12.volumeCount = 0, in12.volumes = nullptr;
+        }
+        return d3d12_vectors::make(mod, contextPtr, in12, out, s.frames.load(std::memory_order_relaxed), serial);
     }
     if (in.api != 0) {
         std::snprintf(why, sizeof(why), "api %d isn't offered (0 D3D11 or 1 D3D12 only)", in.api);
@@ -983,6 +997,7 @@ int32_t make(const char* modId, void* context, const SqvfrVectorsView* in, Sqvfr
 
 void set_verbose(bool on) {
     st().verbose.store(on, std::memory_order_relaxed);
+    d3d12_volumes::set_verbose(on);
 }
 
 void session_ended() {

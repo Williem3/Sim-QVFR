@@ -2060,41 +2060,61 @@ volume is the smaller is decided on a log scale of its size (2^-20 to 2^40 cubic
   volume shaders are
   being made ...`), the world's vectors made. `volumeReserved` must be 0 (another value is ignored, said).
 
-**Moving volumes on D3D12** (`api` 1; appended 2026-12-30, with `volumeBufferState` and `volumeBufferBeforeState`
+**Moving volumes on D3D12** (`api` 1; appended 2026-12-29, with `volumeBufferState` and `volumeBufferBeforeState`
 at the struct's end). The same volumes, rules, counts and log lines as above, drawn by the same shaders after the
 D3D12 path's geometric pass and before its optical flow (so the flow takes the objects' vectors as its hints). What
 differs:
 
+- **Only with this SDK's struct.** Volumes are drawn on D3D12 only from a `SqvfrVectorsView` whose `size` reaches the
+  two state fields (1024 bytes). A mod built before them gets what it got then: its volumes ignored on D3D12 (every
+  count 0, `volumesLateCalls` -1, nothing recorded or made for them; said once: `vectors: <mod>: view V (<purpose>):
+  volumes handed in a view struct of N bytes, built before the D3D12 volumes (1024 bytes): ignored on D3D12, as
+  before (said once)`). Rebuild against this SDK to have them.
+- `context` must be a DIRECT list (the volumes are graphics work). Another type: none taken (`... volumes: the list
+  isn't a DIRECT list (type T): the volumes are graphics work: none taken`). The depth must be one sample and readable
+  (`... volumes: the depth can't be read (...)`), whatever state it rests in: from a state that writes (DEPTH_WRITE,
+  RENDER_TARGET, ...) the core makes a real transition to a shader resource and back.
 - `volumeBuffer` / `volumeBufferBefore` are `ID3D12Resource*` buffers (any heap but a readback one: a default buffer
   your own GPU copy fills, or an upload buffer), resting in `volumeBufferState` / `volumeBufferBeforeState`
-  (`D3D12_RESOURCE_STATES`; 0, or a struct cut before them: `D3D12_RESOURCE_STATE_COMMON`). The core copies their range
-  on your list (a barrier into `COPY_SOURCE` and back, none for an upload heap's or a state that already allows it), so
-  they are back in the state you handed (said once per form: `vectors: <mod>: view V (<purpose>): volumes: D3D12: the
-  matrices copied on the list from the volume buffer in state 0x<S> (<a barrier into COPY_SOURCE and back | no barrier
-  | an upload heap's: no barrier>); the frame before's in state 0x<S> (...), from byte <offset>`: check the states
-  there). Same layout, offset, stride and 1 MB cap as D3D11's. A game that hands its
-  own previous matrices every frame (`volumeBufferBefore`, or `volumeMatricesBefore`) pairs by index from the first
+  (`D3D12_RESOURCE_STATES`; 0: `D3D12_RESOURCE_STATE_COMMON`). The core copies their range on your list: a buffer in
+  COMMON by D3D12's own promotion (no barrier, also when your list promoted it to other read states before), one in a
+  state that allows copying from it, or an upload heap's, as it is; any other state by a barrier into `COPY_SOURCE` and
+  back. So they are back in the state you handed (said once per form: `vectors: <mod>: view V (<purpose>): volumes:
+  D3D12: the matrices copied on the list from the volume buffer in state 0x<S> (<a barrier into COPY_SOURCE and back |
+  no barrier | COMMON: promoted, no barrier | an upload heap's: no barrier>); the frame before's in state 0x<S> (...),
+  from byte <offset>`: check the states there). Same layout, offset, stride and 1 MB cap as D3D11's. A game that hands
+  its own previous matrices every frame (`volumeBufferBefore`, or `volumeMatricesBefore`) pairs by index from the first
   frame the shaders are ready, with no frame before of the core's.
 - Matrices as numbers are written into an upload buffer of the core's that the GPU reads directly (written once, never
-  read on the CPU); a set is written again only 8 frames after its last use.
+  read on the CPU).
 - The head box is the D3D12 path's own: about the eye in the view space, forward by `projectionForward` (its world
   pass tests the same box). `removeHead` stays off on D3D12, as for the world's vectors.
 - Cameras as numbers only (this path's world pass takes no `cameraBuffer`).
 - **Your list's state after the call**, only when volumes were drawn (no volumes: as before): its graphics root
-  signature, pipeline state, primitive topology, viewports, scissor rects, render targets and shader-visible
-  CBV/SRV/UAV heap are the core's. Set yours again after `vectors_make`, as after any recorded work of another's (the
-  D3D12 path's compute work already leaves the compute root signature and heap as its own). Said once:
-  `d3d12 vectors: <mod>: moving volumes are recorded on the caller's list: after the call its graphics root signature,
-  ... are the core's (set yours again); every resource handed is back in the state it was handed in (said once)`.
-- No fence on your list, no wait: the late counts are copied into a readback buffer and read at a later call once the
-  GPU has written all of it (`volumesLateCalls` says how old). The shaders compile on a thread of their own at the first
-  call that hands volumes (the same `the volume shaders are being made ...` line), then `d3d12 vectors: the volume
-  shaders made on this device (compiled in N ms on a thread of their own)` and the self-test's `d3d12 vectors: the
-  volume shaders' precise arithmetic holds|does not hold on this device ...`.
-- Memory, only once a call hands volumes that are taken: the prep target and an 8 KB readback per view and purpose, a
-  32-bit depth per view size, the sets' upload buffers (64 KB each, more for many matrices), the pairing textures, 512
-  KB of constants and the descriptor heaps. A view that never hands volumes makes and draws nothing more, and its
-  vectors are byte for byte as before.
+  signature, pipeline state (shared with compute), primitive topology, viewports, scissor rects, render targets and
+  shader-visible CBV/SRV/UAV heap are the core's. Set yours again after `vectors_make`, as after any recorded work of
+  another's. Said once: `d3d12 vectors: <mod>: moving volumes are recorded on the caller's list: after the call its
+  graphics root signature, ... are the core's (set yours again); every resource handed is back in the state it was
+  handed in (said once)`.
+- **No fence on your list, no wait, nothing let go early.** The core can't see when your list runs, so whatever the
+  GPU may still read (a set's buffers, the copies, the rings of constants and descriptors, a depth target or pairing
+  texture replaced when sizes change, everything at the memory guard's shed or the session's end) is let go or written
+  again only 8 core frames (xrEndFrame) after the last call that used it. A core frame counter that doesn't move keeps
+  them all: then, once the rings are full, a call is refused rather than overwrite them (`... volumes: the constants or
+  descriptor ring would be overwritten while a call that may still be running reads it (...): none taken this call`).
+  The late counts are copied into a readback buffer and read at a later call once the GPU has written all of it
+  (`volumesLateCalls` says how old; a matrix of NaNs still gives its line: the readiness marks are values the shaders
+  always write). The shaders compile on a thread of their own at the first call that hands volumes (the same `the
+  volume shaders are being made ...` line), then `d3d12 vectors: the volume shaders made on this device (compiled in N
+  ms on a thread of their own)` and the self-test's `d3d12 vectors: the volume shaders' precise arithmetic
+  holds|does not hold on this device ...`.
+- Memory, only once a call hands volumes that are taken (counted with the D3D12 vectors' own for the memory guard,
+  which sheds them too: `d3d12 vectors: the memory guard sheds: the volumes' objects retired ...`): per view and purpose
+  a 57 KB prep target, an 8 KB readback and, with cameras on the GPU, up to 16 camera copies of 16 KB; a 32-bit depth
+  per view size (4 kept); the sets (at most 64: an upload buffer of 64 KB each, more for many matrices; with matrices
+  from a GPU buffer two default buffers of at least 16 KB); the pairing textures (4 KB each, up to 8 a set); 512 KB of
+  constants; a 4095-descriptor shader-visible heap; the self-test's 4x1 target; and what is retired until let go. A view
+  that never hands volumes makes and draws nothing more, and its vectors are byte for byte as before.
 - In the tests (`vectors_volumes_d3d12_test`, both APIs on WARP, the same scenes): the four shapes, a nested wheel,
   the core's own frame before, pairing by nearest through parents and the move limit give the same object vectors on
   D3D12 as on D3D11 (within 0.001 px; see the test's lines for the measured difference).

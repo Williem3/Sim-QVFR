@@ -33,12 +33,17 @@ struct Rig12 {
     UINT64 value = 0;
     std::vector<ComPtr<ID3D12Resource>> keep;  // uploads alive until the next flush
     ComPtr<ID3D12InfoQueue> iq;                // the debug layer's messages (none without Graphics Tools)
+    bool gpuValidation = false;                // GPU-based validation on
 
     bool init() {
         ComPtr<IDXGIFactory4> factory;
         ComPtr<IDXGIAdapter> warp;
         ComPtr<ID3D12Debug> debug;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+            debug->EnableDebugLayer();
+            ComPtr<ID3D12Debug1> d1;
+            if (SUCCEEDED(debug.As(&d1))) d1->SetEnableGPUBasedValidation(TRUE), gpuValidation = true;
+        }
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
             FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
             FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
@@ -709,15 +714,16 @@ int SIM_QVFR_TEST_MAIN() {
         make_call(none, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 0, true);
         none.in.volumeCount = 0;
         const uint64_t vramBefore = simqvfr::d3d12_vectors::vram_bytes();
+        const uint64_t volumesBefore = simqvfr::d3d12_volumes::vram_bytes();  // (retired objects, not yet let go)
         const Both n = run_both(rig, r12, h, none, tex12.Get());
-        const bool noMemory = simqvfr::d3d12_volumes::vram_bytes() == 0;
+        const bool noMemory = simqvfr::d3d12_volumes::vram_bytes() <= volumesBefore;
         Call bad;
         make_call(bad, tex.Get(), t, vols, SQVFR_VECTORS_UPSCALER, 0, true);
         bad.volumes[0].size = 8;  // an element size outside 40-4096: none taken
         bad.in.volumes = bad.volumes.data();
         const Both b = run_both(rig, r12, h, bad, tex12.Get());
         check(!n.d12.empty() && b.d12 == n.d12 && b.o12.volumesTaken == 0 && b.o12.volumesSkipped == 4 && noMemory &&
-                  simqvfr::d3d12_volumes::vram_bytes() == 0,
+                  simqvfr::d3d12_volumes::vram_bytes() <= volumesBefore,
               "volumes d3d12: bad input (an element size of 8): none taken, the vectors byte for byte as without "
               "volumes, no volume memory");
         check(simqvfr::d3d12_vectors::vram_bytes() >= vramBefore,
@@ -728,15 +734,332 @@ int SIM_QVFR_TEST_MAIN() {
               "volumes d3d12: the bad input said, in D3D11's words");
     }
 
+    // Scenes 11-17 go through d3d12_volumes::apply onto a texture of ours (the world's vectors copied in).
+    const auto world_copy = [&](ID3D12Resource* depth12, const Call& base, D3D12_RESOURCE_FLAGS flags) {
+        SqvfrVectorsView in0 = base.in;
+        in0.api = 1, in0.depth = depth12, in0.view = 3, in0.purpose = SQVFR_VECTORS_UPSCALER, in0.volumeCount = 0;
+        in0.depthState = static_cast<int32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        SqvfrVectorsOut o0 = sqvfr::sized<SqvfrVectorsOut>();
+        h.vectors_make(&h, r12.list.Get(), &in0, &o0);
+        auto* world = static_cast<ID3D12Resource*>(o0.motionTexture);
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC md = world->GetDesc();
+        md.Flags = flags;
+        ComPtr<ID3D12Resource> m;
+        r12.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                            IID_PPV_ARGS(&m));
+        r12.barrier(world, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        r12.list->CopyResource(m.Get(), world);
+        r12.barrier(world, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        r12.barrier(m.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        return m;
+    };
+    int debugSeen = 0;  // the debug layer's errors of every scene but the control that makes one on purpose
+    const D3D12_RESOURCE_FLAGS rtFlags =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto as12 = [&](const Call& c, ID3D12Resource* depth12) {
+        SqvfrVectorsView in = c.in;
+        in.api = 1, in.depth = depth12;
+        in.depthState = static_cast<int32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return in;
+    };
+    const auto target = [&](ID3D12Resource* motion, unsigned long long frame) {
+        simqvfr::d3d12_volumes::Target tg;
+        tg.list = r12.list.Get();
+        tg.motion = motion;
+        tg.motionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        tg.frame = frame;
+        return tg;
+    };
+    const std::vector<TVol> fourVols = four();
+    const std::vector<float> fourDepth = render_depth(t, fourVols, 0.97, bg);
+    const ComPtr<ID3D11Texture2D> fourTex = depth_of(rig, L, fourDepth);
+    const ComPtr<ID3D12Resource> fourTex12 = r12.depth(L, fourDepth);
+    Call fourCall;
+    make_call(fourCall, fourTex.Get(), t, fourVols, SQVFR_VECTORS_UPSCALER, 1, true);
+
+    // 11. A list that isn't DIRECT (a compute list): none taken, said. Control: a direct list draws them.
+    {
+        ComPtr<ID3D12CommandAllocator> ca;
+        ComPtr<ID3D12GraphicsCommandList> cc;
+        r12.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&ca));
+        r12.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, ca.Get(), nullptr, IID_PPV_ARGS(&cc));
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Target tg = target(m.Get(), 2000);
+        tg.list = cc.Get();
+        simqvfr::d3d12_volumes::Result rc, rd;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), tg, &rc);
+        cc->Close();
+        tg.list = r12.list.Get();
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), tg, &rd);
+        r12.flush();
+        check(!rc.drawn && rc.taken == 0 &&
+                  log_has(log, "the list isn't a DIRECT list (type 2): the volumes are graphics work: none taken"),
+              "volumes d3d12: a compute list: none taken, said");
+        check(rd.drawn, "volumes d3d12: a compute list control: a direct list draws them -> FAIL as it must");
+    }
+
+    // 12. A vectors' texture that can't be a render target: none taken, said. Control: the same with the flag.
+    {
+        const ComPtr<ID3D12Resource> plain =
+            world_copy(fourTex12.Get(), fourCall, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        simqvfr::d3d12_volumes::Result ra, rb;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(plain.Get(), 2001), &ra);
+        const ComPtr<ID3D12Resource> rt = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(rt.Get(), 2002), &rb);
+        r12.flush();
+        check(!ra.drawn && log_has(log, "the vectors' texture can't take them"),
+              "volumes d3d12: a vectors' texture without ALLOW_RENDER_TARGET: none taken, said");
+        check(rb.drawn, "volumes d3d12: the vectors' texture control: with the flag they are drawn -> FAIL as it must");
+    }
+
+    // 13. The depth resting in DEPTH_WRITE (a real transition to a shader resource and back, not a read bit added):
+    // the same vectors as from a depth resting as a shader resource, and the debug layer says nothing. Control: the
+    // same depth handed as resting in PIXEL_SHADER_RESOURCE (a wrong state): the debug layer sees it.
+    {
+        debugSeen += (std::max)(0, r12.errors());  // (the scenes before)
+        D3D12_RESOURCE_DESC dd = fourTex12->GetDesc();
+        dd.Format = DXGI_FORMAT_R32_TYPELESS, dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        ComPtr<ID3D12Resource> dw;
+        r12.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                            IID_PPV_ARGS(&dw));
+        const D3D12_RESOURCE_STATES srvState =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        r12.barrier(fourTex12.Get(), srvState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        r12.list->CopyResource(dw.Get(), fourTex12.Get());
+        r12.barrier(fourTex12.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, srvState);
+        r12.barrier(dw.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        r12.flush();
+        const ComPtr<ID3D12Resource> ref = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Result r0, r1;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(ref.Get(), 2003), &r0);
+        const std::vector<float> want = r12.read(ref.Get());
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        SqvfrVectorsView in = as12(fourCall, dw.Get());
+        in.depthState = static_cast<int32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        simqvfr::d3d12_volumes::apply("a mod", in, target(m.Get(), 2004), &r1);
+        const std::vector<float> got = r12.read(m.Get());
+        const int e = r12.errors();
+        debugSeen += (std::max)(0, e);
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate depth in DEPTH_WRITE: drawn=%d, the same vectors as from a shader-resource "
+                      "depth=%d, debug layer errors=%d -> %s",
+                      r1.drawn ? 1 : 0, got == want ? 1 : 0, e,
+                      r1.drawn && !got.empty() && got == want && e == 0 ? "PASS" : "CHECK");
+        check(r1.drawn && !got.empty() && got == want && e == 0, line);
+        const ComPtr<ID3D12Resource> m2 = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        in.depthState = static_cast<int32_t>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);  // (a wrong state)
+        simqvfr::d3d12_volumes::apply("a mod", in, target(m2.Get(), 2005), &r1);
+        r12.flush();
+        const int ce = r12.errors();
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate depth in DEPTH_WRITE control (handed as PIXEL_SHADER_RESOURCE): debug layer "
+                      "errors=%d -> %s",
+                      ce, ce > 0 ? "FAIL as it must" : "PASSED (can't tell)");
+        check(ce > 0, line);
+    }
+
+    // 14. The rings with the frame counter not moving: calls on one list in one frame write the constants and
+    // descriptor rings until the next would overwrite what a call that may still be running reads: refused, said.
+    // With the caller's fence the entries come back once it passed (the frame still not moving); without one
+    // they don't (the control).
+    {
+        const auto many = [&](const simqvfr::d3d12_volumes::Target& tg, int n, int& drawn) {
+            drawn = 0;
+            for (int i = 0; i < n; ++i) {
+                simqvfr::d3d12_volumes::Result rr;
+                simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), tg, &rr);
+                drawn += rr.drawn ? 1 : 0;
+            }
+        };
+        simqvfr::vectors::session_ended();
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        int drawn = 0, after = 0;
+        many(target(m.Get(), 5000), 400, drawn);
+        r12.flush();
+        many(target(m.Get(), 5000), 1, after);
+        const bool said = log_has(log, "the constants or descriptor ring would be overwritten");
+        char line[260];
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate rings, frame not moving, no fence: %d of 400 calls drawn, refused said=%d; "
+                      "after the list ran %d drawn -> %s",
+                      drawn, said ? 1 : 0, after, drawn > 0 && drawn < 400 && said && after == 0 ? "PASS" : "CHECK");
+        check(drawn > 0 && drawn < 400 && said && after == 0, line);
+        simqvfr::vectors::session_ended();
+        const ComPtr<ID3D12Resource> m2 = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Target tg = target(m2.Get(), 6000);
+        tg.fence = r12.fence.Get(), tg.fenceValue = r12.value + 1;  // (what the next flush signals)
+        int fenced = 0, fencedAfter = 0;
+        many(tg, 400, fenced);
+        r12.flush();
+        tg.fenceValue = r12.value + 1;
+        many(tg, 1, fencedAfter);
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate rings with the caller's fence: %d of 400 calls drawn before it passed, after "
+                      "it passed %d drawn (the frame not moving) -> %s",
+                      fenced, fencedAfter, fenced < 400 && fencedAfter == 1 ? "PASS" : "CHECK");
+        check(fenced < 400 && fencedAfter == 1, line);
+        r12.flush();
+        simqvfr::vectors::session_ended();
+    }
+
+    // 15. View sizes changing within one list (six sizes, four depth targets kept): the evicted ones are retired, not
+    // let go, while the list may still run (the bytes held grow); let go once the frames are past (they shrink), and
+    // the list runs without a debug layer error. Control: one frame on, nothing is let go yet.
+    {
+        debugSeen += (std::max)(0, r12.errors());  // (the scenes before, but 13's control)
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        uint64_t b4 = 0;
+        for (int i = 0; i < 6; ++i) {
+            SqvfrVectorsView in = as12(fourCall, fourTex12.Get());
+            in.rect[2] = static_cast<int32_t>(L.w) - 10 * i, in.rect[3] = static_cast<int32_t>(L.h) - 8 * i;
+            simqvfr::d3d12_volumes::Result rr;
+            simqvfr::d3d12_volumes::apply("a mod", in, target(m.Get(), 7000), &rr);
+            if (i == 3) b4 = simqvfr::d3d12_volumes::vram_bytes();
+        }
+        const uint64_t b6 = simqvfr::d3d12_volumes::vram_bytes();
+        const bool ran = r12.flush() && r12.device->GetDeviceRemovedReason() == S_OK;
+        const int e = r12.errors();
+        debugSeen += (std::max)(0, e);
+        simqvfr::d3d12_volumes::Result rr;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(m.Get(), 7001), &rr);
+        const uint64_t oneOn = simqvfr::d3d12_volumes::vram_bytes();
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(m.Get(), 7009), &rr);
+        const uint64_t past = simqvfr::d3d12_volumes::vram_bytes();
+        r12.flush();
+        char line[300];
+        const bool pass = b6 > b4 && ran && e == 0 && past < oneOn;
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate view sizes changing in one list: bytes after 4 sizes %llu, after 6 %llu "
+                      "(evicted kept), the list ran=%d, debug errors=%d; one frame on %llu, past the frames %llu -> %s",
+                      static_cast<unsigned long long>(b4), static_cast<unsigned long long>(b6), ran ? 1 : 0, e,
+                      static_cast<unsigned long long>(oneOn), static_cast<unsigned long long>(past),
+                      pass ? "PASS" : "CHECK");
+        check(pass, line);
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate view sizes control: one frame on, nothing let go (%llu >= %llu) -> %s",
+                      static_cast<unsigned long long>(oneOn), static_cast<unsigned long long>(b6),
+                      oneOn >= b6 ? "FAIL as it must (still held)" : "PASSED (let go too early)");
+        check(oneOn >= b6, line);
+    }
+
+    // 16. A matrix of NaNs on the GPU (not seen on the CPU): the late line says it can't be used (the probe's
+    // sentinels are fields the shaders always write finite). Control: the same set without the NaN says 0.
+    {
+        const auto run16 = [&](int view, bool nan) {
+            for (int frame = 0; frame < 5; ++frame) {
+                simqvfr::vectors::frame_ended();
+                Call c = fourCall;
+                std::vector<float> nowF = matrix_bytes(c.now, 0, 64, false),
+                                   beforeF = matrix_bytes(c.before, 0, 64, false);
+                if (nan)
+                    for (int i = 0; i < 16; ++i) nowF[32 + i] = NAN;  // (volume 2's world matrix)
+                const ComPtr<ID3D12Resource> bn = r12.upload(nowF.data(), nowF.size() * 4),
+                                             bb = r12.upload(beforeF.data(), beforeF.size() * 4);
+                SqvfrVectorsView in = as12(c, fourTex12.Get());
+                in.view = view, in.purpose = SQVFR_VECTORS_FRAMEGEN;
+                in.volumes = c.volumes.data();
+                in.volumeMatrices = in.volumeMatricesBefore = nullptr;
+                in.volumeBuffer = bn.Get(), in.volumeBufferBefore = bb.Get(), in.volumeStride = 64;
+                SqvfrVectorsOut o = sqvfr::sized<SqvfrVectorsOut>();
+                h.vectors_make(&h, r12.list.Get(), &in, &o);
+                r12.keep.push_back(bn), r12.keep.push_back(bb);
+                r12.flush();
+            }
+        };
+        simqvfr::vectors::session_ended();  // (the scenes above counted frames of their own on apply's path)
+        run16(3, true);
+        run16(2, false);
+        const bool said =
+            log_line_has(log, "view 3 (frame generation): volumes (read back", "1 with a matrix that can't be used");
+        check(said, "volumes d3d12: a matrix of NaNs on the GPU: the late line says 1 can't be used");
+        const bool none =
+            log_line_has(log, "view 2 (frame generation): volumes (read back", "0 with a matrix that can't be used");
+        check(none, "volumes d3d12: the late line control: the same without the NaN says 0 -> FAIL as it must");
+    }
+
+    // 17. apply() with the head: (a) its motion taken out (headRel, headInv; the head here is the camera, so the
+    // objects' vectors less the world's); control: without them the world's motion is left in. (b) the box in the
+    // tracking space (headInv, headPos; x right, y up, z back): a volume 1 unit ahead inside a box reaching 1.5 to the
+    // front keeps the vectors handed (0, a still camera); with SQVFR_VOLUME_OVER_HEAD_BOX it takes its own motion;
+    // control: the box reaching 1.5 to the back instead (the volume ahead is outside it) gives the volume's motion.
+    {
+        M4 inv;
+        dlss::invert(t.V, inv);
+        const M4 rel = dlss::mul(inv, t.Vb);
+        const ComPtr<ID3D12Resource> m = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Target tg = target(m.Get(), 8000);
+        tg.headRel = rel.data(), tg.headInv = inv.data();
+        for (int i = 0; i < 3; ++i) tg.headPos[i] = inv[12 + i];
+        simqvfr::d3d12_volumes::Result ra;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), tg, &ra);
+        const Errors e = compare(r12.read(m.Get()), t, fourVols, fourDepth, true);
+        char also[64];
+        std::snprintf(also, sizeof(also), " pixels=%d", e.objectPixels);
+        vgate("volumes d3d12: apply() with the head's motion taken out", e.object, e.objectLargest,
+              ra.drawn && e.objectPixels > 400 && e.objectLargest > 1, also);
+        const ComPtr<ID3D12Resource> m2 = world_copy(fourTex12.Get(), fourCall, rtFlags);
+        simqvfr::d3d12_volumes::Result rb;
+        simqvfr::d3d12_volumes::apply("a mod", as12(fourCall, fourTex12.Get()), target(m2.Get(), 8001), &rb);
+        control("volumes d3d12: apply() with the head's motion taken out",
+                compare(r12.read(m2.Get()), t, fourVols, fourDepth, true).object, e.objectLargest);
+
+        TView still = t;
+        still.Vb = still.V;
+        std::vector<TVol> vols = {volume(SQVFR_VOLUME_BOX, 0, 0, 0, 0.3f, 0.2f, 0.3f,
+                                         world_of(pose(10, 0, 0, 0.1, 1.15, -1.3)),
+                                         world_of(pose(0, 0, 0, 0.2, 1.15, -1.4)))};
+        const std::vector<float> depth = render_depth(still, vols, 0.97, bg);
+        const ComPtr<ID3D11Texture2D> tex = depth_of(rig, L, depth);
+        const ComPtr<ID3D12Resource> tex12 = r12.depth(L, depth);
+        M4 sinv;
+        dlss::invert(still.V, sinv);
+        const auto boxed = [&](uint32_t flags, float front, float back, unsigned long long frame) {
+            Call c;
+            make_call(c, tex.Get(), still, vols, SQVFR_VECTORS_UPSCALER, 2, true);
+            c.volumes[0].flags = flags;
+            c.in.volumes = c.volumes.data();
+            const ComPtr<ID3D12Resource> mm = world_copy(tex12.Get(), c, rtFlags);
+            SqvfrVectorsView in = as12(c, tex12.Get());
+            in.headBoxOn = 1;
+            in.headBox[0] = in.headBox[1] = in.headBox[2] = in.headBox[3] = 3.0f;
+            in.headBox[4] = front, in.headBox[5] = back;
+            simqvfr::d3d12_volumes::Target bt = target(mm.Get(), frame);
+            bt.headInv = sinv.data();
+            for (int i = 0; i < 3; ++i) bt.headPos[i] = sinv[12 + i];
+            simqvfr::d3d12_volumes::Result rr;
+            simqvfr::d3d12_volumes::apply("a mod", in, bt, &rr);
+            return r12.read(mm.Get());
+        };
+        const std::vector<float> under = boxed(0, 1.5f, 0.2f, 8100),
+                                 over = boxed(SQVFR_VOLUME_OVER_HEAD_BOX, 1.5f, 0.2f, 8101),
+                                 behind = boxed(0, 0.2f, 1.5f, 8102);
+        const Errors eo = compare(over, still, vols, depth);
+        std::snprintf(also, sizeof(also), " pixels=%d", eo.objectPixels);
+        vgate("volumes d3d12: apply(), the tracking-space head box: over it (SQVFR_VOLUME_OVER_HEAD_BOX)", eo.object,
+              eo.objectLargest, eo.objectPixels > 100 && eo.objectLargest > 1, also);
+        const std::vector<TVol> noVols;
+        vgate("volumes d3d12: apply(), the tracking-space head box wins (the vectors handed kept)",
+              compare(under, still, noVols, depth).all, 0.0, !under.empty());
+        control("volumes d3d12: apply(), the tracking-space head box reaching to the back",
+                compare(behind, still, noVols, depth).all, eo.objectLargest);
+    }
+
     // The D3D12 debug layer over every scene above (the states handed, our barriers, the bindings).
     {
-        const int e = r12.errors();
+        const int last = r12.errors();
+        const int e = last < 0 ? -1 : debugSeen + last;
         char line[200];
-        std::snprintf(line, sizeof(line), "volumes d3d12 gate debug layer: errors=%d over every scene -> %s", e,
-                      e == 0  ? "PASS"
-                      : e < 0 ? "PASS (no debug layer on this PC: nothing seen)"
+        std::snprintf(line, sizeof(line),
+                      "volumes d3d12 gate debug layer: errors=%d over every scene (but 13's control) -> %s", e,
+                      e == 0  ? (r12.gpuValidation ? "PASS (GPU-based validation on)" : "PASS")
+                      : e < 0 ? "CHECK (no debug layer on this PC: nothing seen)"
                               : "CHECK");
-        check(e <= 0, line);
+        check(e == 0, line);
     }
     // The D3D11 output over every scene above, bit for bit as before the D3D12 volumes.
     {

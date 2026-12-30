@@ -1,8 +1,7 @@
-// mod_api_test: the moving volumes on D3D12 (api 1) as a mod built before SqvfrVectorsView's D3D12 buffer states
-// (volumeBufferState, volumeBufferBeforeState; appended 2026-12-30) meets them: a struct cut at their offset (1016)
-// with garbage past its size reads them as 0 (D3D12_RESOURCE_STATE_COMMON) and makes the same vectors, byte for byte,
-// as the whole struct with them 0, and the core's line says it copied from COMMON. Control: the same values within the
-// whole size are read (the line names them).
+// mod_api_test: the moving volumes on D3D12 (api 1) as a mod built before them meets them. Volumes on D3D12 came with
+// SqvfrVectorsView's D3D12 buffer states (volumeBufferState, volumeBufferBeforeState; appended 2026-12-29): a struct cut
+// at their offset (1016 bytes) gets what it got before, its volumes ignored (the vectors byte for byte as without them,
+// every count as then, nothing made). Control: this SDK's struct (1024 bytes) draws them.
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -149,12 +148,14 @@ void host_vectors_volumes_d3d12_older_mod() {
     in.volumeStride = 64;
 
     // The vectors' bytes after one call (their list run); empty when the list couldn't be closed.
+    SqvfrVectorsOut lastOut = sqvfr::sized<SqvfrVectorsOut>();
     const auto call = [&](const SqvfrVectorsView& v, int32_t& taken, int32_t& drawnX) {
         SqvfrVectorsOut out = sqvfr::sized<SqvfrVectorsOut>();
         std::vector<unsigned char> bytes;
         taken = -1;
         if (h.vectors_make(&h, g.list.Get(), &v, &out) != 1) return g.run(), bytes;
         taken = out.volumesTaken;
+        lastOut = out;
         auto* m = static_cast<ID3D12Resource*>(out.motionTexture);
         ComPtr<ID3D12Resource> rb = g.buffer(256 * H, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         g.barrier(m, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -175,44 +176,48 @@ void host_vectors_volumes_d3d12_older_mod() {
         drawnX = hx;
         return bytes;
     };
-    int32_t takenWhole = 0, takenCut = 0, takenNone = 0, cx = 0, cxNone = 0;
-    // The cut struct first: the line naming the states it took is its own.
-    SqvfrVectorsView cut = in;
-    cut.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, volumeBufferState));
-    cut.volumeBufferState = cut.volumeBufferBeforeState =
-        static_cast<int32_t>(D3D12_RESOURCE_STATE_GENERIC_READ);  // (past its size: never read)
-    const std::vector<unsigned char> older = call(cut, takenCut, cx);
     const auto logged = [](const char* text) {
         std::ifstream f(simqvfr::log_file(), std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(f), {}).find(text) != std::string::npos;
     };
-    const bool cutSaid = logged(
-        "D3D12: the matrices copied on the list from the volume buffer in state 0x0 (a barrier "
-        "into COPY_SOURCE and back); the frame before's in state 0x0");
-    const std::vector<unsigned char> whole = call(in, takenWhole, cx);
+    int32_t takenWhole = 0, takenCut = 0, takenNone = 0, cx = 0;
+    simqvfr::vectors::session_ended();
     SqvfrVectorsView noVolumes = in;
     noVolumes.volumeCount = 0;
-    const std::vector<unsigned char> none = call(noVolumes, takenNone, cxNone);
+    const std::vector<unsigned char> none = call(noVolumes, takenNone, cx);
+    const SqvfrVectorsOut noneOut = lastOut;
+    // A mod built before the D3D12 volumes (its struct ends at 1016 bytes, garbage past it): its volumes are ignored
+    // on D3D12 as they were then: the same vectors as without them, every count as before, nothing made.
+    SqvfrVectorsView cut = in;
+    cut.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, volumeBufferState));
+    cut.volumeBufferState = cut.volumeBufferBeforeState = 0x7fffffff;  // (past its size: never read)
+    const std::vector<unsigned char> older = call(cut, takenCut, cx);
+    const SqvfrVectorsOut cutOut = lastOut;
+    const bool nothingMade = simqvfr::d3d12_volumes::vram_bytes() == 0;
+    const bool said = logged("built before the D3D12 volumes (1024 bytes): ignored on D3D12, as before");
+    const bool asBefore = !older.empty() && older == none && cutOut.volumesTaken == 0 && cutOut.volumesSkipped == 0 &&
+                          cutOut.volumesWithBefore == 0 && cutOut.volumesPaired == 0 && cutOut.volumesLateCalls == -1 &&
+                          noneOut.volumesLateCalls == -1 && nothingMade;
     std::printf(
-        "mod_api gate d3d12 volumes older mod: cut at %u bytes taken=%d, whole taken=%d, the same bytes=%d, "
-        "not the world's alone=%d -> %s\n",
-        cut.size, takenCut, takenWhole, older == whole ? 1 : 0, whole != none ? 1 : 0,
-        older == whole && takenCut == 1 && whole != none ? "PASS" : "CHECK");
-    check(cut.size == 1016 && !whole.empty() && older == whole && takenWhole == 1 && takenCut == 1 && whole != none,
-          "vectors_make d3d12 volumes: a view struct cut before the D3D12 buffer states (1016 bytes, garbage past it) "
-          "takes them as COMMON: its volume's vectors byte for byte as the whole struct's with them 0 (and not the "
-          "world's alone)");
-    // The states the core took, from its line: COMMON for the cut struct. Control: the same fields within the whole
-    // size are read (its line names them).
-    check(cutSaid, "vectors_make d3d12 volumes: the cut struct's buffers copied from COMMON, said at its call");
-    SqvfrVectorsView bad = in;
-    bad.volumeBufferState = bad.volumeBufferBeforeState = static_cast<int32_t>(D3D12_RESOURCE_STATE_GENERIC_READ);
-    int32_t takenBad = 0, cxBad = 0;
-    call(bad, takenBad, cxBad);
-    const bool read = logged("volume buffer in state 0xac3 (no barrier)");
-    check(read, read ? "vectors_make d3d12 volumes control: the same fields within the whole size are read "
-                       "(GENERIC_READ said) -> FAIL as it must"
-                     : "vectors_make d3d12 volumes control: the fields within the whole size not read -> PASSED "
-                       "(can't tell)");
+        "mod_api gate d3d12 volumes older mod: cut at %u bytes: the vectors as without volumes=%d, taken=%d skipped=%d "
+        "late=%d, volume objects made=%d, said=%d -> %s\n",
+        cut.size, older == none ? 1 : 0, cutOut.volumesTaken, cutOut.volumesSkipped, cutOut.volumesLateCalls,
+        nothingMade ? 0 : 1, said ? 1 : 0, asBefore && said ? "PASS" : "CHECK");
+    check(
+        cut.size == 1016 && asBefore && said,
+        "vectors_make d3d12 volumes: a view struct cut before the D3D12 volumes (1016 bytes) gets what it got before: "
+        "its volumes ignored, the vectors byte for byte as without them, the counts 0 and late -1, nothing made");
+    // Control: the struct of this SDK (1024 bytes) draws them.
+    const std::vector<unsigned char> whole = call(in, takenWhole, cx);
+    const bool drawn = !whole.empty() && whole != none && takenWhole == 1;
+    std::printf(
+        "mod_api gate d3d12 volumes older mod control: the whole struct (1024 bytes) taken=%d, its vectors "
+        "differ=%d -> %s\n",
+        takenWhole, whole != none ? 1 : 0, drawn ? "FAIL as it must (drawn)" : "PASSED (can't tell)");
+    check(drawn, "vectors_make d3d12 volumes control: the whole struct's volumes drawn");
+    // Its buffers' states read: COMMON (0) said as promoted, no barrier.
+    check(logged("D3D12: the matrices copied on the list from the volume buffer in state 0x0 (COMMON: promoted, no "
+                 "barrier); the frame before's in state 0x0"),
+          "vectors_make d3d12 volumes: the buffers in COMMON copied by promotion, said");
     simqvfr::vectors::session_ended();
 }

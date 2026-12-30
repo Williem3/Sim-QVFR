@@ -1444,7 +1444,7 @@ typedef struct SqvfrVectorsView {
      *  - `volumeMatrices`: 16 doubles per matrix, this frame's; `volumeMatricesBefore` the frame before's, by the same
      *    index (null: the core's own copy, below). With `volumeMatrices` set the buffers aren't read.
      *  - `volumeBuffer`: an ID3D11Buffer* (not structured; with `api` 1 an ID3D12Resource* buffer resting in
-     *    `volumeBufferState`, appended 2026-12-30) holding this frame's matrices as 4x4 floats, matrix i at
+     *    `volumeBufferState`, appended 2026-12-29) holding this frame's matrices as 4x4 floats, matrix i at
      *    byte volumeOffset + i x volumeStride (multiples of 16; the stride at least 64), `volumeLayout`
      *    SQVFR_VECTORS_CAMERA_COLUMN_MAJOR when stored transposed (other bits: the buffer refused). The core copies
      *    that range on the GPU (at most 1 MB: copy just the matrices into a compact buffer of your own when the
@@ -1490,7 +1490,7 @@ typedef struct SqvfrVectorsView {
     float flowThresholdPx;
     float flowNearM;
     float flowFarM;
-    /* Appended to ABI 1 (2026-12-30): the D3D12 states (D3D12_RESOURCE_STATES, `api` = 1) of `volumeBuffer` and
+    /* Appended to ABI 1 (2026-12-29): the D3D12 states (D3D12_RESOURCE_STATES, `api` = 1) of `volumeBuffer` and
      * `volumeBufferBefore` (each an ID3D12Resource* buffer there), which the core copies from on the call's list and
      * leaves in the state handed. 0 (or a size that doesn't reach them): D3D12_RESOURCE_STATE_COMMON. Ignored by
      * D3D11. */
