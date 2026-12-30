@@ -681,6 +681,30 @@ struct Run {
         game.run(6);
     }
 
+    // The headset's refresh lowered while the game runs (50 Hz to 33 Hz, as 120 to 80 Hz): after the change has lasted,
+    // the game at half the new refresh again (pace.h keeps the shortest period it saw: it would count each refresh as
+    // two, the game at the full refresh, nothing generated).
+    double game_refreshes_a_frame(int frames, int64_t period) {
+        const size_t start = game.starts.size();
+        game.run(frames);
+        return (double)(game.starts.back() - game.starts[start]) / (double)(game.starts.size() - 1 - start) /
+               (double)period;
+    }
+    void refresh_lowered() {
+        printf(" the headset's refresh lowered while the game runs\n");
+        game.run(20);
+        const int64_t lower = kFakePeriod * 3 / 2;
+        rt.frames.set_period(lower);
+        game.run(90);  // (over 2 s at the new refresh)
+        const double a = game_refreshes_a_frame(40, lower);
+        check(clean() && a > 1.8 && a < 2.2,
+              "50 to 33 Hz: the game at half the new refresh again, " + std::to_string(a).substr(0, 4) +
+                  " refreshes a frame (the refresh change line " +
+                  std::to_string(in_log("framegen paced: the headset's refresh changed")) + ")");
+        rt.frames.set_period(kFakePeriod);
+        game.run(30);
+    }
+
     void errors() {
         printf(" errors\n");
         {
@@ -778,6 +802,7 @@ int SIM_QVFR_TEST_MAIN() {
     run.next_session(true, true);
     run.next_session(false, false);
     run.inputs();
+    run.refresh_lowered();
     run.errors();
     mod->release();
     gameContext->ClearState();
