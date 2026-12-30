@@ -26,7 +26,7 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
-
+extern SRWLOCK liveBufLock;  // (live_consts.cpp: the game's buffers as made, live eyes on)
 std::atomic<bool> volOn{false};
 std::atomic<uint32_t> objVolArmed{0};
 

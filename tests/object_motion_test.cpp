@@ -24,21 +24,13 @@
 #include "engine/multiview/object_volumes.h"
 #include "engine/multiview/object_volumes_tests.h"
 #include "engine/multiview/msaa_vectors_shader.h"
+#include "log.h"
 #include "test_util.h"
 
 namespace mv = simqvfr::mv12;
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-// (TEMPORARY, the exit crash's controls: every heap of the process walked and validated at a step)
-void heaps_checked(const char* step) {
-    HANDLE heaps[64];
-    const DWORD n = GetProcessHeaps(64, heaps);
-    int bad = 0;
-    for (DWORD i = 0; i < n && i < 64; ++i) bad += HeapValidate(heaps[i], 0, nullptr) ? 0 : 1;
-    std::printf("object motion heaps at %s: %lu heap(s), %d NOT valid\n", step, static_cast<unsigned long>(n), bad);
-}
 
 void gate(const char* name, bool ok, const std::string& values) {
     char what[700];
@@ -278,11 +270,13 @@ double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     return us;
 }
 
+void volumes(Gpu& g, int& f);
+
 void recorder() {
     mv::Options o;
     o.eyeW = o.eyeH = 64;
     o.stages = mv::kStagePost;
-    o.liveEyes = !GetEnvironmentVariableW(L"OBJ_TEST_NO_LIVE", nullptr, 0);  // (the game's buffers followed)
+    o.liveEyes = true;  // (the game's buffers followed: the recorder finds the blocks' upload buffer)
     if (!mv::early(o)) return check(false, "object motion: the service's hooks on");
     Gpu g;
     if (!make(g)) return check(false, "object motion: WARP, the session, the pipeline, the buffers");
@@ -293,8 +287,6 @@ void recorder() {
     // The per-draw CPU time: the key off, then on between pairs (one load), then on a sampled frame.
     double off = 0, on = 0, armed = 0;
     for (int f = 1; f <= 4; ++f) off += frame(g, f, kN, kMoving);
-    heaps_checked("4 frames, the key off");
-    if (GetEnvironmentVariableW(L"OBJ_TEST_NO_KEY", nullptr, 0)) return;  // (TEMPORARY: the exit crash without the key)
     mv::set_object_motion_log(true);
     int f = 5;
     mv::ObjectMotionTestResult r{};
@@ -331,11 +323,7 @@ void recorder() {
                 "before's " +
                 std::to_string(late.movingPrevIsBefore));
     mv::set_object_motion_log(false);
-    heaps_checked("the pairs read, the key off again");
-    if (!GetEnvironmentVariableW(L"OBJ_TEST_NO_VOLUMES", nullptr, 0)) {
-        volumes(g, f);
-        heaps_checked("the volumes run");
-    }
+    volumes(g, f);
     const double perOff = off / 4 / kN, perArmed = armedFrames ? armed / armedFrames / kN : 0,
                  perOn = plainFrames ? on / plainFrames / kN : 0;
     std::printf(
@@ -533,11 +521,9 @@ void volumes(Gpu& g, int& f) {
 
 int SIM_QVFR_TEST_MAIN() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (a crash keeps every line printed before it)
-    heaps_checked("start");
     logic();
     volume_rules();
-    heaps_checked("after the rules");
     recorder();
-    heaps_checked("the recorder's objects let go");
+    simqvfr::log_process_ending();  // (as the layer's DllMain marks it: the service's globals then go quietly)
     return test_result();
 }
