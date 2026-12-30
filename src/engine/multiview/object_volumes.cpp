@@ -105,6 +105,9 @@ struct Vol {
     std::unordered_map<uint64_t, ObjMesh> meshes;
     std::vector<ObjDraw> lastDraws;  // the last frame read back (the next one's checks against it)
     std::vector<uint64_t> lastMesh;
+    // (take_back's working vectors, kept between read-backs: their room made once, none a read-back)
+    std::vector<ObjDraw> nextDraws, movingNow, movingBefore;
+    std::vector<uint64_t> nextMesh;
     uint32_t lastStamp = 0;
     float lastCamera[3] = {};
     bool proven = false, columns = false, currentOk = false, currentSaid = false, spaceOk = false;
@@ -353,17 +356,19 @@ void take_back(VolBack& b) {
     void* p = nullptr;
     const D3D12_RANGE all{0, static_cast<SIZE_T>(kVolBlocksBytes + kVolRowsMost)};
     if (!b.rb || FAILED(b.rb->Map(0, &all, &p))) return;
-    std::vector<ObjDraw> draws;
-    std::vector<uint64_t> mesh;
+    std::vector<ObjDraw>& draws = vol.nextDraws;  // (swapped into lastDraws at the end)
+    std::vector<uint64_t>& mesh = vol.nextMesh;
+    draws.clear(), mesh.clear();
+    draws.reserve(b.slots), mesh.reserve(b.slots);
     for (uint32_t i = 0; i < b.slots; ++i) {
         if (i < b.ok.size() && !b.ok[i]) continue;
-        ObjDraw d;
+        ObjDraw& d = draws.emplace_back();
         std::memcpy(d.f, static_cast<const uint8_t*>(p) + static_cast<size_t>(i) * kObjSlotBytes, kObjBlockBytes);
         bool any = false;
         for (float v : d.f) any = any || v != 0;
         d.landed = any;
         d.indices = static_cast<uint32_t>(b.mesh[i]), d.instances = 2, d.vs = b.mesh[i], d.ps = 0;
-        draws.push_back(d), mesh.push_back(b.mesh[i]);
+        mesh.push_back(b.mesh[i]);
     }
     for (int e = 0; e < 2 && b.offsetRow >= 0 && b.offsetRow < 32 && b.offsetComp >= 0 && b.offsetComp < 3; ++e) {
         const float* slot = reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kVolBlocksBytes +
@@ -422,15 +427,16 @@ void take_back(VolBack& b) {
     // every read-back, the static draws' space on every 30th)
     const bool prove = !vol.proven || vol.counts.readBacks % 30 == 0;
     if (!why && consecutive) {
-        std::vector<ObjDraw> movingNow, movingBefore;
+        std::vector<ObjDraw>&movingNow = vol.movingNow, &movingBefore = vol.movingBefore;
+        movingNow.clear(), movingBefore.clear();
         uint32_t landed = 0;
         for (const ObjDraw& d : draws)
             if (d.landed) {
                 ++landed;
-                if (obj_moving(obj_block(d.f))) movingNow.push_back(d);
+                if (obj_moving_at(d.f)) movingNow.push_back(d);
             }
         for (const ObjDraw& d : vol.lastDraws)
-            if (d.landed && obj_moving(obj_block(d.f))) movingBefore.push_back(d);
+            if (d.landed && obj_moving_at(d.f)) movingBefore.push_back(d);
         ObjSpaceKind kind{vol.relative ? 2 : 1, ""};
         if (prove || !vol.spaceOk) {
             kind = obj_space_kind(obj_space(vol.lastDraws, draws), camMoved, landed,
@@ -476,7 +482,7 @@ void take_back(VolBack& b) {
         }
     }
     if (vol.meshes.size() > 8192) vol.meshes.clear();  // (a bound: a long session's meshes learnt again)
-    vol.lastDraws = std::move(draws), vol.lastMesh = std::move(mesh);
+    vol.lastDraws.swap(draws), vol.lastMesh.swap(mesh);  // (the old ones' room kept for the next read-back)
     vol.lastStamp = b.stamp;
     std::memcpy(vol.lastCamera, vol.camera, sizeof(vol.camera));
     if (vol.waitCut) {

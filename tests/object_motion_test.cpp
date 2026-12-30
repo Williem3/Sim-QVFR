@@ -932,6 +932,188 @@ void synthetic_readback(int cars, int parts, int statics, int f, bool oneModel, 
     }
 }
 
+// obj_prev_verdict and obj_space as they were before their keys were made from the blocks' words and kept sorted
+// (the references the same results are checked against), and the moving test before obj_moving_at.
+mv::ObjPrevVerdict obj_prev_verdict_before(const std::vector<mv::ObjDraw>& a, const std::vector<mv::ObjDraw>& b,
+                                           const float* offset = nullptr) {
+    mv::ObjPrevVerdict v;
+    std::unordered_map<uint64_t, int> inA, countA, countB;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].landed) {
+            const uint64_t k = mv::obj_key(a[i], mv::obj_block(a[i].f));
+            inA[k] = static_cast<int>(i), ++countA[k];
+        }
+    for (const mv::ObjDraw& d : b)
+        if (d.landed) ++countB[mv::obj_key(d, mv::obj_block(d.f))];
+    for (const mv::ObjDraw& d : b) {
+        if (!d.landed) continue;
+        const mv::ObjBlock nb = mv::obj_block(d.f);
+        const uint64_t k = mv::obj_key(d, nb);
+        const auto it = inA.find(k);
+        if (it == inA.end()) continue;
+        if (countA[k] != 1 || countB[k] != 1) {
+            ++v.ambiguous;
+            continue;
+        }
+        ++v.matched;
+        const mv::ObjBlock ab = mv::obj_block(a[it->second].f);
+        bool allZero = true;
+        for (int i = 16; i < 32; ++i) allZero = allZero && d.f[i] == 0;
+        mv::ObjMatrix prev = nb.prev;
+        if (offset)
+            for (int c = 0; c < 3; ++c) prev.m[3][c] += offset[c];
+        const bool before = mv::obj_matrix_close(prev, ab.world, 1e-4f, offset ? 0.01f : 1e-4f);
+        const bool own = mv::obj_matrix_diff(nb.prev, nb.world) < 1e-6f;
+        const bool moved = mv::obj_matrix_diff(nb.world, ab.world) > 1e-5f;
+        if (allZero) ++v.zero;
+        if (before) ++v.prevIsBefore;
+        if (own && moved) ++v.prevIsOwn;
+        if (!before && !(own && !moved) && !allZero) ++v.neither;
+        if (moved) ++v.movingMatched, v.movingPrevIsBefore += before ? 1 : 0;
+    }
+    return v;
+}
+mv::ObjSpace obj_space_before(const std::vector<mv::ObjDraw>& a, const std::vector<mv::ObjDraw>& b) {
+    mv::ObjSpace s;
+    std::unordered_map<uint64_t, int> inA, countA;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].landed) {
+            const uint64_t k = mv::obj_key(a[i], mv::obj_block(a[i].f));
+            inA[k] = static_cast<int>(i), ++countA[k];
+        }
+    std::vector<float> lengths, dx, dy, dz;
+    for (const mv::ObjDraw& d : b) {
+        if (!d.landed) continue;
+        const mv::ObjBlock nb = mv::obj_block(d.f);
+        const auto it = inA.find(mv::obj_key(d, nb));
+        if (it == inA.end() || countA[it->first] != 1 || mv::obj_moving(nb)) continue;
+        const mv::ObjBlock ab = mv::obj_block(a[it->second].f);
+        if (mv::obj_moving(ab)) continue;
+        ++s.statics;
+        lengths.push_back(std::sqrt(nb.world.m[3][0] * nb.world.m[3][0] + nb.world.m[3][1] * nb.world.m[3][1] +
+                                    nb.world.m[3][2] * nb.world.m[3][2]));
+        if (mv::obj_matrix_diff(nb.world, ab.world) < 1e-6f) {
+            ++s.same;
+        } else {
+            ++s.shifted;
+            dx.push_back(nb.world.m[3][0] - ab.world.m[3][0]), dy.push_back(nb.world.m[3][1] - ab.world.m[3][1]);
+            dz.push_back(nb.world.m[3][2] - ab.world.m[3][2]);
+        }
+    }
+    const auto median = [](std::vector<float>& v) {
+        if (v.empty()) return 0.0f;
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    s.medianTranslation = median(lengths);
+    s.shift[0] = median(dx), s.shift[1] = median(dy), s.shift[2] = median(dz);
+    return s;
+}
+bool same_space(const mv::ObjSpace& a, const mv::ObjSpace& b) {
+    return a.statics == b.statics && a.same == b.same && a.shifted == b.shifted &&
+           std::memcmp(a.shift, b.shift, sizeof(a.shift)) == 0 &&
+           std::memcmp(&a.medianTranslation, &b.medianTranslation, sizeof(float)) == 0;
+}
+bool same_verdict(const mv::ObjPrevVerdict& a, const mv::ObjPrevVerdict& b) {
+    return a.matched == b.matched && a.ambiguous == b.ambiguous && a.prevIsBefore == b.prevIsBefore &&
+           a.prevIsOwn == b.prevIsOwn && a.movingMatched == b.movingMatched &&
+           a.movingPrevIsBefore == b.movingPrevIsBefore && a.neither == b.neither && a.zero == b.zero;
+}
+
+// The read-back's checks made cheaper (obj_key_of, obj_moving_at, obj_space and obj_prev_verdict by sorted keys) give
+// what they gave before on a race's read-backs: 40 cars of 12 parts and 1500 static draws, some repeated (keys seen
+// twice), some not landed, some stored as columns, a NaN and -0 among the words, worlds about the camera; with offline
+// timings (a read-back's moving filter, space and prevWorld checks, before and now).
+void same_results() {
+    std::vector<std::pair<std::vector<mv::ObjDraw>, std::vector<mv::ObjDraw>>> pairs;
+    for (int f = 3; f < 7; ++f) {
+        std::vector<mv::ObjDraw> a, b;
+        std::vector<uint64_t> ma, mb;
+        synthetic_readback(40, 12, 1500, f, f % 2 == 0, a, ma);
+        synthetic_readback(40, 12, 1500, f + 1, f % 2 == 0, b, mb);
+        for (size_t i = 0; i < b.size(); i += 97) b.push_back(b[i]);  // (repeats: ambiguous keys)
+        for (size_t i = 5; i < a.size(); i += 131) a.push_back(a[i]);
+        for (size_t i = 3; i < b.size(); i += 61) b[i].landed = false;
+        for (size_t i = 7; i < b.size(); i += 89)  // (stored as columns: the world and prevWorld transposed)
+            for (int m = 0; m < 2; ++m)
+                for (int r = 0; r < 4; ++r)
+                    for (int c = r + 1; c < 4; ++c) std::swap(b[i].f[m * 16 + r * 4 + c], b[i].f[m * 16 + c * 4 + r]);
+        // (static draws, past the cars' 480: a NaN in world and prevWorld alike, -0 against 0, a NaN in the bounds)
+        b[487].f[5] = std::nanf(""), b[487].f[21] = b[487].f[5];
+        b[489].f[1] = -0.0f, b[489].f[17] = 0.0f;
+        b[491].f[40] = std::nanf(""), b[17].f[41] = std::nanf("");
+        if (f == 5)  // (worlds about the camera: every static draw shifted by the camera's step)
+            for (mv::ObjDraw& d : b) d.f[12] -= 0.7f, d.f[16 + 12] -= 0.7f, d.f[14] += 0.2f, d.f[16 + 14] += 0.2f;
+        pairs.push_back({a, b});
+    }
+    int keys = 0, keysWrong = 0, movingWrong = 0, spaceWrong = 0, verdictWrong = 0;
+    for (const auto& [a, b] : pairs) {
+        for (const mv::ObjDraw& d : b) {
+            ++keys;
+            keysWrong += mv::obj_key_of(d) != mv::obj_key(d, mv::obj_block(d.f)) ? 1 : 0;
+            movingWrong += mv::obj_moving_at(d.f) != mv::obj_moving(mv::obj_block(d.f)) ? 1 : 0;
+        }
+        spaceWrong += same_space(mv::obj_space(a, b), obj_space_before(a, b)) ? 0 : 1;
+        const float step[3] = {-0.7f, 0, 0.2f};
+        verdictWrong += same_verdict(mv::obj_prev_verdict(a, b), obj_prev_verdict_before(a, b)) ? 0 : 1;
+        verdictWrong += same_verdict(mv::obj_prev_verdict(a, b, step), obj_prev_verdict_before(a, b, step)) ? 0 : 1;
+    }
+    const mv::ObjSpace s0 = mv::obj_space(pairs[0].first, pairs[0].second);
+    const mv::ObjPrevVerdict v0 = mv::obj_prev_verdict(pairs[0].first, pairs[0].second);
+    const bool ok = keysWrong == 0 && movingWrong == 0 && spaceWrong == 0 && verdictWrong == 0 && s0.statics > 1000 &&
+                    v0.ambiguous > 0 && v0.movingMatched > 100;
+    gate("same_results", ok,
+         std::to_string(keys) + " draws: keys wrong " + std::to_string(keysWrong) + ", moving wrong " +
+             std::to_string(movingWrong) + "; " + std::to_string(pairs.size()) + " read-back pairs: space wrong " +
+             std::to_string(spaceWrong) + ", prevWorld verdicts wrong " + std::to_string(verdictWrong) + " (statics " +
+             std::to_string(s0.statics) + ", ambiguous " + std::to_string(v0.ambiguous) + ", moving matched " +
+             std::to_string(v0.movingMatched) + ")");
+    // Control: one static draw moved in the later read-back is seen by both ways alike (the comparison isn't blind).
+    std::vector<mv::ObjDraw> moved = pairs[0].second;
+    for (mv::ObjDraw& d : moved)
+        if (d.landed && !mv::obj_moving_at(d.f)) {
+            d.f[12] += 3.0f, d.f[16 + 12] += 3.0f;
+            break;
+        }
+    control("same_results",
+            !same_space(mv::obj_space(pairs[0].first, moved), obj_space_before(pairs[0].first, pairs[0].second)) &&
+                same_space(mv::obj_space(pairs[0].first, moved), obj_space_before(pairs[0].first, moved)),
+            "one static draw moved 3 m: the space differs from the unmoved one's, and matches the reference's");
+    // (offline timing, the medians of 15 runs)
+    const auto median_us = [](auto&& fn) {
+        std::vector<double> t;
+        for (int r = 0; r < 15; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            t.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(t.begin(), t.end());
+        return t[t.size() / 2];
+    };
+    const auto& [a, b] = pairs[0];
+    volatile uint32_t sink = 0;
+    const double filterBefore = median_us([&] {
+        for (const mv::ObjDraw& d : b) sink = sink + (d.landed && mv::obj_moving(mv::obj_block(d.f)) ? 1u : 0u);
+    });
+    const double filterNow = median_us([&] {
+        for (const mv::ObjDraw& d : b) sink = sink + (d.landed && mv::obj_moving_at(d.f) ? 1u : 0u);
+    });
+    const double spaceBefore = median_us([&] { sink = sink + obj_space_before(a, b).statics; });
+    const double spaceNow = median_us([&] { sink = sink + mv::obj_space(a, b).statics; });
+    std::vector<mv::ObjDraw> ma, mb;
+    for (const mv::ObjDraw& d : a)
+        if (d.landed && mv::obj_moving_at(d.f)) ma.push_back(d);
+    for (const mv::ObjDraw& d : b)
+        if (d.landed && mv::obj_moving_at(d.f)) mb.push_back(d);
+    const double prevBefore = median_us([&] { sink = sink + obj_prev_verdict_before(ma, mb).matched; });
+    const double prevNow = median_us([&] { sink = sink + mv::obj_prev_verdict(ma, mb).matched; });
+    std::printf(
+        "     read-back checks offline timing (%zu draws, %zu moving): moving filter %.0f us before, %.0f us now; "
+        "space %.0f us before, %.0f us now; prevWorld %.0f us before, %.0f us now\n",
+        b.size(), mb.size(), filterBefore, filterNow, spaceBefore, spaceNow, prevBefore, prevNow);
+    std::fflush(stdout);
+}
+
 void review_rules() {
     // 1. A read-back of 1000 draws (40 cars of 12 matrix groups: 480; 520 static): the groups by their world's bits,
     // each draw's group kept. Measured on this PC; control: today's way (obj_groups, each draw against every group
@@ -2080,6 +2262,7 @@ void volumes(Gpu& g, int& f) {
 int SIM_QVFR_TEST_MAIN() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (a crash keeps every line printed before it)
     logic();
+    same_results();
     volume_rules();
     recorder();
     // (the process's end marked, as the layer's DllMain marks it in a game: unmarked, the service's constants buffer

@@ -95,6 +95,13 @@ inline float obj_matrix_diff(const ObjMatrix& a, const ObjMatrix& b) {
 inline bool obj_moving(const ObjBlock& b) {
     return obj_matrix_diff(b.world, b.prev) > 1e-5f;
 }
+// obj_moving(obj_block(f)) from the two matrices alone (no bounds, scale or fields made): the same answer. A world
+// equal to prevWorld bit for bit differs by nothing.
+inline bool obj_moving_at(const float* f) {
+    if (std::memcmp(f, f + 16, 64) == 0) return false;
+    const bool rows = obj_orientation(f) != 2;
+    return obj_matrix_diff(obj_matrix(f, rows), obj_matrix(f + 16, rows)) > 1e-5f;
+}
 inline float obj_moved(const ObjMatrix& a, const ObjMatrix& b) {  // translation between them
     const float d[3] = {a.m[3][0] - b.m[3][0], a.m[3][1] - b.m[3][1], a.m[3][2] - b.m[3][2]};
     return std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -151,6 +158,34 @@ inline uint64_t obj_key(const ObjDraw& d, const ObjBlock& b) {
     }
     return h;
 }
+// obj_key(d, obj_block(d.f)) from the block's words as stored (no block made): the same key.
+inline uint64_t obj_key_of(const ObjDraw& d) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    const auto word = [&](int at) {
+        uint32_t u;
+        std::memcpy(&u, d.f + at, 4);
+        return u;
+    };
+    mix(word(32)), mix(word(33)), mix(word(34)), mix(d.indices), mix(d.vs), mix(d.ps);
+    for (int k = 0; k < 3; ++k) mix(word(40 + k)), mix(word(44 + k));
+    return h;
+}
+// A frame's landed draws by key, sorted (key, index): a key's draws are one run (obj_space, obj_prev_verdict).
+inline void obj_keys_sorted(const std::vector<ObjDraw>& a, std::vector<std::pair<uint64_t, uint32_t>>& out) {
+    out.clear();
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].landed) out.push_back({obj_key_of(a[i]), static_cast<uint32_t>(i)});
+    std::sort(out.begin(), out.end());
+}
+// The run of `key` in sorted keys: its first entry and its length (0: not there).
+inline size_t obj_key_run(const std::vector<std::pair<uint64_t, uint32_t>>& keys, uint64_t key,
+                          const std::pair<uint64_t, uint32_t>*& first) {
+    const auto lo = std::lower_bound(keys.begin(), keys.end(), std::pair<uint64_t, uint32_t>{key, 0});
+    const auto hi = std::upper_bound(lo, keys.end(), std::pair<uint64_t, uint32_t>{key, UINT32_MAX});
+    first = lo != hi ? &*lo : nullptr;
+    return static_cast<size_t>(hi - lo);
+}
 
 // Two consecutive frames: does prevWorld hold the frame before's world?
 struct ObjPrevVerdict {
@@ -172,26 +207,23 @@ inline bool obj_matrix_close(const ObjMatrix& a, const ObjMatrix& b, float axes,
 inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std::vector<ObjDraw>& b,
                                        const float* offset = nullptr) {
     ObjPrevVerdict v;
-    std::unordered_map<uint64_t, int> inA, countA, countB;
-    for (size_t i = 0; i < a.size(); ++i)
-        if (a[i].landed) {
-            const uint64_t k = obj_key(a[i], obj_block(a[i].f));
-            inA[k] = static_cast<int>(i), ++countA[k];
-        }
-    for (const ObjDraw& d : b)
-        if (d.landed) ++countB[obj_key(d, obj_block(d.f))];
+    // (each frame's keys sorted, kept per thread between read-backs: no map, no allocation; a block made only for
+    // a draw matched)
+    static thread_local std::vector<std::pair<uint64_t, uint32_t>> keysA, keysB;
+    obj_keys_sorted(a, keysA), obj_keys_sorted(b, keysB);
     for (const ObjDraw& d : b) {
         if (!d.landed) continue;
-        const ObjBlock nb = obj_block(d.f);
-        const uint64_t k = obj_key(d, nb);
-        const auto it = inA.find(k);
-        if (it == inA.end()) continue;
-        if (countA[k] != 1 || countB[k] != 1) {
+        const uint64_t k = obj_key_of(d);
+        const std::pair<uint64_t, uint32_t>*inA = nullptr, *inB = nullptr;
+        const size_t countA = obj_key_run(keysA, k, inA);
+        if (!countA) continue;
+        if (countA != 1 || obj_key_run(keysB, k, inB) != 1) {
             ++v.ambiguous;
             continue;
         }
         ++v.matched;
-        const ObjBlock ab = obj_block(a[it->second].f);
+        const ObjBlock nb = obj_block(d.f);
+        const ObjBlock ab = obj_block(a[inA->second].f);
         bool allZero = true;
         for (int i = 16; i < 32; ++i) allZero = allZero && d.f[i] == 0;
         ObjMatrix prev = nb.prev;
@@ -220,20 +252,18 @@ struct ObjSpace {
 };
 inline ObjSpace obj_space(const std::vector<ObjDraw>& a, const std::vector<ObjDraw>& b) {
     ObjSpace s;
-    std::unordered_map<uint64_t, int> inA, countA;
-    for (size_t i = 0; i < a.size(); ++i)
-        if (a[i].landed) {
-            const uint64_t k = obj_key(a[i], obj_block(a[i].f));
-            inA[k] = static_cast<int>(i), ++countA[k];
-        }
-    std::vector<float> lengths, dx, dy, dz;
+    // (a's keys sorted and the working vectors kept per thread between read-backs: no map, no allocation; a block made
+    // only for a draw matched once and static)
+    static thread_local std::vector<std::pair<uint64_t, uint32_t>> keysA;
+    static thread_local std::vector<float> lengths, dx, dy, dz;
+    obj_keys_sorted(a, keysA);
+    lengths.clear(), dx.clear(), dy.clear(), dz.clear();
     for (const ObjDraw& d : b) {
         if (!d.landed) continue;
-        const ObjBlock nb = obj_block(d.f);
-        const auto it = inA.find(obj_key(d, nb));
-        if (it == inA.end() || countA[it->first] != 1 || obj_moving(nb)) continue;
-        const ObjBlock ab = obj_block(a[it->second].f);
-        if (obj_moving(ab)) continue;
+        const std::pair<uint64_t, uint32_t>* inA = nullptr;
+        if (obj_key_run(keysA, obj_key_of(d), inA) != 1 || obj_moving_at(d.f)) continue;
+        if (obj_moving_at(a[inA->second].f)) continue;
+        const ObjBlock nb = obj_block(d.f), ab = obj_block(a[inA->second].f);
         ++s.statics;
         lengths.push_back(std::sqrt(nb.world.m[3][0] * nb.world.m[3][0] + nb.world.m[3][1] * nb.world.m[3][1] +
                                     nb.world.m[3][2] * nb.world.m[3][2]));
