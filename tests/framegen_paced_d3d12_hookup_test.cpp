@@ -1726,7 +1726,8 @@ void frame_trace() {
              " ms (its CPU's 8), end to next wait " + std::to_string(endToWait).substr(0, 5) +
              ", wait return to begin " + std::to_string(waitBegin).substr(0, 5) + ", to its first submit " +
              std::to_string(waitSubmit).substr(0, 5) + ", its GPU done " + std::to_string(gpuAfter).substr(0, 5) +
-             " ms after the end call; " + n(lines) + " lines");
+             " ms after the end call; " + n(lines) + " lines, " + n(dumped) +
+             " frames dumped after a live 1 to 3, DXGI's Present not hooked at 1 (" + n(noPresent) + ")");
     gate("frame_trace_in_flight", flight1 >= 0 && flight1 < 0.3 && flight2 > 0.7 && flight2 < 1.3,
          "the game's frames in flight at its xrBeginFrame: " + std::to_string(flight1).substr(0, 4) +
              " with one GPU frame in flight, " + std::to_string(flight2).substr(0, 4) + " with two");
