@@ -54,6 +54,39 @@ std::atomic<Block> blockNow{Block::Off};
 std::atomic<bool> copyAtLaunch{false};
 std::atomic<int> beginHoldForTestsMs{0};
 std::atomic<int> imageHoldForTestsMs{0};
+// The waiting thread's cycles to time (QueryThreadCycleTime): 0 not yet, below 0 not plausible (its wall time then).
+std::atomic<double> cyclesPerNs{0};
+
+uint64_t thread_cycles() {
+    ULONG64 c = 0;
+    return QueryThreadCycleTime(GetCurrentThread(), &c) ? c : 0;
+}
+
+// Once a process: a thread's cycles against QPC over a short spin of this thread (all its time on the CPU). Microsoft
+// says the cycles aren't meant as time; they count at a constant rate on today's CPUs, so the rate is checked.
+void calibrate_cycles() {
+    double none = 0;
+    if (cyclesPerNs.load() != 0) return;
+    const uint64_t c0 = thread_cycles();
+    const int64_t t0 = clock_ns();
+    while (clock_ns() - t0 < 2'000'000) {
+    }
+    const uint64_t c1 = thread_cycles();
+    const int64_t t1 = clock_ns();
+    const double rate = t1 > t0 && c1 > c0 ? (double)(c1 - c0) / (double)(t1 - t0) : 0;
+    const bool plausible = rate > 0.3 && rate < 8.0;  // (0.3 to 8 GHz)
+    if (!cyclesPerNs.compare_exchange_strong(none, plausible ? rate : -1)) return;
+    if (plausible)
+        logf(
+            "framegen paced d3d12: automatic: a waiting thread's CPU time from its cycle count (%.3f GHz by a 2 ms "
+            "calibration)",
+            rate);
+    else
+        logf(
+            "framegen paced d3d12: automatic: a thread's cycle count isn't plausible as time here (%.3f GHz by a "
+            "2 ms calibration): a waiting thread's wall time counts as its work instead",
+            rate);
+}
 constexpr double kShowEveryMs = 1000;  // a reason that comes and goes: at most a line a second
 std::atomic<bool> runtimeKept{false};  // a runtime session kept at its end (the instance is kept with it)  // the picture's objects let go with the game's queue not past our copies
 
@@ -255,17 +288,26 @@ void feed_automatic(Session& s, int64_t at, double busy) {
     calls.split = g.needWaitThread && g.needWaitThread != GetCurrentThreadId();
     calls.heldNs = held;
     calls.waitWorkNs = g.waitWorkNs;
+    calls.waitCpuNs = g.waitCpuNs;
+    calls.waitHoldNs = g.waitHoldNs;
     calls.renderNs = g.needBeginThread == GetCurrentThreadId() && g.beginCallNs > last ? at - g.beginCallNs : -1;
     calls.renderHeldNs = g.renderHeldNs;
-    const int64_t cpuNs = g.faults.summedHolds ? std::max<int64_t>(0, interval - held) : cpu_need(calls);
+    const int64_t cpuNs = g.faults.summedHolds ? std::max<int64_t>(0, interval - held)
+                          : g.faults.wallWaitWork && calls.split
+                              ? std::max<int64_t>({0, calls.waitWorkNs, render_own(calls)})  // (the rule before)
+                              : cpu_need(calls);
     if (calls.split) {
         ++g.need.split;
-        g.need.waitWorkMax = std::max(g.need.waitWorkMax, calls.waitWorkNs);
-        g.need.renderMax = std::max(g.need.renderMax, calls.renderNs - calls.renderHeldNs);
+        g.need.waitCpuSum += std::max<int64_t>(0, calls.waitCpuNs >= 0 ? calls.waitCpuNs : calls.waitWorkNs);
+        g.need.renderOwnSum += std::max<int64_t>(0, render_own(calls));
+        g.need.waitHoldSum += std::max<int64_t>(0, calls.waitHoldNs);
+        g.need.renderHeldSum += calls.renderHeldNs;
+        if (g.gapNs >= 0) g.need.gapSum += g.gapNs, ++g.need.gaps;
         if (!std::exchange(g.splitLogged, true))
             logf(
                 "framegen paced d3d12: automatic: split threads (the game waits on %lu, ends on %lu): its need the "
-                "larger of the waiting thread's own work and the rendering thread's, our holds off each",
+                "largest of the waiting thread's CPU time, the rendering thread's own time and the interval less the "
+                "larger of the two threads' holds",
                 (unsigned long)g.needWaitThread, (unsigned long)GetCurrentThreadId());
     }
     g.need.add(cpuNs, gpu, unknown);
@@ -476,11 +518,16 @@ void log_window(bool always) {
         logf(
             "framegen paced d3d12: automatic: %.1f s at 2x, %.1f s at the full rate, %d changes; the game's need, %u "
             "frames: CPU %.2f / %.2f ms, GPU %.2f / %.2f ms (average / longest; not known in %u, counted as the "
-            "interval), the full rate under %.2f ms; split threads %u (each thread's own work, longest: waiting %.2f, "
-            "rendering %.2f ms)",
+            "interval), the full rate under %.2f ms; split threads %u (averages: the waiting thread's CPU %.2f, the "
+            "rendering thread's own %.2f, held waiting %.2f / rendering %.2f, from our xrBeginFrame's release to the "
+            "next xrWaitFrame %.2f ms)",
             t.twoXSeconds, t.fullSeconds, t.switches, need.frames, need.frames ? ms_of(need.cpuSum) / need.frames : 0.0,
             ms_of(need.cpuMax), need.frames ? ms_of(need.gpuSum) / need.frames : 0.0, ms_of(need.gpuMax), need.unknown,
-            ms_of(g.automatic.return_need_ns()), need.split, ms_of(need.waitWorkMax), ms_of(need.renderMax));
+            ms_of(g.automatic.return_need_ns()), need.split, need.split ? ms_of(need.waitCpuSum) / need.split : 0.0,
+            need.split ? ms_of(need.renderOwnSum) / need.split : 0.0,
+            need.split ? ms_of(need.waitHoldSum) / need.split : 0.0,
+            need.split ? ms_of(need.renderHeldSum) / need.split : 0.0,
+            need.gaps ? ms_of(need.gapSum) / need.gaps : 0.0);
     if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs || s.pastLimit)
         logf(
             "framegen paced d3d12: pictures: moved on %llu (back %llu); the picture before kept, or the frame shown as "
@@ -535,6 +582,7 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
              plan_text(plan).c_str(), plannedMb);
     }
     (void)system;
+    calibrate_cycles();
     const auto s = std::make_shared<Session>();
     s->device = binding->device;
     s->gameQueue = binding->queue;
@@ -642,8 +690,9 @@ bool session_gone() {
         g.pictureWhy = Why::NoComposedEyes;
         g.lastEndNs = g.heldNs = 0;
         g.needWaitThread = g.needBeginThread = 0;
-        g.waitReturnNs = g.beginCallNs = g.renderHeldNs = 0;
-        g.waitWorkNs = -1;
+        g.waitReturnNs = g.beginCallNs = g.renderHeldNs = g.beginReturnNs = 0;
+        g.waitReturnCycles = 0;
+        g.waitWorkNs = g.waitCpuNs = g.waitHoldNs = g.gapNs = -1;
         g.splitLogged = false;
         g.automatic = Automatic{};  // a new session starts at 2x, without the last one's wait before the full rate
         g.belowPercent = g.headroomPercent = 0;
@@ -753,11 +802,19 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     if (s->lost) return XR_ERROR_SESSION_LOST;
     if (!state) return XR_ERROR_VALIDATION_FAILURE;
     const int64_t callNs = clock_ns();
+    const uint64_t callCycles = thread_cycles();
     std::unique_lock lock(g.m);
     settle();
     s->waitThread = GetCurrentThreadId();
-    // The waiting thread's own work since its last wait returned (a new waiting thread: not known yet).
-    g.waitWorkNs = g.needWaitThread == s->waitThread && g.waitReturnNs ? callNs - g.waitReturnNs : -1;
+    // The waiting thread's own work since its last wait returned, its CPU time and its wall time (a new waiting thread:
+    // not known yet); from our xrBeginFrame's last release on the rendering thread to this call.
+    const bool same = g.needWaitThread == s->waitThread && g.waitReturnNs;
+    const double perNs = cyclesPerNs.load();
+    g.waitWorkNs = same ? callNs - g.waitReturnNs : -1;
+    g.waitCpuNs = same && perNs > 0 && g.waitReturnCycles && callCycles >= g.waitReturnCycles
+                      ? (int64_t)((double)(callCycles - g.waitReturnCycles) / perNs)
+                      : -1;
+    g.gapNs = g.beginReturnNs && g.beginReturnNs > g.waitReturnNs ? callNs - g.beginReturnNs : -1;
     const int every = g.armed ? 2 : 1;
     int hold = every;
     if (const bool between = picture_settings().interpolate; between != std::exchange(s->lastInterpolate, between))
@@ -772,6 +829,8 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     s->lastDue = f.at.due;
     g.heldNs += clock_ns() - from;
     g.waitReturnNs = clock_ns();
+    g.waitHoldNs = g.waitReturnNs - callNs;  // (the lock's wait in it too: ours)
+    g.waitReturnCycles = thread_cycles();
     g.needWaitThread = s->waitThread;
     f.shouldRender = s->shouldRender;
     f.startNs = clock_ns();
@@ -800,7 +859,7 @@ XrResult begin_frame(XrSession session) {
     s->beginThread = GetCurrentThreadId();
     g.needBeginThread = s->beginThread;  // (the rendering thread's span starts here, its holds since counted apart)
     g.beginCallNs = callNs;
-    g.renderHeldNs = 0;
+    g.renderHeldNs = clock_ns() - callNs;  // (the lock's wait: ours, not the game's)
     if (!g.faults.sharedRecord) {
         if (s->waited.empty()) return XR_ERROR_CALL_ORDER_INVALID;
         s->in = s->waited.front();
@@ -831,6 +890,7 @@ XrResult begin_frame(XrSession session) {
         g.heldNs += clock_ns() - from;
         g.renderHeldNs += clock_ns() - from;
     }
+    g.beginReturnNs = clock_ns();
     g.stats.held.add(clock_ns() - from);
     return XR_SUCCESS;
 }
@@ -1048,8 +1108,10 @@ int64_t refresh_changed(Session& s, int64_t time, int64_t period) {
     for (const FramePtr& p : s.pending) carry_frame(*p);
     if (s.current) carry_frame(*s.current);
     if (s.lastDue) s.lastDue += shift;
-    // Automatic keeps the same rule as the pace: it starts over at 2x with its settings.
+    // Automatic keeps the same rule as the pace: it starts over at 2x with its settings, its threads' figures afresh.
     g.automatic = Automatic{};
+    g.needWaitThread = g.needBeginThread = 0;
+    g.waitWorkNs = g.waitCpuNs = g.waitHoldNs = g.gapNs = -1;
     g.belowPercent = g.headroomPercent = 0;
     g.lastEndNs = g.heldNs = 0;
     refreshNs = period;

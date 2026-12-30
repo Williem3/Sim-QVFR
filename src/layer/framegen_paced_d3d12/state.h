@@ -308,7 +308,10 @@ using SessionPtr = std::shared_ptr<Session>;
 struct Need {
     unsigned frames = 0, unknown = 0, split = 0;  // split: of them on split threads
     int64_t cpuSum = 0, cpuMax = 0, gpuSum = 0, gpuMax = 0;
-    int64_t waitWorkMax = 0, renderMax = 0;  // split: each thread's own work, the longest
+    // split: the waiting thread's CPU time, the rendering thread's own time, the two holds, from our xrBeginFrame's
+    // release to the next xrWaitFrame call (sums; `gaps` of the last)
+    int64_t waitCpuSum = 0, renderOwnSum = 0, waitHoldSum = 0, renderHeldSum = 0, gapSum = 0;
+    unsigned gaps = 0;
     void add(int64_t cpuNs, int64_t gpuNs, bool gpuUnknown) {
         ++frames;
         unknown += gpuUnknown;
@@ -344,6 +347,8 @@ struct State {
     // own work between its last two waits; the rendering thread's xrBeginFrame call and our holds since.
     DWORD needWaitThread = 0, needBeginThread = 0;
     int64_t waitReturnNs = 0, waitWorkNs = -1, beginCallNs = 0, renderHeldNs = 0;
+    uint64_t waitReturnCycles = 0;  // the waiting thread's cycle count at its last return (QueryThreadCycleTime)
+    int64_t waitCpuNs = -1, waitHoldNs = -1, beginReturnNs = 0, gapNs = -1;
     bool splitLogged = false;
     bool gpuUnknownLogged = false, gpuSourceLogged = false;
     bool unconfirmedLogged = false;  // a whole multiple of the period without the runtime's word, said (once a session)

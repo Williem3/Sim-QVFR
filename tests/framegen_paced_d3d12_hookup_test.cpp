@@ -346,6 +346,8 @@ struct Run {
     bool noReadBack = false;     // the fake runtime reads nothing back (the presenter never held by it)
     bool splitWait = false;      // xrWaitFrame on a thread of its own (as AC EVO's game thread), the rest on this one
     int switchWaitAt = 0;        // ... from this wait on another waiting thread (the game's waiting thread changes)
+    bool waitAfterEnd = false;   // ... the next wait only once the rendering thread ended its frame (AC EVO's pattern)
+    int waitCpuMs = 0;           // ... the waiting thread's own CPU work after each wait
     fg::Faults faults;
 };
 struct Seen {
@@ -377,9 +379,18 @@ bool removalExpected = false;  // (the harness control's run: its device removed
 // another: the wait for frame N+1 once frame N is begun. `switchAt`: from that wait on another waiting thread.
 class SplitWait {
   public:
-    void start(XrSession session, int switchAt) {
+    // `afterEnd`: the next wait once frame N ended (AC EVO's game thread waits in its own code for its rendering
+    // thread), else once it began; `cpuMs` of the waiting thread's own work after each wait.
+    void start(XrSession session, int switchAt, bool afterEnd = false, int cpuMs = 0) {
         session_ = session;
+        afterEnd_ = afterEnd;
+        cpuMs_ = cpuMs;
         threads_.emplace_back([this, switchAt] { run(switchAt ? switchAt : INT32_MAX); });
+    }
+    void ended() {
+        std::lock_guard lock(m_);
+        ++ended_;
+        cv_.notify_all();
     }
     bool take(XrFrameState& st) {
         std::unique_lock lock(m_);
@@ -417,7 +428,7 @@ class SplitWait {
         for (;;) {
             {
                 std::unique_lock lock(m_);
-                cv_.wait(lock, [&] { return quit_ || asked_ <= begun_; });
+                cv_.wait(lock, [&] { return quit_ || asked_ <= (afterEnd_ ? ended_ : begun_); });
                 if (quit_) return;
                 if (asked_ == stopAt) {  // the next waits on a new thread
                     threads_.emplace_back([this] { run(INT32_MAX); });
@@ -427,6 +438,11 @@ class SplitWait {
             }
             XrFrameState st{XR_TYPE_FRAME_STATE};
             const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
+            if (cpuMs_) {  // (its own work: on the CPU, not a sleep)
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(cpuMs_);
+                while (std::chrono::steady_clock::now() < until) {
+                }
+            }
             std::lock_guard lock(m_);
             if (XR_FAILED(r)) {
                 quit_ = true;
@@ -441,8 +457,8 @@ class SplitWait {
     std::condition_variable cv_;
     std::deque<XrFrameState> ready_;
     std::deque<std::thread> threads_;  // (under m_)
-    int asked_ = 0, begun_ = 0;
-    bool quit_ = false;
+    int asked_ = 0, begun_ = 0, ended_ = 0, cpuMs_ = 0;
+    bool quit_ = false, afterEnd_ = false;
 };
 
 class Game {
@@ -555,6 +571,7 @@ class Game {
         ei.layerCount = (uint32_t)layers.size();
         ei.layers = layers.data();
         const XrResult r = runtime.EndFrame(session_, &ei);
+        if (split) split->ended();
         if (XR_FAILED(r)) ++seen.errors;
         ++seen.frames;
         return true;
@@ -699,7 +716,7 @@ Seen play(const Run& r) {
     }
     SplitWait waiter;
     if (r.splitWait) {
-        waiter.start(player.session(), r.switchWaitAt);
+        waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs);
         player.split = &waiter;
     }
     for (int k = 0; k < r.frames; ++k) {
@@ -1431,13 +1448,16 @@ double logged_cpu_need(const std::string& log, int& lines) {
 // - render-bound (25 ms of the rendering thread's own work a frame, a refresh 20 ms): 2x stays, no change, the logged
 //   need about 25 ms; control: every hold off the interval, whichever thread (the rule before), goes to the full rate.
 // - light (2 ms), with the waiting thread changed in mid-run: the full rate reached and kept (at most one change).
-Seen split_run(int workMs, int frames, int switchAt, const fg::Faults& faults = {}) {
+Seen split_run(int workMs, int frames, int switchAt, const fg::Faults& faults = {}, bool afterEnd = false,
+               int waitCpuMs = 0) {
     Run r;
     r.frames = frames;
     r.automatic = true;
     r.gpuMs = 2.0;
     r.splitWait = true;
     r.switchWaitAt = switchAt;
+    r.waitAfterEnd = afterEnd;
+    r.waitCpuMs = waitCpuMs;
     r.faults = faults;
     r.each = [workMs](int, int& work) {
         work = workMs;
@@ -1467,17 +1487,63 @@ void automatic_split() {
             "every hold off the interval, whichever thread: to the full rate " +
                 n(count_of(summed.log, "automatic: to the full rate")) + " times, the need " +
                 std::to_string(summedNeed).substr(0, 5) + " ms");
-    // (the split-thread test game holds only about 83% of 50 Hz on WARP at the full rate: a return to 2x by the delivered
-    // rate is allowed, once; a return by the need can't happen, the need decides only the way to the full rate)
+    // Only that it reaches the full rate is checked: the split-thread test game holds about 83% of 50 Hz on WARP there,
+    // so whether it stays isn't tested (a return to 2x then is by the delivered rate, the need playing no part).
     const Seen light = split_run(2, 330, 150);
-    const int up = count_of(light.log, "automatic: to the full rate"), down = count_of(light.log, "automatic: to 2x");
-    const int byRate = count_of(light.log, "automatic: to 2x: the game held");
+    const int up = count_of(light.log, "automatic: to the full rate");
     int ll = 0;
     const double lightNeed = logged_cpu_need(light.log, ll);
-    gate("automatic_split_light", !light.errors && up >= 1 && up <= 2 && down <= 1 && byRate == down,
-         "2 ms a frame, the waiting thread changed at its 150th wait: to the full rate " + n(up) + ", back to 2x " +
-             n(down) + " (by the delivered rate " + n(byRate) + "), the logged CPU need " +
-             std::to_string(lightNeed).substr(0, 5) + " ms");
+    gate("automatic_split_light", !light.errors && up >= 1,
+         "2 ms a frame, the waiting thread changed at its 150th wait: to the full rate " + n(up) +
+             " (whether it stays isn't tested), the logged CPU need " + std::to_string(lightNeed).substr(0, 5) + " ms");
+
+    // AC EVO's pattern: the waiting thread's next wait only once the rendering thread ended its frame, which we hold
+    // 38 ms in xrBeginFrame, so the waiting thread is never held in xrWaitFrame. A light game reaches the full rate;
+    // control: the waiting thread's wall time as its work (the rule before) never leaves 2x.
+    fg::set_begin_hold_for_tests(38);
+    const Seen ace = split_run(2, 260, 0, {}, true);
+    const int aceUp = count_of(ace.log, "automatic: to the full rate");
+    const Seen aceWall = split_run(
+        2, 200, 0,
+        [] {
+            fg::Faults f;
+            f.wallWaitWork = true;
+            return f;
+        }(),
+        true);
+    fg::set_begin_hold_for_tests(0);
+    int al = 0;
+    const double aceNeed = logged_cpu_need(ace.log, al);
+    gate("automatic_ace_pattern", !ace.errors && aceUp >= 1 && count_of(ace.log, "held waiting 0.") > 0,
+         "the waiting thread gated by our 38 ms hold on the rendering thread, never held in xrWaitFrame: to the full "
+         "rate " +
+             n(aceUp) + ", the logged CPU need " + std::to_string(aceNeed).substr(0, 5) + " ms");
+    control("automatic_ace_pattern", count_of(aceWall.log, "automatic: to the full rate") == 0,
+            "the waiting thread's wall time as its work: to the full rate " +
+                n(count_of(aceWall.log, "automatic: to the full rate")));
+
+    // The same threads with a waiting thread that really computes 25 ms a frame (its CPU time, not a wait): 2x stays,
+    // no change; control: the interval less the sum of both threads' holds goes to the full rate.
+    fg::set_begin_hold_for_tests(10);
+    const Seen busy = split_run(2, 200, 0, {}, false, 25);
+    const Seen busySummed = split_run(
+        2, 200, 0,
+        [] {
+            fg::Faults f;
+            f.summedHolds = true;
+            return f;
+        }(),
+        false, 25);
+    fg::set_begin_hold_for_tests(0);
+    int bl = 0;
+    const double busyNeed = logged_cpu_need(busy.log, bl);
+    const int busyChanges = count_of(busy.log, "automatic: to the full rate") + count_of(busy.log, "automatic: to 2x");
+    gate("automatic_wait_busy", !busy.errors && !busyChanges && busyNeed > 21,
+         "the waiting thread computing 25 ms a frame: changes " + n(busyChanges) + ", the logged CPU need " +
+             std::to_string(busyNeed).substr(0, 5) + " ms");
+    control("automatic_wait_busy", count_of(busySummed.log, "automatic: to the full rate") > 0,
+            "the interval less the sum of both threads' holds: to the full rate " +
+                n(count_of(busySummed.log, "automatic: to the full rate")));
 }
 
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.

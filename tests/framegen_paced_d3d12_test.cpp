@@ -444,23 +444,44 @@ void cpu_need_rule() {
     heavy.intervalNs = 40 * ms;
     heavy.split = true;
     heavy.heldNs = 38 * ms + 3 * ms;  // (summed over both threads: overlapping)
+    heavy.waitCpuNs = 1 * ms;
     heavy.waitWorkNs = 2 * ms;
+    heavy.waitHoldNs = 38 * ms;
     heavy.renderNs = 28 * ms;
     heavy.renderHeldNs = 3 * ms;
-    fg::FrameCalls changed =
-        heavy;  // the waiting thread just changed: its work not known, the rendering thread's counts
-    changed.waitWorkNs = -1;
-    fg::FrameCalls none = changed;  // neither known: the whole interval
+    // AC EVO's pattern: the waiting thread never held in xrWaitFrame, but it waits in its own code for the rendering
+    // thread, which we hold 30 ms in xrBeginFrame: its wall time 38 ms, its CPU 1 ms; the rendering thread's own 2.
+    fg::FrameCalls ace;
+    ace.intervalNs = 40 * ms;
+    ace.split = true;
+    ace.heldNs = 30 * ms;
+    ace.waitCpuNs = 1 * ms;
+    ace.waitWorkNs = 38 * ms;
+    ace.waitHoldNs = 0;
+    ace.renderNs = 32 * ms;
+    ace.renderHeldNs = 30 * ms;
+    fg::FrameCalls busy = ace;  // ... the waiting thread really computing 25 ms
+    busy.waitCpuNs = 25 * ms;
+    fg::FrameCalls changed = heavy;  // the waiting thread just changed: neither its CPU nor its wall time known
+    changed.waitCpuNs = changed.waitWorkNs = changed.waitHoldNs = -1;
+    fg::FrameCalls none = changed;  // nothing known: the whole interval
     none.renderNs = -1;
-    const int64_t a = fg::cpu_need(one), b = fg::cpu_need(heavy), c = fg::cpu_need(changed), d = fg::cpu_need(none);
-    gate("cpu_need_rule", a == 15 * ms && b == 25 * ms && c == 25 * ms && d == 40 * ms,
+    const int64_t a = fg::cpu_need(one), b = fg::cpu_need(heavy), c = fg::cpu_need(ace), d = fg::cpu_need(busy),
+                  e = fg::cpu_need(changed), f = fg::cpu_need(none);
+    gate("cpu_need_rule", a == 15 * ms && b == 25 * ms && c == 10 * ms && d == 25 * ms && e == 37 * ms && f == 40 * ms,
          "one thread " + std::to_string(a / ms) + " ms; split, render-bound " + std::to_string(b / ms) +
-             " ms; the waiting thread just changed " + std::to_string(c / ms) + " ms; neither known " +
-             std::to_string(d / ms) + " ms (the interval)");
+             "; AC EVO's pattern " + std::to_string(c / ms) +
+             " (the interval less our 30 ms hold); its waiting "
+             "thread computing 25 ms " +
+             std::to_string(d / ms) + "; the waiting thread just changed " + std::to_string(e / ms) +
+             " (the interval less the rendering thread's hold); nothing known " + std::to_string(f / ms) +
+             " (the interval)");
     const int64_t summed = std::max<int64_t>(0, heavy.intervalNs - heavy.heldNs);
-    control("cpu_need_rule", summed < 16 * ms,
-            "every hold off the interval, whichever thread: the render-bound game's need " +
-                std::to_string(summed / ms) + " ms (under a 50 Hz refresh's limit)");
+    const int64_t wall = std::max(ace.waitWorkNs, fg::render_own(ace));
+    control("cpu_need_rule", summed < 16 * ms && wall > 25 * ms,
+            "every hold off the interval, whichever thread: the render-bound game " + std::to_string(summed / ms) +
+                " ms; the waiting thread's wall time as its work (ffe09a26): AC EVO's pattern " +
+                std::to_string(wall / ms) + " ms, never under a refresh");
 }
 
 // ---- the reason's line: a reason that comes and goes says so at most once a second
