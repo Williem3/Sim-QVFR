@@ -1467,11 +1467,17 @@ void automatic_split() {
             "every hold off the interval, whichever thread: to the full rate " +
                 n(count_of(summed.log, "automatic: to the full rate")) + " times, the need " +
                 std::to_string(summedNeed).substr(0, 5) + " ms");
+    // (the split-thread test game holds only about 83% of 50 Hz on WARP at the full rate: a return to 2x by the delivered
+    // rate is allowed, once; a return by the need can't happen, the need decides only the way to the full rate)
     const Seen light = split_run(2, 330, 150);
     const int up = count_of(light.log, "automatic: to the full rate"), down = count_of(light.log, "automatic: to 2x");
-    gate("automatic_split_light", !light.errors && up == 1 && down == 0,
+    const int byRate = count_of(light.log, "automatic: to 2x: the game held");
+    int ll = 0;
+    const double lightNeed = logged_cpu_need(light.log, ll);
+    gate("automatic_split_light", !light.errors && up >= 1 && up <= 2 && down <= 1 && byRate == down,
          "2 ms a frame, the waiting thread changed at its 150th wait: to the full rate " + n(up) + ", back to 2x " +
-             n(down));
+             n(down) + " (by the delivered rate " + n(byRate) + "), the logged CPU need " +
+             std::to_string(lightNeed).substr(0, 5) + " ms");
 }
 
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.
