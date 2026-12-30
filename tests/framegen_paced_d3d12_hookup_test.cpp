@@ -1339,6 +1339,41 @@ bool automatic_step(int, int& work) {
     }
     return true;
 }
+// Automatic at the full rate when the headset's refresh changes (50 to 33 Hz): after the engine's fresh pace it starts
+// over at 2x, as the D3D11 engine (refresh_changed).
+void automatic_refresh() {
+    Run r;
+    r.frames = 900;
+    r.automatic = true;
+    r.gpuMs = 2.0;
+    int phase = 0, count = 0, after = -1;
+    bool fullBefore = false;
+    uint64_t restartsAt = 0;
+    r.each = [&](int, int&) {
+        const bool two = fg::frames_per_game_frame() == 2;
+        ++count;
+        if (phase == 0 && two) {  // the picture's inputs there: 2x
+            phase = 1, count = 0;
+        } else if (phase == 1 && !two) {  // a light game: the full rate; now the change
+            fullBefore = true;
+            restartsAt = fg::refresh_restarts_for_tests();
+            fakeXr->frames.set_period(kPeriod * 3 / 2);
+            phase = 2, count = 0;
+        } else if (phase == 2 && fg::refresh_restarts_for_tests() != restartsAt) {
+            after = fg::frames_per_game_frame();
+            phase = 3, count = 0;
+        } else if (phase == 3 && count > 5) {
+            return false;
+        }
+        return count < 400;
+    };
+    const Seen s = play(r);
+    fakeXr->frames.set_period(kPeriod);
+    gate("automatic_refresh", !s.errors && !s.debug && fullBefore && after == 2,
+         "at the full rate before the change " + n(fullBefore) + "; after the fresh pace " + n(after) +
+             " frames a game frame (2: started over at 2x)");
+}
+
 Seen automatic_run(double gpuMs, int cap, const fg::Faults& faults = {}) {
     Run r;
     r.frames = 600;
@@ -1761,6 +1796,7 @@ int SIM_QVFR_TEST_MAIN() {
     within("bars_rule", 10, bars_rule);
     within("own_rate", 120, own_rate);
     within("automatic", 300, automatic);
+    within("automatic_refresh", 120, automatic_refresh);
     within("automatic_split", 240, automatic_split);
     within("overlay", 90, overlay);
     within("switch_live", 90, switch_live);

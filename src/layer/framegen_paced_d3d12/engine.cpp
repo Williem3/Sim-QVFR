@@ -31,6 +31,8 @@ std::atomic<uint64_t> refreshRestarts{0};
 
 namespace {
 
+std::function<void()> endFrameHoldForTests;  // (between the frame's slots taken and its hand-over)
+
 constexpr size_t kPendingMax = 8;
 constexpr double kLogMs = 1000;             // the log's window: one line a second
 constexpr int64_t kHoldNs = 2'000'000'000;  // xrBeginFrame for a free stand-in at most; then the game goes on
@@ -386,6 +388,10 @@ void forget_abandoned_for_tests() {
 
 void set_game_gpu_for_tests(double ms) {
     testGpuMs = ms;
+}
+
+void set_end_frame_hold_for_tests(std::function<void()> hold) {
+    endFrameHoldForTests = std::move(hold);
 }
 
 uint64_t refresh_restarts_for_tests() {
@@ -913,10 +919,12 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     f->pictureBroken = s->pictureBrokenShared;
     bool whole = f->kept.copy(*info);
     bool armed = false, render = false, memory = true;
+    int64_t shiftedAt = 0;  // the restarts' shift when the frame's slots were taken
     {
-        std::lock_guard lock(g.m);
+        std::lock_guard lock(g.m);  // (the presenter moves `in` to a fresh pace's slots at a refresh change)
         if (XR_FAILED(s->error)) return s->error;
         const Session::Started in = s->in;
+        shiftedAt = s->shifted;
         s->inOpen = false;
         f->at = in.at;
         f->stepNs = in.beforeNs > 0 ? in.startNs - in.beforeNs : 0;
@@ -935,6 +943,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         }
         whole &= take_uses(*s, *f);
     }
+    if (endFrameHoldForTests) endFrameHoldForTests();
     if (!whole) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
@@ -1016,6 +1025,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     ++gameTotal;
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
     std::lock_guard lock(g.m);
+    // A refresh change since the slots were taken: the frame in the fresh pace's slots too.
+    if (const int64_t shift = s->shifted - shiftedAt; shift && !g.faults.endFrameShiftOff) shift_frame(f->at, shift);
     g.realTime = f->at.time;
     g.pictureReady = ready;
     g.pictureBroken = excepted || warpBroken;
@@ -1095,20 +1106,17 @@ Block block_now() {
     return blockNow;
 }
 
-int64_t refresh_changed(Session& s, int64_t time, int64_t period) {
+bool refresh_changed(Session& s, int64_t time, int64_t period, int64_t& shift) {
     const int64_t was = s.pace.period();
-    int64_t shift = 0;
+    shift = 0;
     if (g.faults.naiveRestart) {  // (the planted defect: the frames in flight left with the old slots)
         s.pace = Pace{};
         s.pace.tick(time, period);
     } else {
         shift = restart_pace(s.pace, time, period, s.lastDue, g.armed ? 2 : 1);
     }
-    const auto carry = [&](Pace::Frame& f) {
-        f.slot += shift;
-        f.due += shift;
-        if (f.before) f.before = std::max<int64_t>(1, f.before + shift);  // (0 reads as "none")
-    };
+    s.shifted += shift;
+    const auto carry = [&](Pace::Frame& f) { shift_frame(f, shift); };
     for (Session::Started& w : s.waited) carry(w.at);
     carry(s.in.at);
     const auto carry_frame = [&](Frame& f) {
@@ -1131,7 +1139,7 @@ int64_t refresh_changed(Session& s, int64_t time, int64_t period) {
         "a fresh pace from this refresh on, the frames in flight kept in their order (slots %+lld); Automatic "
         "starts over at 2x",
         ms_of(period), 1000.0 / ms_of(period), (double)RefreshWatch::kLastingNs / 1e9, ms_of(was), (long long)shift);
-    return shift;
+    return true;
 }
 
 void refresh_unconfirmed(int64_t to, int64_t paced, double rateHz) {

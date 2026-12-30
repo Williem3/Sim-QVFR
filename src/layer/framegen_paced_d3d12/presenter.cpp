@@ -637,15 +637,25 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     // A lasting new period: a whole multiple of the pace's only with the runtime's word for it (refresh_watch.h), asked
     // with no lock held.
     if (lasting) {
+        PFN_xrGetDisplayRefreshRateFB rate = nullptr;  // (as set now: the presenter's copy of the calls is older)
+        {
+            std::lock_guard lock(g.m);
+            rate = g.faults.rateFromCopy ? api.displayRate : g.api.displayRate;  // (the planted defect: the copy's)
+        }
         float hz = 0;
-        if (api.displayRate && XR_FAILED(api.displayRate(s.h, &hz))) hz = 0;
+        if (rate) {  // (marked as the presenter's call into the runtime, as its copy's calls are)
+            const mv12::OwnScope own;
+            const mv12::PresenterRuntimeCall mark;
+            if (XR_FAILED(rate(s.h, &hz))) hz = 0;
+        }
         std::lock_guard lock(g.m);
         const int64_t before = s.watch.steady() ? s.watch.steady() : s.pace.period();
         const RefreshChange change = judge_refresh(lasting, before, hz);
         if (change == RefreshChange::Restart || g.faults.wholeRestarts) {
-            shift = refresh_changed(s, state.predictedDisplayTime, lasting);
-            slot = s.pace.now().index;
-            period = s.pace.period();
+            if (refresh_changed(s, state.predictedDisplayTime, lasting, shift)) {
+                slot = s.pace.now().index;
+                period = s.pace.period();
+            }
         } else {
             refresh_unconfirmed(lasting, before, hz);
         }

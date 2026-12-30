@@ -83,13 +83,23 @@ inline int64_t restart_pace(framegen_paced::Pace& pace, int64_t time, int64_t pe
     Pace fresh;
     fresh.tick(time - back * period, period);
     const int64_t shift = fresh.tick(time, period).index - before;
-    // Its first frame would be due a lead after now; one in flight may be due as late: frames started on it (and given
-    // to no one) until the next is due after the last one handed out. The game then waits for `every` slots.
-    if (const int64_t last = lastDue + shift; lastDue > 0 && fresh.now().index + Pace::kStartLead <= last)
-        while (fresh.start(every).due < last) {
-        }
+    // With a frame handed out already (lastDue), at least one frame is started on the fresh pace and given to no one,
+    // and more until the next one would be due after that frame: the game's next frame is due later than every frame in
+    // flight, and it waits `every` slots from now (a fresh pace would let it in at once: twice in one refresh).
+    if (lastDue > 0) {
+        const int64_t last = lastDue + shift;
+        while (fresh.start(every).due < last) continue;  // (each start moves the pace's own due slot on: it ends)
+    }
     pace = fresh;
     return shift;
+}
+
+// A frame of the old pace in the new one's slots (restart_pace's shift). 0 reads as "none" and stays so; a slot that
+// would reach 0 or below is 1, the oldest one there is.
+inline void shift_frame(framegen_paced::Pace::Frame& f, int64_t shift) {
+    f.slot = std::max<int64_t>(1, f.slot + shift);
+    f.due = std::max<int64_t>(1, f.due + shift);
+    if (f.before) f.before = std::max<int64_t>(1, f.before + shift);
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

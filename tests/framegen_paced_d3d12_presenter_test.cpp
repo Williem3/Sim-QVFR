@@ -36,6 +36,7 @@
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/memory.h"
+#include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/refresh_watch.h"
 #include "layer/layer.h"
 #include "log.h"
@@ -157,14 +158,18 @@ struct Plan {
     int offFrom = 0, offFrames = 0;   // the runtime asks for no picture for so many frames from this one
     int emptyFrom = 0, emptyFrames = 0;  // the game ends so many frames from this one with no layers (a blank screen)
     int holdAt = 0, holdMs = 0;          // at this frame the presenter takes no new frame for so long (alive)
-    int timeoutEvery = 0;             // the runtime's wait on the right eye's image times out every so many
-    int timeoutAfter = 0;             // ... once so many went through
-    UINT chainW = kW, chainH = kH;    // the eyes' swapchain
-    double budgetMb = 0, usedMb = 0;  // a made-up card (set_memory_for_tests), 0: the real one
-    bool checkEarly = false;          // each picture compared with the game's xrEndFrame of the frame it shows
+    int timeoutEvery = 0;                // the runtime's wait on the right eye's image times out every so many
+    int timeoutAfter = 0;                // ... once so many went through
+    UINT chainW = kW, chainH = kH;       // the eyes' swapchain
+    double budgetMb = 0, usedMb = 0;     // a made-up card (set_memory_for_tests), 0: the real one
+    bool checkEarly = false;             // each picture compared with the game's xrEndFrame of the frame it shows
     XrDuration imageTimeout = XR_INFINITE_DURATION;  // the game's xrWaitSwapchainImage
     int changeAt = 0;                                // at this frame the headset's refresh changes to `changeTo`
     int64_t changeTo = 0;
+    int holdEndAt = 0;  // this frame's xrEndFrame held between its slots taken and its hand-over, until a fresh pace
+    bool interpolate = false;  // Picture Perfect (framegen_mode=interpolate): each frame due a slot later
+    int rateAt = 0;            // at this frame the runtime's display rate call is given to the engine (`rate`)
+    PFN_xrGetDisplayRefreshRateFB rate = nullptr;
     fg::Faults faults;
 };
 
@@ -183,6 +188,7 @@ struct Seen {
     int gameWaits = 0, gameSignals = 0;
     bool owned = false;
     int64_t changeNs = 0, restartNs = 0;  // the refresh changed; the engine's fresh pace first seen (steady_clock ns)
+    bool held = false;                    // holdEndAt: that frame was held until the fresh pace
 };
 
 class Game {
@@ -238,8 +244,8 @@ class Game {
         seen.beginMaxNs = std::max<int64_t>(seen.beginMaxNs, (std::chrono::steady_clock::now() - beginFrom).count());
         seen.doubled += fg::frames_per_game_frame() == 2;
         if (began_) began_();
-        const bool empty = plan_.emptyFrames && seen.frames >= plan_.emptyFrom &&
-                           seen.frames < plan_.emptyFrom + plan_.emptyFrames;
+        const bool empty =
+            plan_.emptyFrames && seen.frames >= plan_.emptyFrom && seen.frames < plan_.emptyFrom + plan_.emptyFrames;
         const bool render = state.shouldRender == XR_TRUE && !empty;
         if (render) {
             for (Chain& c : chains_) {
@@ -414,8 +420,7 @@ void judge(Seen& seen) {
         ++seen.pictures;
         seen.pictureAfterOff += wasOff;
         // A picture of a frame the game had not ended yet: copied from a stand-in it was drawing into again.
-        if (s.red > 0 && s.red < 256 && seen.endAt[0] && (!seen.endAt[s.red] || s.at < seen.endAt[s.red]))
-            ++seen.early;
+        if (s.red > 0 && s.red < 256 && seen.endAt[0] && (!seen.endAt[s.red] || s.at < seen.endAt[s.red])) ++seen.early;
         if (s.red >= 0 && s.redRight >= 0 && s.red != s.redRight) ++seen.mixed;
         if (s.red > 0 && s.poseX >= 0 && (int)s.poseX != s.red) ++seen.poseMismatch;
         if (s.red < 0) continue;
@@ -438,6 +443,9 @@ Seen play(const Plan& p) {
     fakeXr->stallMs = p.stallMs;
     fg::set_faults(p.faults);
     fg::set_memory_for_tests(p.budgetMb, p.usedMb);
+    fg::PictureSettings picture;  // (copies, as every run here; Picture Perfect's timing alone)
+    picture.interpolate = p.interpolate;
+    fg::set_picture_settings(picture);
     debug_errors();
     counting->waits = 0;
     counting->signals = 0;
@@ -464,6 +472,15 @@ Seen play(const Plan& p) {
                 fakeXr->frames.set_period(p.changeTo);
                 seen.changeNs = std::chrono::steady_clock::now().time_since_epoch().count();
             }
+            if (p.rateAt && i == p.rateAt) fg::set_display_rate(p.rate);
+            if (p.holdEndAt && i == p.holdEndAt) {
+                fg::set_end_frame_hold_for_tests([&seen, restartsBefore] {
+                    const ULONGLONG t0 = GetTickCount64();
+                    while (fg::refresh_restarts_for_tests() == restartsBefore && GetTickCount64() - t0 < 4000) Sleep(1);
+                    seen.held = fg::refresh_restarts_for_tests() != restartsBefore;
+                });
+            }
+            if (p.holdEndAt && i == p.holdEndAt + 1) fg::set_end_frame_hold_for_tests(nullptr);
             if (seen.changeNs && !seen.restartNs && fg::refresh_restarts_for_tests() != restartsBefore)
                 seen.restartNs = std::chrono::steady_clock::now().time_since_epoch().count();
             if (p.offFrames && i == p.offFrom) {
@@ -531,6 +548,9 @@ Seen play(const Plan& p) {
     }
     player.end(seen);
     seen.errors += player.drawsSkipped;
+    fg::set_end_frame_hold_for_tests(nullptr);
+    fg::set_picture_settings({});
+    if (p.rateAt) fg::set_display_rate(nullptr);
     fg::set_faults({});
     fg::set_memory_for_tests(0, 0);
     seen.violations = fakeXr->frames.violations;
@@ -783,8 +803,8 @@ void empty_on_purpose() {
     p.emptyFrom = 40;
     p.emptyFrames = 30;
     const Seen s = play(p);
-    gate("empty_on_purpose", !s.errors && !s.violations && s.blank >= p.emptyFrames && s.pictureAfterOff == 0 &&
-                                 s.pictures > 0,
+    gate("empty_on_purpose",
+         !s.errors && !s.violations && s.blank >= p.emptyFrames && s.pictureAfterOff == 0 && s.pictures > 0,
          "30 frames without layers: blank refreshes " + n(s.blank) + "; " + summary(s));
     p.faults.keepOnEmpty = true;
     const Seen c = play(p);
@@ -1096,6 +1116,88 @@ void refresh_halved() {
             "the same run without its word: fresh pace " + n(s.restartNs != 0));
 }
 
+// A frame of the game taken before the fresh pace (its slots read in xrEndFrame) and handed to the presenter after it:
+// it gets the restart's shift too, so it is shown in its order, nothing lost around the fresh pace. Control: without the
+// shift that frame keeps the old pace's slots. (The game itself is held around the fresh pace, so the frame before is
+// shown that long; counted from a second after the change lasted, each frame twice again.)
+void refresh_held() {
+    Plan p;
+    p.frames = 200;
+    p.changeAt = 40;
+    p.changeTo = kPeriod * 3 / 2;
+    p.holdEndAt = 40 + 25;  // (about 1.5 s of the 2 s the change must last: the hold ends at the fresh pace)
+    const Seen s = play(p);
+    const AfterChange a = after_change(s, s.changeNs + fg::RefreshWatch::kLastingNs + 1'000'000'000);
+    gate("refresh_held",
+         s.owned && !s.errors && !s.violations && s.held && s.restartNs && a.longest <= 2 && !a.skipped && !a.back &&
+             !a.blank,
+         "the frame held across the fresh pace " + n(s.held) + "; " + a.text() + "; " + summary(s));
+    Plan c = p;
+    c.faults.endFrameShiftOff = true;
+    const Seen k = play(c);
+    const AfterChange ka = after_change(k, k.changeNs + fg::RefreshWatch::kLastingNs + 1'000'000'000);
+    control("refresh_held", k.held && (ka.skipped > 0 || ka.back > 0 || ka.longest > 2 || ka.blank > 0),
+            "that frame left with the old pace's slots: held " + n(k.held) + "; " + ka.text());
+}
+
+// Picture Perfect (each frame due a slot later) across the fresh pace: each frame twice again, in its order.
+void refresh_picture_perfect() {
+    Plan p;
+    p.frames = 200;
+    p.changeAt = 40;
+    p.changeTo = kPeriod * 3 / 2;
+    p.interpolate = true;
+    const Seen s = play(p);
+    const AfterChange a = after_change(s, s.changeNs + fg::RefreshWatch::kLastingNs + 1'000'000'000);
+    const double share = a.refreshes ? (double)a.frames / a.refreshes : 0;
+    gate("refresh_picture_perfect",
+         s.owned && !s.errors && !s.violations && s.restartNs && share > 0.4 && share < 0.6 && a.aroundLongest <= 4 &&
+             !a.skipped && !a.back && !a.blank,
+         a.text() + "; " + summary(s));
+    Plan c = p;
+    c.faults.naiveRestart = true;
+    const Seen k = play(c);
+    const AfterChange ka = after_change(k, k.changeNs + fg::RefreshWatch::kLastingNs + 1'000'000'000);
+    control("refresh_picture_perfect", ka.aroundLongest > 4 || ka.skipped > 0 || ka.back > 0 || ka.blank > 0,
+            "a fresh pace that drops the frames in flight: " + ka.text());
+}
+
+// The runtime's display rate at a change to twice the period (50 to 25 Hz): its call failing, or saying the old 50 Hz,
+// keeps the pace; given to the engine only after the presenter started, it is read as set at the decision (a fresh
+// pace). Control: read from the presenter's copy of the calls (its start's: none) it keeps the pace.
+XrResult XRAPI_CALL rate_fails(XrSession, float*) {
+    return XR_ERROR_RUNTIME_FAILURE;
+}
+XrResult XRAPI_CALL rate_old(XrSession, float* hz) {
+    *hz = (float)(1e9 / (double)kPeriod);
+    return XR_SUCCESS;
+}
+void refresh_rate_call() {
+    Plan p;
+    p.frames = 160;
+    p.changeAt = 40;
+    p.changeTo = kPeriod * 2;
+    const auto restarts = [&](PFN_xrGetDisplayRefreshRateFB rate, int at, bool fromCopy) {
+        Plan q = p;
+        q.rate = rate;
+        q.rateAt = at;
+        q.faults.rateFromCopy = fromCopy;
+        if (!at) fg::set_display_rate(rate);
+        const uint64_t before = fg::refresh_restarts_for_tests();
+        const Seen s = play(q);
+        if (!at) fg::set_display_rate(nullptr);
+        return (int64_t)(fg::refresh_restarts_for_tests() - before) + (s.errors ? 1000 : 0);
+    };
+    const int64_t fails = restarts(rate_fails, 0, false), old = restarts(rate_old, 0, false),
+                  late = restarts(fake_display_rate, 10, false);
+    gate("refresh_rate_call", fails == 0 && old == 0 && late == 1,
+         "fresh paces: the call failing " + n(fails) + ", saying the old 50 Hz " + n(old) +
+             ", saying 25 Hz but given after the presenter started " + n(late));
+    const int64_t copy = restarts(fake_display_rate, 10, true);
+    control("refresh_rate_call", copy == 0,
+            "read from the presenter's copy of the calls (none at its start): fresh paces " + n(copy));
+}
+
 // SQVFR_PRESENTER_ONLY=<scene>[,<scene>...]: those scenes alone.
 bool wanted(const char* scene) {
     char only[256] = {};
@@ -1134,6 +1236,9 @@ int SIM_QVFR_TEST_MAIN() {
           "the engine is in the runtime's place");
     if (wanted("refresh_lowered")) refresh_lowered();
     if (wanted("refresh_halved")) refresh_halved();
+    if (wanted("refresh_held")) refresh_held();
+    if (wanted("refresh_picture_perfect")) refresh_picture_perfect();
+    if (wanted("refresh_rate_call")) refresh_rate_call();
     if (std::getenv("SQVFR_PRESENTER_ONLY")) {
         timeEndPeriod(1);
         return test_result();

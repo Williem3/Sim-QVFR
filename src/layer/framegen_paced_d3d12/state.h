@@ -215,6 +215,9 @@ struct Session {
     Started in;                  // begun, not ended yet
     bool inOpen = false;
     int64_t lastDue = 0;           // the due slot of the last frame the game was let into
+    // Every restart's shift added up (refresh_changed): a frame taken from `in` before a restart and handed to the
+    // presenter after it gets the shift in between.
+    int64_t shifted = 0;
     bool lastInterpolate = false;  // Picture Perfect at the game's last xrWaitFrame (the planted switchHoldsGame's)
     RefreshWatch watch;            // the presenter's: a lasting change of the headset's refresh
     int64_t lastDisplayTime = 0;   // ... its last refresh's display time
@@ -364,8 +367,9 @@ extern std::atomic<uint64_t> picturesTotal;  // refreshes with a new picture: a 
 extern std::atomic<int64_t> warpGpuNs;       // the last warp's GPU time (our queue's timestamps), 0 none yet
 extern std::atomic<uint64_t> refreshRestarts;
 // A lasting change of the headset's refresh seen by the presenter (refresh_watch.h): a fresh Pace, the frames in flight
-// carried over, Automatic started over. Under g.m. Returns the shift of the slots.
-int64_t refresh_changed(Session& s, int64_t time, int64_t period);
+// carried over, Automatic started over. Under g.m. True (restarted, the planted naiveRestart's too); `shift` the slots'
+// shift, which may be 0.
+bool refresh_changed(Session& s, int64_t time, int64_t period, int64_t& shift);
 // A lasting period that is a whole multiple of the pace's, not confirmed by the runtime: kept, said once. Under g.m.
 void refresh_unconfirmed(int64_t to, int64_t paced, double rateHz);
 
