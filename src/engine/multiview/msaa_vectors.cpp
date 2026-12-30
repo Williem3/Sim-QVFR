@@ -667,6 +667,12 @@ void mvv_submitted(const void* q, UINT n, ID3D12CommandList* const* cmds) {
     }
 }
 
+ComPtr<ID3D12Resource> mvv_rows_for_log(int& inverseRow) {
+    std::lock_guard<std::mutex> lock(mvv.lock);
+    inverseRow = mvv.inverseRow;
+    return mvv.inverseRow >= 0 ? mvv.rows : nullptr;
+}
+
 void mvv_room_released(const void* r) {
     ID3D12Resource* was = static_cast<ID3D12Resource*>(const_cast<void*>(r));
     mvvRoom.compare_exchange_strong(was, nullptr);  // (the logs' own; the copies go by the room's generation)

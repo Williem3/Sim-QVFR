@@ -240,7 +240,7 @@ inline ObjSpace obj_space(const std::vector<ObjDraw>& a, const std::vector<ObjDr
 // bounds joined, its move and turn a frame, and a guess at what it is by its size alone.
 struct ObjGroup {
     ObjMatrix world, prev;
-    uint32_t draws = 0, bones = 0, oneInstance = 0;
+    uint32_t draws = 0, bones = 0, oneInstance = 0, noShape = 0;  // (noShape: no usable bounds)
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
     float moved = 0, turned = 0;
     const char* kind = "other";
@@ -275,6 +275,8 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
         if (b.boundsOk)
             for (int k = 0; k < 3; ++k)
                 at->lo[k] = std::min(at->lo[k], b.boundsMin[k]), at->hi[k] = std::max(at->hi[k], b.boundsMax[k]);
+        else
+            ++at->noShape;
     }
     for (ObjGroup& x : g) {
         float e[3];
@@ -290,6 +292,66 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
         return vol(a) > vol(b);
     });
     return g;
+}
+
+
+// A point through an affine row-vector matrix's inverse (p = q x M: q = (p - T) x inverse(R)); false: not invertible.
+inline bool obj_to_local(const ObjMatrix& m, const float (&p)[3], float (&q)[3]) {
+    const float(&r)[4][4] = m.m;
+    const float det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) -
+                      r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
+                      r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12f) return false;
+    float inv[3][3];
+    inv[0][0] = (r[1][1] * r[2][2] - r[1][2] * r[2][1]) / det, inv[0][1] = (r[0][2] * r[2][1] - r[0][1] * r[2][2]) / det;
+    inv[0][2] = (r[0][1] * r[1][2] - r[0][2] * r[1][1]) / det, inv[1][0] = (r[1][2] * r[2][0] - r[1][0] * r[2][2]) / det;
+    inv[1][1] = (r[0][0] * r[2][2] - r[0][2] * r[2][0]) / det, inv[1][2] = (r[0][2] * r[1][0] - r[0][0] * r[1][2]) / det;
+    inv[2][0] = (r[1][0] * r[2][1] - r[1][1] * r[2][0]) / det, inv[2][1] = (r[0][1] * r[2][0] - r[0][0] * r[2][1]) / det;
+    inv[2][2] = (r[0][0] * r[1][1] - r[0][1] * r[1][0]) / det;
+    const float d[3] = {p[0] - r[3][0], p[1] - r[3][1], p[2] - r[3][2]};
+    for (int j = 0; j < 3; ++j) q[j] = d[0] * inv[0][j] + d[1] * inv[1][j] + d[2] * inv[2][j];
+    return true;
+}
+// The moving matrix groups joined into objects (cars), by geometry alone (no size, class or name decides): groups
+// taken largest first; one whose place lies inside an object's first box (in that box's own space, grown by `grow`;
+// inside several: the one it sits deepest in) joins that object, else starts one. For the log: what each object has and lacks.
+struct ObjCar {
+    size_t body = 0;  // its first (largest) group: an index into the groups
+    uint32_t parts = 0, draws = 0, bones = 0, oneInstance = 0, noShape = 0;
+    float extent[3] = {};  // its first group's box, sorted smallest first (0: no bounds)
+    float place[3] = {};   // its first group's world place
+};
+inline std::vector<ObjCar> obj_cars(const std::vector<ObjGroup>& g, float grow = 0.3f) {
+    std::vector<ObjCar> cars;
+    for (size_t i = 0; i < g.size(); ++i) {
+        const ObjGroup& x = g[i];
+        const float p[3] = {x.world.m[3][0], x.world.m[3][1], x.world.m[3][2]};
+        ObjCar* in = nullptr;
+        float best = 1e30f;  // (inside several boxes: the one it sits deepest in, by its box's half sizes)
+        for (ObjCar& c : cars) {
+            const ObjGroup& body = g[c.body];
+            float q[3];
+            if (body.hi[0] < body.lo[0] || !obj_to_local(body.world, p, q)) continue;
+            bool inside = true;
+            float depth = 0;
+            for (int k = 0; k < 3; ++k) {
+                inside = inside && q[k] >= body.lo[k] - grow && q[k] <= body.hi[k] + grow;
+                const float half = std::max(0.5f * (body.hi[k] - body.lo[k]), 1e-3f);
+                depth = std::max(depth, std::fabs(q[k] - 0.5f * (body.lo[k] + body.hi[k])) / half);
+            }
+            if (inside && depth < best) best = depth, in = &c;
+        }
+        if (!in) {
+            cars.push_back({});
+            in = &cars.back();
+            in->body = i;
+            for (int k = 0; k < 3; ++k) in->extent[k] = x.hi[k] >= x.lo[k] ? x.hi[k] - x.lo[k] : 0, in->place[k] = p[k];
+            std::sort(in->extent, in->extent + 3);
+        }
+        ++in->parts, in->draws += x.draws, in->bones += x.bones, in->oneInstance += x.oneInstance;
+        in->noShape += x.noShape;
+    }
+    return cars;
 }
 
 // ---- [experiment] ace_object_motion: the moving draws as volumes for the vectors (object_volumes.cpp)
