@@ -211,7 +211,7 @@ bool wait_queue(ID3D12CommandQueue* q) {
     ComPtr<ID3D12Fence> f;
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) return false;
     q->Signal(f.Get(), 1);
-    return wait_value(f.Get(), 1);
+    return wait_value(f.Get(), 1, 5000, ": a queue drained");
 }
 
 // A texture of `w` x kH filled with one 32-bit texel value, resting in shader reads.
@@ -670,7 +670,7 @@ class Game {
 
     // The eyes' swapchain made again at `w` an eye; the record follows it unless told not to.
     bool remake(UINT w, bool keepRecord) {
-        wait_value(fence_.Get(), value_);
+        wait_value(fence_.Get(), value_, 5000, ": the test game's queue before a remake");
         runtime.DestroySwapchain(chain_);
         const XrSwapchain old = recordChain_;
         if (!make_chain(w)) return false;
@@ -679,7 +679,7 @@ class Game {
     }
     // Live eyes: the eyes `w` texels wide inside the same swapchain from now on, the mod's vectors of that size.
     bool live_eyes(UINT w) {
-        wait_value(fence_.Get(), value_);
+        wait_value(fence_.Get(), value_, 5000, ": the test game's queue before live eyes");
         eyeW_ = w;
         return mod->make(w);
     }
