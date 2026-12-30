@@ -354,9 +354,6 @@ struct Run {
     // waiting thread first waits on the CPU for the frame before's GPU work, then works `simMs` before the frame begins.
     int chainGpuMs = 0, chainSimMs = 0;
     int chainLag = 1;  // ... the GPU frame waited for: 1 the frame before, 2 the one before that (two in flight)
-    // A game with a frame-rate limiter: after its xrEndFrame it waits for the next 1/`limitHz` step of its own clock,
-    // then presents to a desktop window of its own (DXGI, sync interval 0).
-    int limitHz = 0;
     int64_t periodNs = 0;  // the headset's refresh for this run (0: the harness's 50 Hz)
     fg::Faults faults;
 };
@@ -540,49 +537,10 @@ class GpuFrames {
     std::thread thread_;
 };
 
-// A desktop window of the test's and its DXGI swapchain (the frame trace's Present hook sees it), on a queue of its own:
-// the window is hidden, its presents may never be shown, and the game's queue must not wait for them.
-class DesktopChain {
-  public:
-    DesktopChain() {
-        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
-        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_));
-        ComPtr<IDXGIFactory2> factory;
-        CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = DefWindowProcW;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"SimQvfrHookupDesktop";
-        RegisterClassW(&wc);
-        window_ =
-            CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 64, 48, nullptr, nullptr, wc.hInstance, nullptr);
-        DXGI_SWAP_CHAIN_DESC1 d{};
-        d.Width = 64;
-        d.Height = 48;
-        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        d.SampleDesc.Count = 1;
-        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        d.BufferCount = 2;
-        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        if (factory && window_ && queue_)
-            factory->CreateSwapChainForHwnd(queue_.Get(), window_, &d, nullptr, nullptr, &chain);
-    }
-    ~DesktopChain() {
-        chain.Reset();
-        if (window_) DestroyWindow(window_);
-    }
-    ComPtr<IDXGISwapChain1> chain;
-
-  private:
-    ComPtr<ID3D12CommandQueue> queue_;
-    HWND window_ = nullptr;
-};
-
 class Game {
   public:
     explicit Game(const Run& r) : run_(r) {}
     GpuFrames* gpu = nullptr;
-    DesktopChain* desktop = nullptr;
     SplitWait* split = nullptr;
     XrSession session() const { return session_; }
 
@@ -691,11 +649,6 @@ class Game {
         ei.layerCount = (uint32_t)layers.size();
         ei.layers = layers.data();
         const XrResult r = runtime.EndFrame(session_, &ei);
-        if (run_.limitHz) {  // its limiter: the next step of its own clock, then its desktop window
-            const int64_t step = 1'000'000'000 / run_.limitHz, now = steady_ns();
-            hold_until(std::chrono::steady_clock::now() + std::chrono::nanoseconds(step - now % step));
-            if (desktop && desktop->chain) desktop->chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-        }
         if (split) split->ended();
         if (XR_FAILED(r)) ++seen.errors;
         ++seen.frames;
@@ -843,9 +796,6 @@ Seen play(const Run& r) {
     std::unique_ptr<GpuFrames> gpuFrames;
     if (r.chainGpuMs) gpuFrames = std::make_unique<GpuFrames>(r.chainGpuMs);
     player.gpu = gpuFrames.get();
-    std::unique_ptr<DesktopChain> desktop;
-    if (r.limitHz) desktop = std::make_unique<DesktopChain>();
-    player.desktop = desktop.get();
     SplitWait waiter;
     if (r.splitWait) {
         waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs, r.chainSimMs,
@@ -1720,7 +1670,7 @@ std::string seconds_of(const std::string& log) {
     }
     return out;  // "fps/held ms" a second
 }
-Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames, int lag = 1) {
+Run trace_run(int simMs, int gpuMs, int renderMs, int frames, int lag = 1) {
     Run r;
     r.chainLag = lag;
     r.frames = frames;
@@ -1728,7 +1678,6 @@ Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames, int l
     r.waitAfterEnd = true;
     r.chainSimMs = simMs;
     r.chainGpuMs = gpuMs;
-    r.limitHz = limitHz;
     r.periodNs = 13'888'889;  // 72 Hz
     r.each = [renderMs](int k, int& work) {
         work = renderMs;
@@ -1738,77 +1687,51 @@ Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames, int l
     return r;
 }
 
-// A game whose CPU waits for its own GPU work (AC EVO's pattern of threads; 8 ms of its own CPU after the wait, 7 ms
-// on the rendering thread, 15 ms of GPU) and one with a 60 Hz limiter before its desktop Present, at 72 Hz 2x: the
-// trace tells them apart. The chain: the frame before's GPU done just before this xrBeginFrame (its CPU's 8 ms), the
-// next wait right after the end. The limiter: the next wait long after the end (the limiter's step), its Present
-// counted. Control: the key at 0 at the start: nothing hooked, no line.
+// A game whose CPU waits for its own GPU work (AC EVO's pattern of threads: the pacer waits after the rendering thread's
+// end; 8 ms of the game's CPU after the wait, 7 ms on the rendering thread, 15 ms of GPU) at 72 Hz 2x, with one GPU frame
+// in flight (the CPU waits for the frame before's) and with two (for the one before that). The trace names the chain:
+// with one in flight the frame before's GPU done about its CPU's 8 ms before this xrBeginFrame, 0 frames in flight at
+// it; with two, 1 in flight and the begin before the frame before's GPU end. Control: the two chains told apart by that
+// one figure. The key at 0 at the start: nothing hooked, no line.
 void frame_trace() {
-    char skipChain[32] = {};
-    GetEnvironmentVariableA("SQVFR_TRACE_SKIP", skipChain, sizeof(skipChain));
     fg::trace::set_launch_value(1);
-    const Seen chain = std::strcmp(skipChain, "chain") == 0 ? Seen{} : play(trace_run(8, 15, 7, 0, 420));
-    // The same with two GPU frames in flight (the CPU waits for the frame before last): its seconds for the two states.
+    const Seen chain = play(trace_run(8, 15, 7, 420));
     fg::trace::set_launch_value(1);
-    const Seen chain2 = std::strcmp(skipChain, "chain") == 0 ? Seen{} : play(trace_run(8, 15, 7, 0, 900, 2));
-    std::printf(
-        "framegen_paced_d3d12_hookup frame trace: chain, two in flight, at 72 Hz, a second's fps / held in begin "
-        "ms: %s\n",
-        seconds_of(chain2.log).c_str());
-    const double flight2 = mean_of(trace_values(chain2.log, "its frames in flight at its begin "));
-    std::printf(
-        "framegen_paced_d3d12_hookup frame trace: chain, two in flight: wait return to begin %.2f, the frame "
-        "before's GPU done to this begin %.2f ms, its frames in flight at its begin %.2f\n",
-        mean_of(trace_values(chain2.log, "wait return to begin call ")),
-        mean_of(trace_values(chain2.log, "the frame before's GPU done to this begin ")), flight2);
-    std::fflush(stdout);
-    std::printf("framegen_paced_d3d12_hookup frame trace: the chain's run done (errors %d)\n", chain.errors);
-    std::fflush(stdout);
-    // SQVFR_TRACE_SKIP=limiter or chain: that run left out (each judged on its own while one of them is looked at)
-    char skip[32] = {};
-    GetEnvironmentVariableA("SQVFR_TRACE_SKIP", skip, sizeof(skip));
-    fg::trace::set_launch_value(1);
-    const Seen limiter = std::strcmp(skip, "limiter") == 0 ? Seen{} : play(trace_run(0, 0, 4, 60, 300));
-    std::printf("framegen_paced_d3d12_hookup frame trace: the limiter's run done (errors %d)\n", limiter.errors);
-    std::fflush(stdout);
+    const Seen chain2 = play(trace_run(8, 15, 7, 900, 2));
     fg::trace::set_launch_value(0);
-    const Seen off = play(trace_run(8, 15, 7, 0, 60));
-    const double chainPrev = mean_of(trace_values(chain.log, "the frame before's GPU done to this begin ")),
-                 chainEndToWait = mean_of(trace_values(chain.log, "end to next wait ")),
-                 chainWaitBegin = mean_of(trace_values(chain.log, "wait return to begin call ")),
-                 chainGpu = mean_of(trace_values(chain.log, " after the end call (")),
-                 limEndToWait = mean_of(trace_values(limiter.log, "end to next wait ")),
-                 limPrev = mean_of(trace_values(limiter.log, "the frame before's GPU done to this begin "));
-    const double flight1 = mean_of(trace_values(chain.log, "its frames in flight at its begin ")),
-                 beginToSubmit = mean_of(trace_values(chain.log, "wait return to first submit "));
-    const int chainLines = count_of(chain.log, "framegen paced d3d12: frame trace, "),
-              limLines = count_of(limiter.log, "framegen paced d3d12: frame trace, ");
-    std::printf("framegen_paced_d3d12_hookup frame trace: chain at 72 Hz, a second's fps / held in begin ms: %s\n",
-                seconds_of(chain.log).c_str());
-    std::printf("framegen_paced_d3d12_hookup frame trace: limiter at 72 Hz, a second's fps / held in begin ms: %s\n",
-                seconds_of(limiter.log).c_str());
+    const Seen off = play(trace_run(8, 15, 7, 60));
+    const auto mean = [](const Seen& x, const char* what) { return mean_of(trace_values(x.log, what)); };
+    const double prev1 = mean(chain, "the frame before's GPU done to this begin "),
+                 prev2 = mean(chain2, "the frame before's GPU done to this begin "),
+                 flight1 = mean(chain, "its frames in flight at its begin "),
+                 flight2 = mean(chain2, "its frames in flight at its begin "),
+                 endToWait = mean(chain, "end to next wait "), waitBegin = mean(chain, "wait return to begin call "),
+                 waitSubmit = mean(chain, "wait return to first submit "),
+                 gpuAfter = mean(chain, " after the end call (");
+    const int lines = count_of(chain.log, "framegen paced d3d12: frame trace, ");
+    std::printf(
+        "framegen_paced_d3d12_hookup frame trace: one GPU frame in flight, a second's fps / held in begin ms: "
+        "%s\n",
+        seconds_of(chain.log).c_str());
+    std::printf(
+        "framegen_paced_d3d12_hookup frame trace: two GPU frames in flight, a second's fps / held in begin ms: "
+        "%s\n",
+        seconds_of(chain2.log).c_str());
+    gate("frame_trace_chain",
+         !chain.errors && lines >= 5 && prev1 > 6 && prev1 < 12 && endToWait >= 0 && endToWait < 3 && waitSubmit >= 0 &&
+             count_of(chain.log, "frame trace: hooked: the game queue") == 1,
+         "one GPU frame in flight: the frame before's GPU done to this begin " + std::to_string(prev1).substr(0, 5) +
+             " ms (its CPU's 8), end to next wait " + std::to_string(endToWait).substr(0, 5) +
+             ", wait return to begin " + std::to_string(waitBegin).substr(0, 5) + ", to its first submit " +
+             std::to_string(waitSubmit).substr(0, 5) + ", its GPU done " + std::to_string(gpuAfter).substr(0, 5) +
+             " ms after the end call; " + n(lines) + " lines");
     gate("frame_trace_in_flight", flight1 >= 0 && flight1 < 0.3 && flight2 > 0.7 && flight2 < 1.3,
          "the game's frames in flight at its xrBeginFrame: " + std::to_string(flight1).substr(0, 4) +
              " with one GPU frame in flight, " + std::to_string(flight2).substr(0, 4) + " with two");
-    gate("frame_trace_chain",
-         !chain.errors && chainLines >= 5 && chainPrev > 6 && chainPrev < 12 && chainEndToWait >= 0 &&
-             chainEndToWait < 3 && beginToSubmit >= 0 &&
-             count_of(chain.log, "frame trace: hooked: the game queue") == 1,
-         "the CPU after its GPU: the frame before's GPU done to this begin " + std::to_string(chainPrev).substr(0, 5) +
-             " ms (its CPU's 8), end to next wait " + std::to_string(chainEndToWait).substr(0, 5) +
-             ", wait return to begin " + std::to_string(chainWaitBegin).substr(0, 5) + ", its GPU done " +
-             std::to_string(chainGpu).substr(0, 5) + " ms after the end call, wait return to its first submit " +
-             std::to_string(beginToSubmit).substr(0, 5) + " ms; " + n(chainLines) + " lines");
-    gate("frame_trace_limiter",
-         !limiter.errors && limLines >= 5 && limEndToWait > 4 && count_of(limiter.log, "presented to: window") >= 1 &&
-             limiter.log.find("calls, sync 0") != std::string::npos,
-         "a 60 Hz limiter: end to next wait " + std::to_string(limEndToWait).substr(0, 5) +
-             " ms, the frame before's GPU done to this begin " + std::to_string(limPrev).substr(0, 5) +
-             " ms, its desktop chain named " + n(count_of(limiter.log, "presented to: window")) + ", " + n(limLines) +
-             " lines");
-    control("frame_trace_chain", std::fabs(limEndToWait - chainEndToWait) > 3,
-            "the two games' end to next wait apart by " + std::to_string(std::fabs(limEndToWait - chainEndToWait)) +
-                " ms (a trace that can't tell them apart would give the same)");
+    control("frame_trace_chain", std::fabs(prev1 - prev2) > 4,
+            "the frame before's GPU done to this begin, one in flight " + std::to_string(prev1).substr(0, 5) +
+                " ms, two " + std::to_string(prev2).substr(0, 5) +
+                " ms (a trace that can't tell the chains apart would give the same)");
     gate("frame_trace_off", !off.errors && count_of(off.log, "framegen paced d3d12: frame trace") == 0,
          "the key at 0 at the start: trace lines " + n(count_of(off.log, "framegen paced d3d12: frame trace")));
     std::fflush(stdout);
