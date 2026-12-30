@@ -380,7 +380,9 @@ bool removalExpected = false;  // (the harness control's run: its device removed
 class SplitWait {
   public:
     // `afterEnd`: the next wait once frame N ended (AC EVO's game thread waits in its own code for its rendering
-    // thread), else once it began; `cpuMs` of the waiting thread's own work after each wait.
+    // thread), else once it began. `cpuMs`: the waiting thread hands its frame on, then works so long on the CPU (a
+    // game thread a frame ahead of its renderer), and waits again once the rendering thread took that frame, so its
+    // work and our hold on the rendering thread overlap.
     void start(XrSession session, int switchAt, bool afterEnd = false, int cpuMs = 0) {
         session_ = session;
         afterEnd_ = afterEnd;
@@ -398,6 +400,8 @@ class SplitWait {
         if (ready_.empty()) return false;
         st = ready_.front();
         ready_.pop_front();
+        ++taken_;
+        cv_.notify_all();
         return true;
     }
     void begun() {
@@ -428,7 +432,7 @@ class SplitWait {
         for (;;) {
             {
                 std::unique_lock lock(m_);
-                cv_.wait(lock, [&] { return quit_ || asked_ <= (afterEnd_ ? ended_ : begun_); });
+                cv_.wait(lock, [&] { return quit_ || asked_ <= (cpuMs_ ? taken_ : afterEnd_ ? ended_ : begun_); });
                 if (quit_) return;
                 if (asked_ == stopAt) {  // the next waits on a new thread
                     threads_.emplace_back([this] { run(INT32_MAX); });
@@ -438,18 +442,20 @@ class SplitWait {
             }
             XrFrameState st{XR_TYPE_FRAME_STATE};
             const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
+            {
+                std::lock_guard lock(m_);
+                if (XR_FAILED(r)) {
+                    quit_ = true;
+                } else {
+                    ready_.push_back(st);
+                }
+                cv_.notify_all();
+            }
             if (cpuMs_) {  // (its own work: on the CPU, not a sleep)
                 const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(cpuMs_);
                 while (std::chrono::steady_clock::now() < until) {
                 }
             }
-            std::lock_guard lock(m_);
-            if (XR_FAILED(r)) {
-                quit_ = true;
-            } else {
-                ready_.push_back(st);
-            }
-            cv_.notify_all();
         }
     }
     XrSession session_ = XR_NULL_HANDLE;
@@ -457,7 +463,7 @@ class SplitWait {
     std::condition_variable cv_;
     std::deque<XrFrameState> ready_;
     std::deque<std::thread> threads_;  // (under m_)
-    int asked_ = 0, begun_ = 0, ended_ = 0, cpuMs_ = 0;
+    int asked_ = 0, begun_ = 0, ended_ = 0, taken_ = 0, cpuMs_ = 0;
     bool quit_ = false, afterEnd_ = false;
 };
 
