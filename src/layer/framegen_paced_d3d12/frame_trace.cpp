@@ -18,6 +18,8 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <share.h>
+
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -342,7 +344,7 @@ void open_csv() {
     swprintf(name, std::size(name), L"frame-trace-%04d%02d%02d-%02d%02d%02d.csv", t.wYear, t.wMonth, t.wDay, t.wHour,
              t.wMinute, t.wSecond);
     csvPath = log_directory() + L"\\" + name;
-    if (_wfopen_s(&csvFile, csvPath.c_str(), L"w") != 0) csvFile = nullptr;
+    csvFile = _wfsopen(csvPath.c_str(), L"w", _SH_DENYNO);  // (readable while it is written)
     csvBytes = 0;
     if (!csvFile) {
         logf("framegen paced d3d12: frame trace: its CSV %ls could not be made", csvPath.c_str());
