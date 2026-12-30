@@ -441,6 +441,9 @@ inline bool obj_spins(const ObjMatrix& now, const ObjMatrix& before, const float
 // A part's volume in its own space: the box of its bounds; a cylinder about its narrowest axis only for a part seen
 // spinning about it (`spins`), its radius enclosing the round outline (the larger of the other two half sizes) and
 // its half width the narrow one. Shape as SQVFR_VOLUME_* (0 box, 3 cylinder).
+// The margin every volume gets past its part's bounds: a surface lying on its bounds (a box-like body's faces) is
+// unprojected from the depth with float and depth error, half of it just outside without one.
+inline constexpr float kObjVolumeMargin = 0.02f;  // metres (the part's own units)
 struct ObjVolumeShape {
     int shape = 0;
     float centre[3] = {}, extents[3] = {}, axis[3] = {};
@@ -455,11 +458,11 @@ inline ObjVolumeShape obj_volume_shape(const float (&lo)[3], const float (&hi)[3
             if (e[k] < e[a]) a = k;
         v.shape = 3;
         v.axis[a] = 1;
-        v.extents[0] = std::max(e[(a + 1) % 3], e[(a + 2) % 3]) * 1.02f;  // radius (a round part's outline)
-        v.extents[1] = std::max(e[a], 0.01f);                             // half its width along the axis
+        v.extents[0] = std::max(e[(a + 1) % 3], e[(a + 2) % 3]) * 1.02f + kObjVolumeMargin;  // radius (round)
+        v.extents[1] = std::max(e[a], 0.01f) + kObjVolumeMargin;  // half its width along the axis
         return v;
     }
-    for (int k = 0; k < 3; ++k) v.extents[k] = std::max(e[k], 0.01f);
+    for (int k = 0; k < 3; ++k) v.extents[k] = std::max(e[k], 0.01f) + kObjVolumeMargin;
     return v;
 }
 // The draws of this frame that become volumes, one per draw: by size on screen over distance, at most `most` (the

@@ -348,6 +348,14 @@ float camera_z(int f) {
 }
 float camZ = 0;
 int ownSlot = -1;
+// The real apply()'s scene: two cars right ahead (draws 0 and 1): one at our speed 8 m ahead, one 3 m to the right
+// gaining `gain` a frame on it; their rear faces fill the depth.
+bool realScene = false;
+float gain = 0.5f;
+int realFrom = 0;
+float car_z(int i, int f) {  // (its centre)
+    return camera_z(f) + 10.3f + (i == 1 ? gain * static_cast<float>(f - realFrom) : 0.0f);
+}
 bool relativeWorlds = false, submitTwice = false;
 
 double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
@@ -356,6 +364,9 @@ double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     for (int i = 0; i < n; ++i) {
         Obj now = scene_obj(i, f, moving, 1.5f), before = scene_obj(i, f - lateBy, moving, 1.5f);
         if (i == ownSlot) now.x = before.x = 0, now.z = camera_z(f) + 0.5f, before.z = camera_z(f - lateBy) + 0.5f;
+        if (realScene && i < 2)
+            now.x = before.x = i == 0 ? 0.0f : 3.0f, now.yaw = before.yaw = 0, now.z = car_z(i, f),
+            before.z = car_z(i, f - lateBy);
         if (relativeWorlds)  // (each frame's world about its own camera: prevWorld the frame before's as it was)
             now.z -= camZ, before.z -= camera_z(f - lateBy);
         const mv::ObjDraw d = draw_of(now, before);
@@ -648,7 +659,175 @@ void spin_and_budget() {
                 " of 30 (the plan with no part share left out " + std::to_string(flat.leftOut) + ")");
 }
 
+// ---- B: loose boxes. A scene on the CPU: a camera 1.1 m over the road, cars ahead and beside us. Each part's
+// surface (boxes, wheels as cylinders, thin wings) against the volumes made from the parts' bounds (boxes; wheels seen
+// spinning as cylinders). Each pixel's point (its surface, or the road) goes to the smallest volume holding it, as
+// apply() does. Measured: a car's pixels caught by its own volumes, road pixels caught by a car's.
+struct Solid {
+    int car;        // -1: none
+    bool cylinder;  // about x (a wheel)
+    float c[3], e[3];
+};
+// The ray (origin o, direction d) against a solid: the distance to its first hit, or -1.
+float hit_solid(const Solid& s, const float (&o)[3], const float (&d)[3]) {
+    if (!s.cylinder) {
+        float t0 = 0, t1 = 1e30f;
+        for (int k = 0; k < 3; ++k) {
+            const float lo = s.c[k] - s.e[k], hi = s.c[k] + s.e[k];
+            if (std::fabs(d[k]) < 1e-9f) {
+                if (o[k] < lo || o[k] > hi) return -1;
+                continue;
+            }
+            float a = (lo - o[k]) / d[k], bb = (hi - o[k]) / d[k];
+            if (a > bb) std::swap(a, bb);
+            t0 = std::max(t0, a), t1 = std::min(t1, bb);
+        }
+        return t0 <= t1 && t0 > 0 ? t0 : -1;
+    }
+    // (a cylinder about x: radius e[1], half width e[0])
+    const float oy = o[1] - s.c[1], oz = o[2] - s.c[2];
+    const float A = d[1] * d[1] + d[2] * d[2], B = 2 * (oy * d[1] + oz * d[2]), C = oy * oy + oz * oz - s.e[1] * s.e[1];
+    float best = -1;
+    if (A > 1e-12f) {
+        const float disc = B * B - 4 * A * C;
+        if (disc >= 0)
+            for (float t : {(-B - std::sqrt(disc)) / (2 * A), (-B + std::sqrt(disc)) / (2 * A)})
+                if (t > 0 && std::fabs(o[0] + t * d[0] - s.c[0]) <= s.e[0] && (best < 0 || t < best)) best = t;
+    }
+    for (float sx : {-1.0f, 1.0f})  // (its two faces)
+        if (std::fabs(d[0]) > 1e-9f) {
+            const float t = (s.c[0] + sx * s.e[0] - o[0]) / d[0];
+            const float y = o[1] + t * d[1] - s.c[1], z = o[2] + t * d[2] - s.c[2];
+            if (t > 0 && y * y + z * z <= s.e[1] * s.e[1] && (best < 0 || t < best)) best = t;
+        }
+    return best;
+}
+struct Scene {
+    std::vector<Solid> surfaces;  // what is drawn
+    std::vector<Solid> volumes;   // what the route hands (from the parts' bounds)
+};
+// A part: its surface (`s`) and its bounds box (`b`, a draw's bounds: lo/hi about the same centre system).
+void part(Scene& sc, int car, float x, float z, Solid s, const Solid* bounds = nullptr) {
+    s.car = car, s.c[0] += x, s.c[2] += z;
+    sc.surfaces.push_back(s);
+    Solid v = bounds ? *bounds : s;
+    v.car = car, v.c[0] += bounds ? x : 0, v.c[2] += bounds ? z : 0;
+    if (bounds == nullptr) v.c[0] = s.c[0], v.c[2] = s.c[2];
+    for (float& e : v.e) e += mv::kObjVolumeMargin;  // (as obj_volume_shape hands them)
+    sc.volumes.push_back(v);
+}
+void wheels(Scene& sc, int car, float x, float z, float track, float base, float r, float w) {
+    for (float sx : {-1.0f, 1.0f})
+        for (float sz : {-1.0f, 1.0f}) part(sc, car, x + sx * track, z + sz * base, {0, true, {0, r, 0}, {w, r, r}});
+}
+// A formula-like car (`joined`: the body drawn as one draw: its bounds the tub, nose and sidepods' union).
+void formula(Scene& sc, int car, float x, float z, bool joined) {
+    const Solid nose{0, false, {0, 0.25f, 1.6f}, {0.15f, 0.15f, 0.9f}};
+    const Solid tub{0, false, {0, 0.4f, 0.0f}, {0.4f, 0.35f, 0.8f}};
+    const Solid pods{0, false, {0, 0.3f, -1.4f}, {0.7f, 0.27f, 1.0f}};
+    const Solid body{0, false, {0, 0.4f, 0.1f}, {0.7f, 0.37f, 2.4f}};  // (their union's box)
+    if (joined) {
+        part(sc, car, x, z, nose, &body), sc.volumes.pop_back();
+        part(sc, car, x, z, tub, &body), sc.volumes.pop_back();
+        part(sc, car, x, z, pods, &body);
+    } else {
+        part(sc, car, x, z, nose), part(sc, car, x, z, tub), part(sc, car, x, z, pods);
+    }
+    part(sc, car, x, z, {0, false, {0, 0.1f, 2.6f}, {0.9f, 0.05f, 0.25f}});    // front wing
+    part(sc, car, x, z, {0, false, {0, 0.95f, -2.4f}, {0.5f, 0.12f, 0.2f}});   // rear wing
+    part(sc, car, x, z, {0, false, {0, 0.85f, 0.25f}, {0.3f, 0.05f, 0.35f}});  // halo
+    wheels(sc, car, x, z, 0.8f, 1.6f, 0.33f, 0.15f);
+}
+void gt(Scene& sc, int car, float x, float z) {
+    part(sc, car, x, z, {0, false, {0, 0.65f, 0}, {1.0f, 0.6f, 2.3f}});           // body
+    part(sc, car, x, z, {0, false, {0, 1.35f, -2.1f}, {0.9f, 0.05f, 0.2f}});      // big wing
+    part(sc, car, x, z, {0, false, {0, 0.06f, 2.3f}, {0.9f, 0.02f, 0.1f}});       // splitter
+    part(sc, car, x, z, {0, false, {1.05f, 1.0f, 0.8f}, {0.08f, 0.05f, 0.06f}});  // mirror housings
+    part(sc, car, x, z, {0, false, {-1.05f, 1.0f, 0.8f}, {0.08f, 0.05f, 0.06f}});
+    wheels(sc, car, x, z, 0.85f, 1.35f, 0.34f, 0.17f);
+}
+void suv(Scene& sc, int car, float x, float z) {
+    part(sc, car, x, z, {0, false, {0, 1.1f, 0}, {1.0f, 0.7f, 2.4f}});  // body (0.4 m clearance)
+    wheels(sc, car, x, z, 0.85f, 1.45f, 0.4f, 0.13f);
+}
+struct Coverage {
+    uint32_t carPx = 0, carOwn = 0, carWrong = 0, roadPx = 0, roadCaught = 0;
+};
+// The camera at (0, 1.1, 0) looking along +z, 90 degrees wide, w x h pixels; road pixels counted only below the
+// horizon within `roadFar` metres.
+Coverage measure(const Scene& sc, int w, int h, float roadFar = 40) {
+    Coverage cv;
+    const float o[3] = {0, 1.1f, 0};
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float d[3] = {(x + 0.5f) / w * 2 - 1, (1 - (y + 0.5f) / h * 2) * h / w, 1};
+            float best = 1e30f;
+            int car = -1;
+            for (const Solid& s : sc.surfaces) {
+                const float t = hit_solid(s, o, d);
+                if (t > 0 && t < best) best = t, car = s.car;
+            }
+            const bool road = car < 0 && d[1] < 0 && -o[1] / d[1] < roadFar;
+            if (road) best = -o[1] / d[1];
+            if (car < 0 && !road) continue;
+            const float p[3] = {o[0] + best * d[0], o[1] + best * d[1], o[2] + best * d[2]};
+            float smallest = 1e30f;
+            int got = -1;
+            for (const Solid& v : sc.volumes) {
+                bool in;
+                if (v.cylinder) {
+                    const float dy = p[1] - v.c[1], dz = p[2] - v.c[2];
+                    in = std::fabs(p[0] - v.c[0]) <= v.e[0] && dy * dy + dz * dz <= v.e[1] * v.e[1];
+                } else {
+                    in = std::fabs(p[0] - v.c[0]) <= v.e[0] && std::fabs(p[1] - v.c[1]) <= v.e[1] &&
+                         std::fabs(p[2] - v.c[2]) <= v.e[2];
+                }
+                const float size = v.cylinder ? 3.14159f * v.e[1] * v.e[1] * 2 * v.e[0] : 8 * v.e[0] * v.e[1] * v.e[2];
+                if (in && size < smallest) smallest = size, got = v.car;
+            }
+            if (car >= 0) {
+                ++cv.carPx;
+                cv.carOwn += got == car ? 1 : 0, cv.carWrong += got >= 0 && got != car ? 1 : 0;
+            } else {
+                ++cv.roadPx;
+                cv.roadCaught += got >= 0 ? 1 : 0;
+            }
+        }
+    return cv;
+}
+std::string pct(uint32_t a, uint32_t b) {
+    char t[32];
+    std::snprintf(t, sizeof(t), "%.2f%%", b ? 100.0 * a / b : 0.0);
+    return t;
+}
+void loose_boxes() {
+    // Cars ahead and beside us: a formula 8 m ahead, a GT with a big wing 2.6 m to the right and 10 m ahead, an SUV to
+    // the left at 12 m, overlapping on screen; three more of each far ahead (30-45 m): 12 cars.
+    const auto build = [](bool joined) {
+        Scene sc;
+        formula(sc, 0, 0, 8, joined), gt(sc, 1, 2.6f, 10), suv(sc, 2, -2.7f, 12);
+        if (joined)  // (the control: bounds padded below the floor, as a mesh with its suspension at full droop)
+            for (Solid& v : sc.volumes)
+                if (!v.cylinder) v.e[1] += 0.06f, v.c[1] -= 0.06f;
+        for (int k = 0; k < 3; ++k)
+            formula(sc, 3 + 3 * k, -3 + 3.0f * k, 30 + 5.0f * k, joined),
+                gt(sc, 4 + 3 * k, 3 - 2.5f * k, 33 + 4.0f * k), suv(sc, 5 + 3 * k, -1 + 2.0f * k, 36 + 3.0f * k);
+        return sc;
+    };
+    const Coverage parts = measure(build(false), 320, 180), joined = measure(build(true), 320, 180);
+    gate("loose_boxes", parts.carOwn * 1000 >= parts.carPx * 995 && parts.roadCaught * 1000 <= parts.roadPx * 5,
+         "12 cars (formula, GT, SUV), each draw's bounds: car pixels " + std::to_string(parts.carPx) +
+             " caught by their own car " + pct(parts.carOwn, parts.carPx) + ", by another " +
+             pct(parts.carWrong, parts.carPx) + "; road pixels " + std::to_string(parts.roadPx) + " caught by a car " +
+             pct(parts.roadCaught, parts.roadPx));
+    control("loose_boxes", joined.roadCaught > parts.roadCaught,
+            "bounds reaching under the road (the bodies as one draw, padded down 12 cm): road caught " +
+                pct(joined.roadCaught, joined.roadPx) + " (" + std::to_string(joined.roadCaught) + " px against " +
+                std::to_string(parts.roadCaught) + ")");
+}
+
 void volume_rules() {
+    loose_boxes();
     spin_and_budget();
     // A wheel's bounds: a cylinder about its narrow axis; a body's: a box. Control: a 10 m block is no wheel.
     const float wlo[3] = {-0.33f, -0.33f, -0.12f}, whi[3] = {0.33f, 0.33f, 0.12f};
@@ -656,8 +835,8 @@ void volume_rules() {
     const mv::ObjVolumeShape w = mv::obj_volume_shape(wlo, whi, true), body = mv::obj_volume_shape(blo, bhi);
     gate("volume_shape",
          w.shape == SQVFR_VOLUME_CYLINDER && w.axis[2] == 1 && w.extents[0] >= 0.33f &&
-             std::fabs(w.extents[1] - 0.12f) < 1e-5f && body.shape == SQVFR_VOLUME_BOX &&
-             std::fabs(body.extents[2] - 2.3f) < 1e-5f,
+             std::fabs(w.extents[1] - (0.12f + mv::kObjVolumeMargin)) < 1e-5f && body.shape == SQVFR_VOLUME_BOX &&
+             std::fabs(body.extents[2] - (2.3f + mv::kObjVolumeMargin)) < 1e-5f,
          "wheel: shape " + std::to_string(w.shape) + " radius " + std::to_string(w.extents[0]) + " half width " +
              std::to_string(w.extents[1]) + "; body: shape " + std::to_string(body.shape));
     // A neighbour 2.5 m beside us at our speed and at +-2 m/s (60 m/s, 45 frames a second): moving, a candidate like
@@ -799,16 +978,61 @@ void write_rows(Gpu& g) {
 }
 
 // The frame's end as msaa_vectors_frame runs it: read-backs in, the next armed, each eye's volumes, the copies.
+ComPtr<ID3D12Resource> realMotion, realDepth, realBack;
+ComPtr<ID3D12Fence> realFence;
+uint64_t realValue = 0;
+constexpr int kReal = 64;
+// The depth a pixel of the real scene shows (d = 0.1 / view z): the cars' rear faces, else far.
+float real_depth(int x, int y, int f) {
+    const float nx = (x + 0.5f) / kReal * 2 - 1, ny = 1 - (y + 0.5f) / kReal * 2;
+    float best = 1000;
+    for (int i = 0; i < 2; ++i) {
+        // (1 cm inside the rear face, well inside its sides: the box's own edges are no part of this check)
+        const float zc = car_z(i, f) - 2.29f - camera_z(f), cx = i == 0 ? 0.0f : 3.0f;
+        const float px = nx * zc, py = ny * zc;
+        if (px >= cx - 0.95f && px <= cx + 0.95f && py >= 0.05f && py <= 1.25f) best = std::min(best, zc);
+    }
+    return 0.1f / best;
+}
+
 void volumes_frame_end(Gpu& g) {
     const uint32_t now = static_cast<uint32_t>(mv::impl::frames.load() + 1);
     mv::impl::vol_frame(now, true);
-    write_rows(g);  // (this frame's camera, as the resolve leaves it)
+    write_rows(g);    // (this frame's camera, as the resolve leaves it)
+    if (realScene) {  // (this frame's depth)
+        std::vector<float> dz(kReal * kReal);
+        const int f = static_cast<int>(camZ / 0.5f + 0.5f);
+        for (int y = 0; y < kReal; ++y)
+            for (int x = 0; x < kReal; ++x) dz[y * kReal + x] = real_depth(x, y, f);
+        std::memcpy(g.mapped + (3ull << 20) + 65536, dz.data(), dz.size() * 4);
+        volAl->Reset();
+        volList->Reset(volAl.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER x{};
+        x.Transition = {realDepth.Get(), 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST};
+        volList->ResourceBarrier(1, &x);
+        D3D12_TEXTURE_COPY_LOCATION dst{realDepth.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, src{};
+        src.pResource = g.up.Get(), src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = {(3ull << 20) + 65536, {DXGI_FORMAT_R32_FLOAT, kReal, kReal, 1, kReal * 4}};
+        volList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+        volList->ResourceBarrier(1, &x);
+        volList->Close();
+        ID3D12CommandList* l[] = {volList.Get()};
+        g.q->ExecuteCommandLists(1, l);
+        g.wait();
+    }
     volAl->Reset();
     volList->Reset(volAl.Get(), nullptr);
     for (int e = 0; e < 2; ++e) {
         mv::impl::VolCall c;
         c.list = volList.Get(), c.eye = e, c.now = now, c.motion = g.ib.Get(), c.depth = g.ib.Get(),
         c.rows = volRows.Get();
+        if (realScene) {
+            if (e) continue;  // (one eye)
+            c.motion = realMotion.Get(), c.depth = realDepth.Get(), c.terms[0] = 0, c.terms[1] = 0.1;
+            c.fence = realFence.Get(), c.fenceValue = realValue + 1;
+        }
         c.rect[2] = c.rect[3] = 64;
         const uint32_t slotAt = (static_cast<uint32_t>(e) * 2 + (now & 1)) * mv::kMvvSlotBytes + 16;
         c.nowOffset = slotAt + 16 * 7, c.beforeOffset = slotAt + 16 * 11, c.identityOffset = mv::kMvvRowsBytes;
@@ -818,7 +1042,48 @@ void volumes_frame_end(Gpu& g) {
     volList->Close();
     ID3D12CommandList* l[] = {volList.Get()};
     g.q->ExecuteCommandLists(1, l);
+    if (realScene) g.q->Signal(realFence.Get(), ++realValue);
     mv::impl::vol_submitted(g.q.Get(), now);
+}
+
+// The real scene's motion texture read back (render px, R16G16_FLOAT), after the frame's work ran.
+std::vector<float> read_motion(Gpu& g) {
+    volAl->Reset();
+    volList->Reset(volAl.Get(), nullptr);
+    D3D12_RESOURCE_BARRIER x{};
+    x.Transition = {realMotion.Get(), 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE};
+    volList->ResourceBarrier(1, &x);
+    D3D12_TEXTURE_COPY_LOCATION src{realMotion.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, dst{};
+    dst.pResource = realBack.Get(), dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = {0, {DXGI_FORMAT_R16G16_FLOAT, kReal, kReal, 1, kReal * 4}};
+    volList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    volList->ResourceBarrier(1, &x);
+    volList->Close();
+    ID3D12CommandList* l[] = {volList.Get()};
+    g.q->ExecuteCommandLists(1, l);
+    g.wait();
+    std::vector<float> out(kReal * kReal * 2);
+    const uint16_t* h = nullptr;
+    realBack->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint16_t**>(&h)));
+    const auto half = [](uint16_t v) {
+        const uint32_t s = (v >> 15) & 1, e = (v >> 10) & 31, m = v & 1023;
+        const float f = e == 0 ? std::ldexp(static_cast<float>(m), -24)
+                               : std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
+        return s ? -f : f;
+    };
+    for (size_t i = 0; i < out.size(); ++i) out[i] = half(h[i]);
+    realBack->Unmap(0, nullptr);
+    return out;
+}
+// The expected vector (render px, to where it was) of the point drawn at pixel (x, y) on car i's rear face, frame f.
+void expected(int i, int x, int y, int f, float& ex, float& ey) {
+    const float nx = (x + 0.5f) / kReal * 2 - 1, ny = 1 - (y + 0.5f) / kReal * 2;
+    const float zc = car_z(i, f) - 2.29f - camera_z(f);
+    const float px = nx * zc, py = ny * zc;
+    const float zb = car_z(i, f - 1) - 2.29f - camera_z(f - 1);  // (the same point a frame before, in view)
+    ex = (px / zb - nx) * kReal / 2, ey = -(py / zb - ny) * kReal / 2;
 }
 
 void volumes(Gpu& g, int& f) {
@@ -935,6 +1200,72 @@ void volumes(Gpu& g, int& f) {
             std::string("camera-relative worlds: proven ") + (rel.proven ? "yes" : "no") + " (" +
                 (rel.offWhy ? rel.offWhy : "") + "), calls since " + std::to_string(fake.calls - relFrom) +
                 "; absolute worlds before: calls " + std::to_string(absCalls - wrongFrom));
+    // The real apply(): two cars ahead, one at our speed, one gaining 22.5 m/s (at 45 frames a second); the car
+    // pixels' vectors against their analytic motion. Control: the world's vectors (as handed, zero) at those pixels.
+    {
+        const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, rb{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                               0,
+                               kReal,
+                               kReal,
+                               1,
+                               1,
+                               DXGI_FORMAT_R16G16_FLOAT,
+                               {1, 0},
+                               D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                               D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                       nullptr, IID_PPV_ARGS(&realMotion));
+        td.Format = DXGI_FORMAT_R32_FLOAT, td.Flags = D3D12_RESOURCE_FLAG_NONE;
+        g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                       nullptr, IID_PPV_ARGS(&realDepth));
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                     0,
+                                     kReal * kReal * 4,
+                                     1,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_UNKNOWN,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                     D3D12_RESOURCE_FLAG_NONE};
+        g.dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                       IID_PPV_ARGS(&realBack));
+        g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&realFence));
+        simqvfr::d3d12_volumes::shaders_wait(60000);
+        mv::object_volumes_apply_for_tests(&simqvfr::d3d12_volumes::apply);
+        realScene = true, realFrom = f;
+        for (int k = 0; k < 14; ++k) frame(g, f++, kN, 30);
+        const mv::VolumesTestCounts rc = mv::object_volumes_counts_for_tests();
+        const std::vector<float> got = read_motion(g);
+        const int fNow = f - 1;
+        double worst = 0, worstWorld = 0;
+        int pixels = 0;
+        for (int y = 0; y < kReal; ++y)
+            for (int x = 0; x < kReal; ++x) {
+                int which = -1;
+                for (int i = 0; i < 2; ++i) {
+                    const float zc = car_z(i, fNow) - 2.29f - camera_z(fNow);
+                    if (std::fabs(real_depth(x, y, fNow) - 0.1f / zc) < 1e-7f) which = i;
+                }
+                if (which < 0) continue;
+                float ex, ey;
+                expected(which, x, y, fNow, ex, ey);
+                const float* v = &got[(y * kReal + x) * 2];
+                worst = std::max(worst, static_cast<double>(std::hypot(v[0] - ex, v[1] - ey)));
+                worstWorld = std::max(worstWorld, static_cast<double>(std::hypot(ex, ey)));
+                ++pixels;
+            }
+        gate("volumes_real_apply", pixels > 50 && worst < 0.05 && rc.drawn > 0,
+             "two cars ahead through apply() (" + std::to_string(rc.drawn) + " calls drawn, proven " +
+                 (rc.proven ? "yes" : "no") + "): " + std::to_string(pixels) + " car pixels, worst error " +
+                 std::to_string(worst) + " px (largest motion " + std::to_string(worstWorld) + " px)");
+        control(
+            "volumes_real_apply", worstWorld > 0.05,
+            "the world's vectors as handed (zero) at those pixels: off by up to " + std::to_string(worstWorld) + " px");
+        realScene = false;
+        mv::object_volumes_apply_for_tests(fake_apply);
+    }
     // The key off: our buffers let go at the frame's end; control: on again, made again.
     mv::set_object_motion(false);
     frame(g, f++, kN, 30);
