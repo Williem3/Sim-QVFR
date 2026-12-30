@@ -67,24 +67,29 @@ uint64_t thread_cycles() {
 void calibrate_cycles() {
     double none = 0;
     if (cyclesPerNs.load() != 0) return;
-    const uint64_t c0 = thread_cycles();
-    const int64_t t0 = clock_ns();
-    while (clock_ns() - t0 < 2'000'000) {
+    // The highest of three spins: one the scheduler took the CPU from counts too few cycles, which would overstate every
+    // CPU time after it.
+    double rate = 0;
+    for (int i = 0; i < 3; ++i) {
+        const uint64_t c0 = thread_cycles();
+        const int64_t t0 = clock_ns();
+        while (clock_ns() - t0 < 2'000'000) {
+        }
+        const uint64_t c1 = thread_cycles();
+        const int64_t t1 = clock_ns();
+        if (t1 > t0 && c1 > c0) rate = std::max(rate, (double)(c1 - c0) / (double)(t1 - t0));
     }
-    const uint64_t c1 = thread_cycles();
-    const int64_t t1 = clock_ns();
-    const double rate = t1 > t0 && c1 > c0 ? (double)(c1 - c0) / (double)(t1 - t0) : 0;
     const bool plausible = rate > 0.3 && rate < 8.0;  // (0.3 to 8 GHz)
     if (!cyclesPerNs.compare_exchange_strong(none, plausible ? rate : -1)) return;
     if (plausible)
         logf(
-            "framegen paced d3d12: automatic: a waiting thread's CPU time from its cycle count (%.3f GHz by a 2 ms "
-            "calibration)",
+            "framegen paced d3d12: automatic: a waiting thread's CPU time from its cycle count (%.3f GHz, the highest "
+            "of three 2 ms calibrations)",
             rate);
     else
         logf(
-            "framegen paced d3d12: automatic: a thread's cycle count isn't plausible as time here (%.3f GHz by a "
-            "2 ms calibration): a waiting thread's wall time counts as its work instead",
+            "framegen paced d3d12: automatic: a thread's cycle count isn't plausible as time here (%.3f GHz, the "
+            "highest of three 2 ms calibrations): a waiting thread's wall time counts as its work instead",
             rate);
 }
 constexpr double kShowEveryMs = 1000;  // a reason that comes and goes: at most a line a second
@@ -290,6 +295,7 @@ void feed_automatic(Session& s, int64_t at, double busy) {
     calls.waitWorkNs = g.waitWorkNs;
     calls.waitCpuNs = g.waitCpuNs;
     calls.waitHoldNs = g.waitHoldNs;
+    if (g.faults.noWaitCpu) calls.waitCpuNs = calls.waitWorkNs = -1;  // (the planted defect: no floor by its CPU)
     calls.renderNs = g.needBeginThread == GetCurrentThreadId() && g.beginCallNs > last ? at - g.beginCallNs : -1;
     calls.renderHeldNs = g.renderHeldNs;
     const int64_t cpuNs = g.faults.summedHolds ? std::max<int64_t>(0, interval - held)
@@ -300,7 +306,7 @@ void feed_automatic(Session& s, int64_t at, double busy) {
     const bool stall = (double)interval > Automatic::kStallPeriods * (double)period;
     if (calls.split && !stall) {
         ++g.need.split;
-        g.need.waitCpuSum += std::max<int64_t>(0, calls.waitCpuNs >= 0 ? calls.waitCpuNs : calls.waitWorkNs);
+        if (calls.waitCpuNs >= 0) g.need.waitCpuSum += calls.waitCpuNs, ++g.need.waitCpus;
         g.need.renderOwnSum += std::max<int64_t>(0, render_own(calls));
         g.need.waitHoldSum += std::max<int64_t>(0, calls.waitHoldNs);
         g.need.renderHeldSum += calls.renderHeldNs;
@@ -520,12 +526,14 @@ void log_window(bool always) {
         logf(
             "framegen paced d3d12: automatic: %.1f s at 2x, %.1f s at the full rate, %d changes; the game's need, %u "
             "frames: CPU %.2f / %.2f ms, GPU %.2f / %.2f ms (average / longest; not known in %u, counted as the "
-            "interval), the full rate under %.2f ms; split threads %u (averages: the waiting thread's CPU %.2f, the "
+            "interval), the full rate under %.2f ms; split threads %u (averages: the waiting thread's CPU %.2f (not "
+            "known in %u), the "
             "rendering thread's own %.2f, held waiting %.2f / rendering %.2f, from our xrBeginFrame's release to the "
             "next xrWaitFrame %.2f ms)",
             t.twoXSeconds, t.fullSeconds, t.switches, need.frames, need.frames ? ms_of(need.cpuSum) / need.frames : 0.0,
             ms_of(need.cpuMax), need.frames ? ms_of(need.gpuSum) / need.frames : 0.0, ms_of(need.gpuMax), need.unknown,
-            ms_of(g.automatic.return_need_ns()), need.split, need.split ? ms_of(need.waitCpuSum) / need.split : 0.0,
+            ms_of(g.automatic.return_need_ns()), need.split,
+            need.waitCpus ? ms_of(need.waitCpuSum) / need.waitCpus : 0.0, need.split - need.waitCpus,
             need.split ? ms_of(need.renderOwnSum) / need.split : 0.0,
             need.split ? ms_of(need.waitHoldSum) / need.split : 0.0,
             need.split ? ms_of(need.renderHeldSum) / need.split : 0.0,

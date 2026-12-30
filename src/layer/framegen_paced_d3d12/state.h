@@ -311,7 +311,7 @@ struct Need {
     // split: the waiting thread's CPU time, the rendering thread's own time, the two holds, from our xrBeginFrame's
     // release to the next xrWaitFrame call (sums; `gaps` of the last)
     int64_t waitCpuSum = 0, renderOwnSum = 0, waitHoldSum = 0, renderHeldSum = 0, gapSum = 0;
-    unsigned gaps = 0;
+    unsigned gaps = 0, waitCpus = 0;  // waitCpus: of the split ones, those with the waiting thread's CPU time known
     void add(int64_t cpuNs, int64_t gpuNs, bool gpuUnknown) {
         ++frames;
         unknown += gpuUnknown;

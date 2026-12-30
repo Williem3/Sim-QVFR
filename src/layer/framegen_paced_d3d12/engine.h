@@ -135,6 +135,7 @@ struct Faults {
     bool imageHoldUncounted = false;   // ... the one in xrWaitSwapchainImage
     bool summedHolds = false;          // the need as the interval less every hold, whichever thread it fell on
     bool wallWaitWork = false;         // split: the waiting thread's wall time as its work, no floor by the holds
+    bool noWaitCpu = false;            // split: the waiting thread's own work never known (no floor by its CPU time)
     bool destroyAfterTimeout = false;  // a swapchain destroyed below after our queue's wait ran out (still copying)
 };
 void set_faults(const Faults& f);

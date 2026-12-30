@@ -1528,29 +1528,34 @@ void automatic_split() {
             "the waiting thread's wall time as its work: to the full rate " +
                 n(count_of(aceWall.log, "automatic: to the full rate")));
 
-    // The same threads with a waiting thread that really computes 25 ms a frame (its CPU time, not a wait): 2x stays,
-    // no change; control: the interval less the sum of both threads' holds goes to the full rate (the rendering
-    // thread held 20 ms in xrBeginFrame while the waiting thread computes: the holds overlap that work).
-    fg::set_begin_hold_for_tests(20);
+    // The same threads with a waiting thread that really computes 25 ms a frame (its CPU time, not a wait), the
+    // rendering thread held 30 ms in xrBeginFrame meanwhile (the holds overlap that work): 2x stays, no change, the need
+    // its 25 ms (the full rate under 16.84). Controls: the interval less the sum of both threads' holds, and the rule
+    // without the waiting thread's CPU time (the interval less the larger hold, about 10 ms): both to the full rate.
+    fg::set_begin_hold_for_tests(30);
     const Seen busy = split_run(2, 200, 0, {}, false, 25);
-    const Seen busySummed = split_run(
-        2, 300, 0,
-        [] {
-            fg::Faults f;
-            f.summedHolds = true;
-            return f;
-        }(),
-        false, 25);
+    const auto with = [](bool summed, bool noCpu) {
+        fg::Faults f;
+        f.summedHolds = summed;
+        f.noWaitCpu = noCpu;
+        return f;
+    };
+    const Seen busySummed = split_run(2, 300, 0, with(true, false), false, 25);
+    const Seen busyNoCpu = split_run(2, 300, 0, with(false, true), false, 25);
     fg::set_begin_hold_for_tests(0);
-    int bl = 0;
-    const double busyNeed = logged_cpu_need(busy.log, bl);
+    int bl = 0, nl = 0;
+    const double busyNeed = logged_cpu_need(busy.log, bl), noCpuNeed = logged_cpu_need(busyNoCpu.log, nl);
     const int busyChanges = count_of(busy.log, "automatic: to the full rate") + count_of(busy.log, "automatic: to 2x");
     gate("automatic_wait_busy", !busy.errors && !busyChanges && busyNeed > 21,
-         "the waiting thread computing 25 ms a frame: changes " + n(busyChanges) + ", the logged CPU need " +
-             std::to_string(busyNeed).substr(0, 5) + " ms");
+         "the waiting thread computing 25 ms a frame, the rendering thread held 30 ms meanwhile: changes " +
+             n(busyChanges) + ", the logged CPU need " + std::to_string(busyNeed).substr(0, 5) + " ms");
     control("automatic_wait_busy", count_of(busySummed.log, "automatic: to the full rate") > 0,
             "the interval less the sum of both threads' holds: to the full rate " +
                 n(count_of(busySummed.log, "automatic: to the full rate")));
+    control("automatic_wait_busy_cpu", count_of(busyNoCpu.log, "automatic: to the full rate") > 0 && noCpuNeed < 14,
+            "without the waiting thread's CPU time: to the full rate " +
+                n(count_of(busyNoCpu.log, "automatic: to the full rate")) + ", the logged need " +
+                std::to_string(noCpuNeed).substr(0, 5) + " ms");
 }
 
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.

@@ -3304,7 +3304,9 @@ Found offline (2026-12-29) in the core's `[experiment] framegen_msaa_vectors`; n
   waiting thread's own CPU time between its waits (its cycle count, calibrated against the clock once; its wall time
   where that isn't plausible, said once), the rendering thread's xrBeginFrame to xrEndFrame less the core's holds
   there, and the interval less the larger of the two threads' holds (never their sum). Nothing for your mod to do.
-  Not yet confirmed in AC EVO itself: the line's gap figure shows whether the core's hold gates its waiting thread.
+  Not yet confirmed in AC EVO itself. The line's gap figure (from the core's xrBeginFrame release to the next
+  xrWaitFrame call) alone doesn't prove that the core's hold gates the waiting thread: it holds the rendering
+  thread's own work as well; read it with the rendering thread's own time beside it.
 - **Field:** none.
 
 ## 12. When working on this as an agent
