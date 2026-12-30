@@ -590,6 +590,7 @@ PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode) {
     s.thin = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_thin", 1, ini) != 0;
     s.reactive = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_reactive", 1, ini) != 0;
     s.fromBefore = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_from_before", 1, ini) != 0;
+    s.dark = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_dark", 1, ini) != 0;
     return s;
 }
 
@@ -597,6 +598,7 @@ void set_picture_settings(const PictureSettings& to) {
     warp12::set_thin(to.thin);  // (each says so on a change)
     warp12::set_reactive(to.reactive);
     warp12::set_from_before(to.fromBefore);
+    warp12::set_dark(to.dark);
     std::lock_guard lock(settingsMutex);
     if (to.warps != current.warps || to.interpolate != current.interpolate || to.dumpFrame != current.dumpFrame)
         logf(

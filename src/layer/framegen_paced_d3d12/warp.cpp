@@ -32,9 +32,14 @@ namespace {
 using Microsoft::WRL::ComPtr;
 namespace w11 = framegen_paced::warp;
 
+std::atomic<bool> beforeByPushForTests{false};   // (the tests' planted defect: set_before_by_push_for_tests)
+std::atomic<bool> beforeHeadOffForTests{false};  // (... set_before_head_term_off_for_tests)
+std::atomic<bool> darkOn{true};
+std::atomic<float> darkFloorForTests{-1}, darkLeastForTests{-1};
+// The colour check's floor under its ratio and the least change it counts (luma), off and on (framegen_paced_d3d12_dark):
+// off the D3D11 warp's.
+constexpr float kDarkFloorOff = 0.02f, kDarkLeastOff = 0, kDarkFloorOn = 0.005f, kDarkLeastOn = 0.004f;
 // t0-t14, u0-u1 (warp_shader.h); t15-t17 the D3D12 block's: the reactive masks, the frame before's eye
-std::atomic<bool> beforeByPushForTests{false};  // (the tests' planted defect: set_before_by_push_for_tests)
-std::atomic<bool> beforeHeadOffForTests{false};                // (... set_before_head_term_off_for_tests)
 constexpr UINT kSrvs = 19, kUavs = 2, kTable = kSrvs + kUavs;  // (t18: the outer view's vectors, raw)
 constexpr UINT kTables = 512;                                  // ~36 frames of two eyes with a focus view each
 constexpr UINT kConstantUnit = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
@@ -302,6 +307,11 @@ WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, 
     k.area[2] = colourW ? 1.0f / (float)colourW : 0.0f;
     k.area[3] = colourH ? 1.0f / (float)colourH : 0.0f;
     k.thin[0] = (float)thin_parts();
+    const bool dark = darkOn.load(std::memory_order_relaxed);
+    const float floorT = darkFloorForTests.load(std::memory_order_relaxed),
+                leastT = darkLeastForTests.load(std::memory_order_relaxed);
+    k.thin[1] = floorT >= 0 ? floorT : dark ? kDarkFloorOn : kDarkFloorOff;
+    k.thin[2] = leastT >= 0 ? leastT : dark ? kDarkLeastOn : kDarkLeastOff;
     // The reactive mask where the view has one, a format the warp reads, and bits that hold anything.
     const int bits = s.outer.reactiveBits;
     const auto readable = [](ID3D12Resource* r) {
@@ -364,6 +374,20 @@ void set_from_before(bool on) {
 }
 bool from_before_on() {
     return fromBeforeOn.load(std::memory_order_relaxed);
+}
+void set_dark(bool on) {
+    if (darkOn.exchange(on) != on)
+        logf("framegen paced d3d12: the colour check in the dark %s (framegen_paced_d3d12_dark=%d)",
+             on ? "on: a dark shadow that keeps pace with its car held as frame N drew it (floor 0.005 luma)"
+                : "off: the D3D11 warp's floor (0.02 luma)",
+             on ? 1 : 0);
+}
+bool dark_on() {
+    return darkOn.load(std::memory_order_relaxed);
+}
+void set_dark_for_tests(float floor, float least) {
+    darkFloorForTests.store(floor);
+    darkLeastForTests.store(least);
 }
 int thin_parts() {
     const int t = thinPartsForTests.load(std::memory_order_relaxed);

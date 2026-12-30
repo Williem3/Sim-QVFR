@@ -1398,10 +1398,12 @@ target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${C
 # (tests/framegen_paced_d3d12_hookup_test.cpp). Its optical flow on WARP against D3D11's flow_cs, with a fake unit that
 # refuses at each step or never signals, each check with its planted defect; NVIDIA's unit on the card only with
 # SIM_QVFR_NVOF_CARD=1 (tests/framegen_paced_d3d12_flow_test.cpp). Its stand-ins never taken for the game's targets by
-# the multi-view service with its real hooks on (tests/framegen_paced_d3d12_rooms_test.cpp).
+# the multi-view service with its real hooks on (tests/framegen_paced_d3d12_rooms_test.cpp). A game's dumps
+# (framegen_paced_dump) replayed with SQVFR_PACED_DUMP_DIR, skipped without (tests/framegen_paced_d3d12_dump_replay_test.cpp).
 foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_warp_test
         framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test framegen_paced_d3d12_sizes_test
-        framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_paced_d3d12_thin_test)
+        framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_paced_d3d12_thin_test
+        framegen_paced_d3d12_dump_replay_test)
   sim_qvfr_test(${_paced12} tests/${_paced12}.cpp)
   target_include_directories(${_paced12} PRIVATE src ${THIRD_PARTY}/openxr/include)
   target_compile_definitions(${_paced12} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -2643,6 +2645,7 @@ set(SIM_QVFR_GPU_TESTS
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test d3d12_multiview_framegen_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_thin_test
+  framegen_paced_d3d12_dump_replay_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
   framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
@@ -2668,6 +2671,8 @@ set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 # Assetto Corsa's player features: 15 sessions, eight of them past the verdict's 600 scene frames (about two minutes
 # alone).
 set_tests_properties(ac_player_warp_test PROPERTIES TIMEOUT 900)
+# A game's dumps replayed at the eye's full size on WARP (with SQVFR_PACED_DUMP_DIR; skipped at once without).
+set_tests_properties(framegen_paced_d3d12_dump_replay_test PROPERTIES TIMEOUT 1800)
 add_test(NAME mod_api_shim_test COMMAND mod_api_shim_test)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

@@ -242,6 +242,7 @@ void live(const LiveSettings& settings) {
     p.thin = settings.fgPacedThin;
     p.reactive = settings.fgPacedReactive;
     p.fromBefore = settings.fgPacedFromBefore;
+    p.dark = settings.fgPacedDark;
     p.dumpFrame = settings.fgPacedDump;
     p.dumpCount = settings.fgPacedDumpCount;
     set_picture_settings(p);

@@ -82,7 +82,8 @@ struct EyeSource {
 struct WarpCb {
     float outTan[4], outerTan[4], focusTan[4], size[4], focus[4], jit[4], thr[4], pushInfo[4], hist[4];
     float hrot[3][4], drift[4], look[4], area[4], focusTurn[3][4];
-    float thin[4];        // (D3D12 only from here: warp_shader.h's SQVFR_PACED_D3D12 block) x: its bits
+    float thin[4];  // (D3D12 only from here: warp_shader.h's SQVFR_PACED_D3D12 block) x: its bits; y z: the colour
+                    // check's floor and least change (luma)
     float react[4];       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1 by value)
     float beforeArea[4];  // the frame before's eye kept: xy its corner, zw 1 / its texture's size (0: none)
     float vecUnit[4];     // xy the outer view's vectors' texels per its pixel; z 1: the tests' planted defect;
@@ -96,6 +97,12 @@ void set_reactive(bool on);
 bool reactive_on();
 void set_from_before(bool on);
 bool from_before_on();
+// [experiment] framegen_paced_d3d12_dark (live, 1): the colour check's floor lowered so a dark shadow that keeps pace
+// with its car, over a road that moves, holds as frame N drew it (off: the D3D11 warp's). Any thread.
+void set_dark(bool on);
+bool dark_on();
+// (the tests: the colour check's floor and least change, luma; below 0: the switch's)
+void set_dark_for_tests(float floor, float least);
 // (the tests' planted defect: the frame before read where the push alone says, the head's turn and move and the
 // eye's drift left in)
 void set_before_by_push_for_tests(bool on);
