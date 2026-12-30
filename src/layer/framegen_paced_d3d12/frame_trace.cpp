@@ -98,6 +98,7 @@ int64_t secondFrom = 0;
 uint64_t outsideSecond = 0, lateEndsSecond = 0, elsewhereFirstSecond = 0;  // said in the per-second line
 int dumpLeft = 0;
 EngineSecond engine;  // the engine's last second (log_window)
+std::atomic<bool> passedThrough{false};  // the session the game's own (trace_wrap.cpp): no engine second
 // The CSV: one row a second beside the session log, written on the trace's thread, kCsvLimitBytes at most.
 constexpr uint64_t kCsvLimitBytes = 4ull << 20;
 std::wstring csvPath;
@@ -349,12 +350,16 @@ void open_csv() {
         return;
     }
     const std::string head = std::string(
-                                 "time,seconds,game_fps,refreshes_new,refreshes_again,held_in_begin_ms,"
+                                 "time,state,seconds,game_fps,refreshes_new,refreshes_again,held_in_begin_ms,"
                                  "held_to_pace_ms,framegen,picture,mode,") +
                              Summary::csv_header() +
                              ",submissions_outside_a_frame,ends_after_next_wait,first_submissions_elsewhere,"
                              "direct_queue_found";
-    write_csv({head});
+    // (state "passed through": the game's own session; its GPU end is a Signal of the trace's at each xrEndFrame)
+    write_csv(
+        {"# frame trace: a row a second; state 'four views' the paced engine's session, 'passed through' the "
+         "game's own (its GPU end a Signal of the trace's at each xrEndFrame, in the baseline too)",
+         head});
     logf("framegen paced d3d12: frame trace: a row a second also in %ls (%llu MB at most)", csvPath.c_str(),
          (unsigned long long)(kCsvLimitBytes >> 20));
 }
@@ -379,11 +384,17 @@ void finish(Pending& p, std::vector<std::string>& lines) {
         lines.push_back("framegen paced d3d12: frame trace, " + second.text() + tail);
         SYSTEMTIME t;
         GetLocalTime(&t);
-        char head[200];
-        std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,%.2f,%.2f,%llu,%llu,%.3f,%.3f,%s,%s,%s,", t.wHour,
-                      t.wMinute, t.wSecond, t.wMilliseconds, engine.seconds, engine.gameFps,
-                      (unsigned long long)engine.fresh, (unsigned long long)engine.again, engine.heldBeginMs,
-                      engine.heldPaceMs, engine.on ? "on" : "off", engine.twoX ? "2x" : "own rate", engine.mode);
+        char head[240];
+        const double seconds = (double)(now - secondFrom) / 1e9;
+        if (passedThrough)  // (no engine: the game's own frames, nothing of ours in between)
+            std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,passed through,%.2f,%.2f,,,,,off,-,-,", t.wHour,
+                          t.wMinute, t.wSecond, t.wMilliseconds, seconds,
+                          seconds > 0 ? second.frames() / seconds : 0.0);
+        else
+            std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,four views,%.2f,%.2f,%llu,%llu,%.3f,%.3f,%s,%s,%s,",
+                          t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, engine.seconds, engine.gameFps,
+                          (unsigned long long)engine.fresh, (unsigned long long)engine.again, engine.heldBeginMs,
+                          engine.heldPaceMs, engine.on ? "on" : "off", engine.twoX ? "2x" : "own rate", engine.mode);
         char counts[96];
         std::snprintf(counts, sizeof(counts), ",%llu,%llu,%llu,%d", (unsigned long long)outsideSecond,
                       (unsigned long long)lateEndsSecond, (unsigned long long)elsewhereFirstSecond,
@@ -675,6 +686,21 @@ void end_signal(ID3D12Fence* f, uint64_t v) {
     begun->endFence = f;
     begun->endValue = v;
     begun = nullptr;  // (the frame ended)
+}
+
+void set_passed_through(bool on) {
+    passedThrough = on;
+}
+
+void runtime_end_return() {
+    if (!on()) return;
+    const int64_t now = clock_ns();
+    std::lock_guard lock(m);
+    presenterEnd = now;  // (the runtime's xrEndFrame return stands in for our presenter's)
+}
+
+int launch_value() {
+    return launchValue;
 }
 
 void engine_second(const EngineSecond& e) {

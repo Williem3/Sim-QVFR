@@ -199,6 +199,10 @@ struct EngineSecond {
 void engine_second(const EngineSecond& e);
 // The CSV of this session's seconds (frame-trace-<stamp>.csv beside the log; empty: none).
 std::wstring csv_path();
+// The trace without the paced engine (trace_wrap.cpp): the session the game's own, its runtime's xrEndFrame returned.
+void set_passed_through(bool on);
+void runtime_end_return();
+int launch_value();
 // For the tests (frame_trace_present_test): DXGI's Present hooked as `2` does it (nullptr: done, else why not); the
 // recording switched without a session; the presents the hooks recorded.
 const char* hook_present_for_tests(ID3D12Device* device);

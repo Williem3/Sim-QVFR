@@ -402,7 +402,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/framegen_paced_d3d12/queue.cpp src/layer/framegen_paced_d3d12/warp.cpp
   src/layer/framegen_paced_d3d12/picture.cpp src/layer/framegen_paced_d3d12/moves.cpp
   src/layer/framegen_paced_d3d12/dump.cpp src/layer/framegen_paced_d3d12/flow.cpp
-  src/layer/framegen_paced_d3d12/frame_trace.cpp
+  src/layer/framegen_paced_d3d12/frame_trace.cpp src/layer/framegen_paced_d3d12/trace_wrap.cpp
   src/layer/framegen_paced_d3d12/flow_library.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
   src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/runtime_mark.cpp src/layer/frame_threads.cpp src/layer/mirror/mirror_thread.cpp
