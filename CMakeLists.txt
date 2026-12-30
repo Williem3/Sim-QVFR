@@ -2669,6 +2669,15 @@ foreach(_part IN LISTS SIM_QVFR_MULTIVIEW_PARTS)
     PROCESSORS 3
     TIMEOUT 300)
 endforeach()
+# The D3D12 paced presenter's scenes in two entries of the same program, each under the 300 s of the gpu tests: its
+# refresh scenes (about 130 s) alone, and the rest (tests/framegen_paced_d3d12_presenter_test.cpp SQVFR_PRESENTER_PART).
+set_property(TEST framegen_paced_d3d12_presenter_test APPEND PROPERTY ENVIRONMENT "SQVFR_PRESENTER_PART=rest")
+file(TO_NATIVE_PATH ${_scratch_root}/framegen_paced_d3d12_presenter_refresh_test _scratch)
+list(APPEND _scratch_folders ${_scratch})
+add_test(NAME framegen_paced_d3d12_presenter_refresh_test COMMAND sim_qvfr_tests framegen_paced_d3d12_presenter_test)
+set_tests_properties(framegen_paced_d3d12_presenter_refresh_test PROPERTIES
+  ENVIRONMENT "TEMP=${_scratch};TMP=${_scratch};SIM_QVFR_LOG=${_scratch}\\test.log;SQVFR_PRESENTER_PART=refresh"
+  FIXTURES_REQUIRED test_scratch)
 add_test(NAME d3d12_multiview_parts_test COMMAND sim_qvfr_tests d3d12_multiview_test --check-parts
   ${SIM_QVFR_MULTIVIEW_PARTS})
 set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
@@ -2682,7 +2691,8 @@ set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
 # - framegen_paced_d3d12_flow_test's late_off needs its first look at a hung run within 100 ms of the run.
 # All passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
-  framegen_paced_d3d12_hookup_test framegen_paced_d3d12_flow_test PROPERTIES RUN_SERIAL TRUE)
+  framegen_paced_d3d12_presenter_refresh_test framegen_paced_d3d12_hookup_test framegen_paced_d3d12_flow_test
+  PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
@@ -2691,6 +2701,7 @@ set(SIM_QVFR_GPU_TESTS
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test d3d12_multiview_framegen_test object_motion_test object_volumes_motion_test object_volumes_head_test object_volumes_wheel_test object_volumes_cars_test object_volumes_relative_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_thin_test
+  framegen_paced_d3d12_presenter_refresh_test
   framegen_paced_d3d12_dump_replay_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
   framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test vectors_volumes_d3d12_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
