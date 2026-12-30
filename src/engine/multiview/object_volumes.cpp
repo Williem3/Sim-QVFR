@@ -64,7 +64,8 @@ struct VolList {
 };
 struct VolFrame {  // the draws of one frame stamp being recorded (by its parity)
     std::atomic<uint32_t> stamp{0};
-    std::atomic<uint32_t> slots{0}, overflow{0}, unseen{0}, inPass{0}, inBundle{0}, listsFull{0}, otherPass{0};
+    std::atomic<uint32_t> slots{0}, overflow{0}, unseen{0}, inPass{0}, inBundle{0}, listsFull{0}, otherPass{0},
+        predicated{0};
     uint64_t mesh[kVolSlots] = {};
     uint8_t listOf[kVolSlots] = {};
     SRWLOCK listLock = SRWLOCK_INIT;  // (lists: a new one added by a draw, submissions counted)
@@ -113,7 +114,7 @@ struct Vol {
     struct Second {                                     // (the once-a-second line's counts)
         ULONGLONG at = 0;
         uint32_t frames = 0, copied = 0, overflow = 0, listsFull = 0, unseen = 0, inPass = 0, inBundle = 0,
-                 otherPass = 0;
+                 otherPass = 0, predicated = 0;
         uint32_t calls = 0, unprovenFrames = 0, retired = 0, readBacks = 0;
         double learnUs = 0;
     } sec;
@@ -445,6 +446,8 @@ void vol_draw(List* l, ListState& s, UINT indices, UINT startIndex, INT baseVert
     if (!va || !s.hasIb) return;
     // (no copy of ours inside a render pass or in a bundle: a bundle replayed later would write into our blocks)
     if (s.renderPass) return void(f.inPass.fetch_add(1, std::memory_order_relaxed));
+    // (a predicated draw: our copy would be predicated with it and might not run, leaving an older block in the slot)
+    if (s.predicated) return void(f.predicated.fetch_add(1, std::memory_order_relaxed));
     // (the eyes' passes only: they bind the eye rooms; shadow and mirror passes draw the cars again from other
     // origins)
     if (!s.targetRoomsN && !volAnyPassForTests) return void(f.otherPass.fetch_add(1, std::memory_order_relaxed));
@@ -546,7 +549,7 @@ void vol_frame(uint32_t now, bool active) {
         vol.sec.copied += std::min(f.slots.load(), kVolSlots), vol.sec.overflow += f.overflow.load();
         vol.sec.listsFull += f.listsFull.load(), vol.sec.unseen += f.unseen.load();
         vol.sec.inPass += f.inPass.load(), vol.sec.inBundle += f.inBundle.load(),
-            vol.sec.otherPass += f.otherPass.load();
+            vol.sec.otherPass += f.otherPass.load(), vol.sec.predicated += f.predicated.load();
     }
     if (f.used && !f.clean) {
         bury(std::move(f.blocks));
@@ -556,7 +559,7 @@ void vol_frame(uint32_t now, bool active) {
     }
     f.used = true;
     f.slots.store(0), f.overflow.store(0), f.unseen.store(0), f.inPass.store(0), f.inBundle.store(0);
-    f.listsFull.store(0), f.otherPass.store(0);
+    f.listsFull.store(0), f.otherPass.store(0), f.predicated.store(0);
     AcquireSRWLockExclusive(&f.listLock);
     f.listN = 0;
     ReleaseSRWLockExclusive(&f.listLock);
