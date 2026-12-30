@@ -1755,11 +1755,12 @@ void frame_trace() {
         "framegen_paced_d3d12_hookup frame trace: chain, two in flight, at 72 Hz, a second's fps / held in begin "
         "ms: %s\n",
         seconds_of(chain2.log).c_str());
+    const double flight2 = mean_of(trace_values(chain2.log, "its frames in flight at its begin "));
     std::printf(
         "framegen_paced_d3d12_hookup frame trace: chain, two in flight: wait return to begin %.2f, the frame "
-        "before's GPU done to this begin %.2f ms\n",
+        "before's GPU done to this begin %.2f ms, its frames in flight at its begin %.2f\n",
         mean_of(trace_values(chain2.log, "wait return to begin call ")),
-        mean_of(trace_values(chain2.log, "the frame before's GPU done to this begin ")));
+        mean_of(trace_values(chain2.log, "the frame before's GPU done to this begin ")), flight2);
     std::fflush(stdout);
     std::printf("framegen_paced_d3d12_hookup frame trace: the chain's run done (errors %d)\n", chain.errors);
     std::fflush(stdout);
@@ -1778,19 +1779,26 @@ void frame_trace() {
                  chainGpu = mean_of(trace_values(chain.log, " after the end call (")),
                  limEndToWait = mean_of(trace_values(limiter.log, "end to next wait ")),
                  limPrev = mean_of(trace_values(limiter.log, "the frame before's GPU done to this begin "));
+    const double flight1 = mean_of(trace_values(chain.log, "its frames in flight at its begin ")),
+                 beginToSubmit = mean_of(trace_values(chain.log, "begin to first submit "));
     const int chainLines = count_of(chain.log, "framegen paced d3d12: frame trace, "),
               limLines = count_of(limiter.log, "framegen paced d3d12: frame trace, ");
     std::printf("framegen_paced_d3d12_hookup frame trace: chain at 72 Hz, a second's fps / held in begin ms: %s\n",
                 seconds_of(chain.log).c_str());
     std::printf("framegen_paced_d3d12_hookup frame trace: limiter at 72 Hz, a second's fps / held in begin ms: %s\n",
                 seconds_of(limiter.log).c_str());
+    gate("frame_trace_in_flight", flight1 >= 0 && flight1 < 0.3 && flight2 > 0.7 && flight2 < 1.3,
+         "the game's frames in flight at its xrBeginFrame: " + std::to_string(flight1).substr(0, 4) +
+             " with one GPU frame in flight, " + std::to_string(flight2).substr(0, 4) + " with two");
     gate("frame_trace_chain",
          !chain.errors && chainLines >= 5 && chainPrev > 6 && chainPrev < 12 && chainEndToWait >= 0 &&
-             chainEndToWait < 3 && count_of(chain.log, "frame trace: hooked: the game queue") == 1,
+             chainEndToWait < 3 && beginToSubmit >= 0 &&
+             count_of(chain.log, "frame trace: hooked: the game queue") == 1,
          "the CPU after its GPU: the frame before's GPU done to this begin " + std::to_string(chainPrev).substr(0, 5) +
              " ms (its CPU's 8), end to next wait " + std::to_string(chainEndToWait).substr(0, 5) +
              ", wait return to begin " + std::to_string(chainWaitBegin).substr(0, 5) + ", its GPU done " +
-             std::to_string(chainGpu).substr(0, 5) + " ms after the end call; " + n(chainLines) + " lines");
+             std::to_string(chainGpu).substr(0, 5) + " ms after the end call, begin to its first submit " +
+             std::to_string(beginToSubmit).substr(0, 5) + " ms; " + n(chainLines) + " lines");
     gate("frame_trace_limiter",
          !limiter.errors && limLines >= 5 && limEndToWait > 4 && count_of(limiter.log, "presented to: window") >= 1 &&
              limiter.log.find("calls, sync 0") != std::string::npos,
