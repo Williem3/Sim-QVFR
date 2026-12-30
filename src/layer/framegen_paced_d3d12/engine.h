@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include "xr.h"
 
@@ -130,6 +131,8 @@ struct Faults {
     bool naiveRestart = false;      // ... seen, a fresh pace without carrying the frames in flight over
     bool switchHoldsGame = false;   // at a live switch of framegen_mode the game's next frame held three frames' slots
     bool wholeRestarts = false;     // a lasting whole multiple of the period restarts without the runtime's word
+    bool endFrameShiftOff = false;  // a frame taken before a restart and handed over after it keeps the old slots
+    bool rateFromCopy = false;  // the runtime's display rate read from the presenter's copy of the calls (its start's)
     bool gpuIgnored = false;        // Automatic fed 1 ms of GPU whatever the game's GPU time
     bool beginHoldUncounted = false;   // the hold for a free stand-in counted as the game's CPU need
     bool imageHoldUncounted = false;   // ... the one in xrWaitSwapchainImage
@@ -207,6 +210,8 @@ inline constexpr double kGpuFromLoad = -1, kGpuUnknown = -2;
 void set_game_gpu_for_tests(double ms);
 void set_begin_hold_for_tests(int ms);  // xrBeginFrame holds so long each frame, as for a stand-in that frees late
 void set_image_hold_for_tests(int ms);  // xrWaitSwapchainImage holds so long, as for a stand-in a frame still uses
+// For the tests: called in the game's xrEndFrame between taking its frame's slots and handing it to the presenter.
+void set_end_frame_hold_for_tests(std::function<void()> hold);
 uint64_t refresh_restarts_for_tests();  // lasting refresh changes the engine started a fresh pace for
 // The reason now, as a frame of the game would set it (the same one again: its held line, once its second is over).
 void reason_for_tests(Block b);

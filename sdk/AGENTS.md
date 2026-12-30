@@ -3244,7 +3244,9 @@ Likely, not yet seen in a headset: found offline while bringing frame generation
   for a late application), so after a change to a longer one it counted each refresh as two.
 - **Fix:** in the core: a period that lasts 2 s starts a fresh pace with the frames in flight carried over
   (`framegen paced d3d12: the headset's refresh changed: ...`); 2x or 3x the period only with the runtime's word
-  (XR_FB_display_refresh_rate, if the game enabled it). Nothing for your mod to do.
+  (XR_FB_display_refresh_rate, if the game enabled it), asked when the change is decided. A frame whose xrEndFrame
+  runs across the fresh pace gets its shift too, and the fresh pace starts at least one frame of its own, so the game
+  isn't let in twice in one refresh. Nothing for your mod to do.
 - **Field:** none.
 
 ### The D3D12 paced engine shows copies at 2x in a menu or without vectors
