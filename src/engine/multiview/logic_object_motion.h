@@ -615,7 +615,9 @@ inline constexpr float kObjVolumeMargin = 0.02f;  // metres (the part's own unit
 // own camera is taken, so a volume may sit up to half the eyes' distance off: this much more margin (half of 7 cm).
 inline constexpr float kObjRelativeMargin = 0.035f;
 // The floor cut: a volume's floor raised this far above its bounds' floor (the side down along the world's up, y), so
-// the road under a car keeps the road's motion (a whole-car box reaches the tyres' contact).
+// the road under a car keeps the road's motion (a whole-car box reaches the tyres' contact). AN ASSUMPTION until the
+// dumped frames of the next start show the true offset of ACE's bounds floor against the road under each car type
+// (tools: the object-box script); with the floor 8 cm under the tyres 5 cm leaves up to 10% road in the box.
 inline constexpr float kObjFloorCut = 0.05f;  // metres
 // The volume's box with its floor cut: the local axis most along the world's up (y) found from `world`, its lower end
 // raised by kObjFloorCut (and by the margin obj_volume_shape adds back). Returns the axis (-1: none cut).
