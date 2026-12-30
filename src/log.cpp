@@ -35,6 +35,49 @@ struct Writer {
 };
 Writer writer;
 
+// A cap per kind of message (under logMutex): a kind is its first kKindChars characters with the digits masked, so one
+// message repeated with other numbers is one kind. Past kKindLimitBytes of a kind (and never within its first
+// kKindMinLines) that kind stops, said once; every other kind goes on. A normal log never comes near it: it keeps a
+// flood of one message from filling the process's kLogLimitBytes. The kinds' totals are said again at log_async(false)
+// (a session's end, the process's exit).
+constexpr int kKindChars = 48, kKinds = 4096;
+constexpr uint64_t kKindLimitBytes = 2ull << 20;
+constexpr uint64_t kKindMinLines = 1000;
+struct Kind {
+    uint32_t hash = 0;  // 0: free
+    uint64_t lines = 0, bytes = 0, dropped = 0, droppedBytes = 0;
+    char start[kKindChars + 1] = {};
+};
+Kind kinds[kKinds];
+bool kindsFull = false;                // more kinds than the table holds: the new ones pass uncounted
+bool kindCap = true;                   // (the tests' control: off)
+uint64_t kindLimit = kKindLimitBytes;  // (the tests: smaller)
+
+uint32_t kind_hash(const char* message) {
+    uint32_t h = 2166136261u;  // FNV-1a over the first characters, each digit as '#'
+    for (int i = 0; i < kKindChars && message[i]; ++i) {
+        const char c = message[i] >= '0' && message[i] <= '9' ? '#' : message[i];
+        h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+    }
+    return h ? h : 1;
+}
+
+// The message's kind, made if new (nullptr: the table full).
+Kind* kind_of(const char* message) {
+    const uint32_t h = kind_hash(message);
+    for (int probe = 0; probe < kKinds; ++probe) {
+        Kind& k = kinds[(h + static_cast<uint32_t>(probe)) % kKinds];
+        if (k.hash == h) return &k;
+        if (!k.hash) {
+            k.hash = h;
+            std::snprintf(k.start, sizeof(k.start), "%s", message);
+            return &k;
+        }
+    }
+    kindsFull = true;
+    return nullptr;
+}
+
 std::filesystem::path logPath() {
     wchar_t env[32768];
     DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_LOG", env, static_cast<DWORD>(std::size(env)));
@@ -193,6 +236,26 @@ void line(const char* message) {
     }
     if (logFile == INVALID_HANDLE_VALUE || logFull)
         return;
+    if (kindCap) {
+        if (Kind* k = kind_of(message)) {
+            if (k->dropped || (k->lines >= kKindMinLines && k->bytes + static_cast<uint64_t>(n) > kindLimit)) {
+                if (!k->dropped++) {
+                    char said[256];
+                    const int p = log_prefix(said, sizeof(said), t, tid);
+                    const int q = p + std::snprintf(said + p, sizeof(said) - static_cast<size_t>(p),
+                                                    "log: messages like '%s' stopped after %llu lines (%llu KB); the "
+                                                    "others go on\r\n",
+                                                    k->start, static_cast<unsigned long long>(k->lines),
+                                                    static_cast<unsigned long long>(k->bytes >> 10));
+                    if (q > 0 && q < static_cast<int>(sizeof(said))) write(said, q);
+                }
+                k->droppedBytes += static_cast<uint64_t>(n);
+                return;
+            }
+            ++k->lines;
+            k->bytes += static_cast<uint64_t>(n);
+        }
+    }
     if (logWritten + static_cast<uint64_t>(n) > limit()) {
         logFull = true;
         char last[160];
@@ -287,8 +350,30 @@ void log_module_unloading() {
     writer.pending.clear();
 }
 
+// Under logMutex: each kind that was stopped, its lines dropped so far (said at a session's end and at the exit).
+void say_dropped() {
+    if (logFile == INVALID_HANDLE_VALUE || logFull) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    for (const Kind& k : kinds) {
+        if (!k.dropped) continue;
+        char said[256];
+        const int p = log_prefix(said, sizeof(said), t, GetCurrentThreadId());
+        const int q =
+            p + std::snprintf(said + p, sizeof(said) - static_cast<size_t>(p),
+                              "log: messages like '%s': %llu lines written, %llu dropped (%llu KB) so far\r\n", k.start,
+                              static_cast<unsigned long long>(k.lines), static_cast<unsigned long long>(k.dropped),
+                              static_cast<unsigned long long>(k.droppedBytes >> 10));
+        if (q > 0 && q < static_cast<int>(sizeof(said))) write(said, q);
+    }
+}
+
 void log_async(bool on) {
     if (!on) {
+        {
+            std::lock_guard lock(logMutex);
+            say_dropped();
+        }
         stop_writer();
         return;
     }
@@ -348,6 +433,20 @@ void logd(const char* format, ...) {
     std::vsnprintf(message, sizeof(message), format, args);
     va_end(args);
     line(message);
+}
+
+// The tests (tests/log_cap_test.cpp, declared there): the cap on or off, its limit; the cost of a kind's lookup.
+void log_kind_cap_for_tests(bool on, uint64_t limitBytes) {
+    std::lock_guard lock(logMutex);
+    kindCap = on;
+    kindLimit = limitBytes ? limitBytes : kKindLimitBytes;
+}
+
+uint32_t log_kind_lookups_for_tests(const char* message, int times) {
+    std::lock_guard lock(logMutex);
+    uint32_t sum = 0;
+    for (int i = 0; i < times; ++i) sum += kind_of(message) ? 1u : 0u;
+    return sum;
 }
 
 }  // namespace simqvfr

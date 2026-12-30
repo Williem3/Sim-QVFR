@@ -529,6 +529,9 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
                 gipa(*instance, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&rate));
         framegen_paced::set_display_rate(rate);
     }
+    // The frame trace also for a D3D12 session the paced engine doesn't run (a baseline), above the engine: only with its
+    // key not 0 at the launch.
+    if (ok) framegen_paced_d3d12::trace::wrap_trace_only(d, live.ini.c_str());
     if (ok && (experiment.views4 || experiment.measure)) {  // time what runs below this layer (report_cpu_times)
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);

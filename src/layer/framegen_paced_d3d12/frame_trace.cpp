@@ -18,6 +18,8 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <share.h>
+
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -97,6 +99,14 @@ Summary second;
 int64_t secondFrom = 0;
 uint64_t outsideSecond = 0, lateEndsSecond = 0, elsewhereFirstSecond = 0;  // said in the per-second line
 int dumpLeft = 0;
+EngineSecond engine;  // the engine's last second (log_window)
+std::atomic<bool> passedThrough{false};  // the session the game's own (trace_wrap.cpp): no engine second
+// The CSV: one row a second beside the session log, written on the trace's thread, kCsvLimitBytes at most.
+constexpr uint64_t kCsvLimitBytes = 4ull << 20;
+std::wstring csvPath;
+FILE* csvFile = nullptr;
+uint64_t csvBytes = 0;
+std::vector<std::string> csvRows;    // (under m: taken by the trace's thread)
 std::vector<IDXGISwapChain*> named;  // the chains said once
 std::thread& thread = *new std::thread;  // (never destroyed: a joinable one at the process's end would abort it)
 std::atomic<bool> quit{false};
@@ -309,6 +319,53 @@ std::string ptr_text(const void* p) {
     return b;
 }
 
+// The trace's thread: rows to the CSV, past its limit one last line and nothing more.
+void write_csv(const std::vector<std::string>& rows) {
+    if (!csvFile) return;
+    for (const std::string& r : rows) {
+        if (csvBytes + r.size() + 2 > kCsvLimitBytes) {
+            std::fputs("# the size limit reached: no more rows\n", csvFile);
+            std::fclose(csvFile);
+            csvFile = nullptr;
+            return;
+        }
+        std::fputs(r.c_str(), csvFile);
+        std::fputc('\n', csvFile);
+        csvBytes += r.size() + 1;
+    }
+    std::fflush(csvFile);
+}
+
+void open_csv() {
+    if (csvFile) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t name[64];
+    swprintf(name, std::size(name), L"frame-trace-%04d%02d%02d-%02d%02d%02d.csv", t.wYear, t.wMonth, t.wDay, t.wHour,
+             t.wMinute, t.wSecond);
+    csvPath = log_directory() + L"\\" + name;
+    csvFile = _wfsopen(csvPath.c_str(), L"w", _SH_DENYNO);  // (readable while it is written)
+    csvBytes = 0;
+    if (!csvFile) {
+        logf("framegen paced d3d12: frame trace: its CSV %ls could not be made", csvPath.c_str());
+        csvPath.clear();
+        return;
+    }
+    const std::string head = std::string(
+                                 "time,state,seconds,game_fps,refreshes_new,refreshes_again,held_in_begin_ms,"
+                                 "held_to_pace_ms,framegen,picture,mode,") +
+                             Summary::csv_header() +
+                             ",submissions_outside_a_frame,ends_after_next_wait,first_submissions_elsewhere,"
+                             "direct_queue_found";
+    // (state "passed through": the game's own session; its GPU end is a Signal of the trace's at each xrEndFrame)
+    write_csv(
+        {"# frame trace: a row a second; state 'four views' the paced engine's session, 'passed through' the "
+         "game's own (its GPU end a Signal of the trace's at each xrEndFrame, in the baseline too)",
+         head});
+    logf("framegen paced d3d12: frame trace: a row a second also in %ls (%llu MB at most)", csvPath.c_str(),
+         (unsigned long long)(kCsvLimitBytes >> 20));
+}
+
 // Under m: the frame's figures; the lines to write after the lock is let go.
 void finish(Pending& p, std::vector<std::string>& lines) {
     second.add(p.f);
@@ -327,6 +384,24 @@ void finish(Pending& p, std::vector<std::string>& lines) {
                       (unsigned long long)elsewhereFirstSecond,
                       directQueue.load() ? "" : "; the game's direct queue not found (its GPU start not known)");
         lines.push_back("framegen paced d3d12: frame trace, " + second.text() + tail);
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        char head[240];
+        const double seconds = (double)(now - secondFrom) / 1e9;
+        if (passedThrough)  // (no engine: the game's own frames, nothing of ours in between)
+            std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,passed through,%.2f,%.2f,,,,,off,-,-,", t.wHour,
+                          t.wMinute, t.wSecond, t.wMilliseconds, seconds,
+                          seconds > 0 ? second.frames() / seconds : 0.0);
+        else
+            std::snprintf(head, sizeof(head), "%02d:%02d:%02d.%03d,four views,%.2f,%.2f,%llu,%llu,%.3f,%.3f,%s,%s,%s,",
+                          t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, engine.seconds, engine.gameFps,
+                          (unsigned long long)engine.fresh, (unsigned long long)engine.again, engine.heldBeginMs,
+                          engine.heldPaceMs, engine.on ? "on" : "off", engine.twoX ? "2x" : "own rate", engine.mode);
+        char counts[96];
+        std::snprintf(counts, sizeof(counts), ",%llu,%llu,%llu,%d", (unsigned long long)outsideSecond,
+                      (unsigned long long)lateEndsSecond, (unsigned long long)elsewhereFirstSecond,
+                      directQueue.load() ? 1 : 0);
+        csvRows.push_back(head + second.csv() + counts);
         second = Summary{};
         secondFrom = now;
         outsideSecond = lateEndsSecond = elsewhereFirstSecond = 0;
@@ -395,7 +470,13 @@ void stamp_thread() {
             lines.insert(lines.begin(),
                          "framegen paced d3d12: frame trace: the game's queue " + ptr_text(gameQueue) +
                              (d == gameQueue ? std::string(" is its direct queue") : " passes on to " + ptr_text(d)));
+        std::vector<std::string> rows;
+        {
+            std::lock_guard lock(m);
+            rows.swap(csvRows);
+        }
         for (const std::string& l : lines) log_line(l.c_str());
+        write_csv(rows);
     }
     CloseHandle(reached);
     CloseHandle(passed);
@@ -471,6 +552,7 @@ void start(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12CommandQueue* 
         logf("framegen paced d3d12: frame trace: off for this session (%s)", why);
         return;
     }
+    open_csv();  // (made before the thread that writes it)
     quit = false;
     if (!wake) wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!thread.joinable()) thread = std::thread(stamp_thread);
@@ -606,6 +688,31 @@ void end_signal(ID3D12Fence* f, uint64_t v) {
     begun->endFence = f;
     begun->endValue = v;
     begun = nullptr;  // (the frame ended)
+}
+
+void set_passed_through(bool on) {
+    passedThrough = on;
+}
+
+void runtime_end_return() {
+    if (!on()) return;
+    const int64_t now = clock_ns();
+    std::lock_guard lock(m);
+    presenterEnd = now;  // (the runtime's xrEndFrame return stands in for our presenter's)
+}
+
+int launch_value() {
+    return launchValue;
+}
+
+void engine_second(const EngineSecond& e) {
+    if (!launchValue) return;
+    std::lock_guard lock(m);
+    engine = e;
+}
+
+std::wstring csv_path() {
+    return csvPath;
 }
 
 void presenter_end_return() {

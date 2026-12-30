@@ -402,7 +402,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/framegen_paced_d3d12/queue.cpp src/layer/framegen_paced_d3d12/warp.cpp
   src/layer/framegen_paced_d3d12/picture.cpp src/layer/framegen_paced_d3d12/moves.cpp
   src/layer/framegen_paced_d3d12/dump.cpp src/layer/framegen_paced_d3d12/flow.cpp
-  src/layer/framegen_paced_d3d12/frame_trace.cpp
+  src/layer/framegen_paced_d3d12/frame_trace.cpp src/layer/framegen_paced_d3d12/trace_wrap.cpp
   src/layer/framegen_paced_d3d12/flow_library.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
   src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/runtime_mark.cpp src/layer/frame_threads.cpp src/layer/mirror/mirror_thread.cpp
@@ -2162,6 +2162,12 @@ target_include_directories(log_level_test PRIVATE src)
 target_compile_definitions(log_level_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(log_level_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(log_level_test PRIVATE sim_qvfr_core)
+# The log's cap per kind of message (src/log.cpp): a flood stopped past its kind's limit, the others going on, the cost
+# of a kind's lookup, with its control (tests/log_cap_test.cpp).
+sim_qvfr_test(log_cap_test tests/log_cap_test.cpp)
+target_include_directories(log_cap_test PRIVATE src)
+target_compile_definitions(log_cap_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(log_cap_test PRIVATE sim_qvfr_core)
 
 # Offline check of the hang watch's module log and its minidump, written by the launcher as the dump helper
 # (tests/hang_watch_test.cpp).

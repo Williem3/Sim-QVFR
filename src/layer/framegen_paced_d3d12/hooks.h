@@ -25,5 +25,10 @@ bool has_session();
 bool moves_pictures();  // framegen_paced_picture=paced: generated pictures (Picture Perfect offered), not copies
 bool osd(double& realFps, double& totalFps, double& refreshMs);
 double refresh_hz();
+namespace trace {
+// The frame trace for a D3D12 session the paced engine doesn't run (trace_wrap.cpp), above the engine's calls: only with
+// [experiment] framegen_paced_d3d12_frame_trace not 0 at the launch; at 0 `d` is left as it is.
+void wrap_trace_only(Dispatch& d, const wchar_t* ini);
+}  // namespace trace
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

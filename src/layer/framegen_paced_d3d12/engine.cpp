@@ -506,6 +506,20 @@ void log_window(bool always) {
     const bool on = std::exchange(g.windowOn, false);
     const Stats s = std::exchange(g.stats, Stats{});
     if (!s.refreshes && !s.game) return;
+    {  // (the frame trace's CSV row: framegen_paced_d3d12_frame_trace)
+        trace::EngineSecond e;
+        e.seconds = sec;
+        e.gameFps = sec > 0 ? (double)s.game / sec : 0;
+        e.fresh = s.fresh;
+        e.again = s.again;
+        e.heldPaceMs = s.interval.average();
+        e.heldBeginMs = s.held.average();
+        e.twoX = on;
+        e.on = settings().on;
+        const PictureSettings p = picture_settings();
+        e.mode = !p.warps ? "copy" : p.interpolate ? "interpolate" : "extrapolate";
+        trace::engine_second(e);
+    }
     using U = unsigned long long;
     logf(
         "framegen paced d3d12: %s, %.1f s: game %llu frames (%.1f/s), refreshes %llu: new %llu, again %llu, empty "
