@@ -733,7 +733,10 @@ bool vol_apply(const VolCall& c) {
     t.motionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     t.frame = c.now, t.serial = c.now;
     t.cameraState = D3D12_RESOURCE_STATE_COMMON;
-    t.viewOffsetBefore = vol.relative ? c.cameraOffset : c.identityOffset;  // (prevWorld about the camera now too)
+    // (prevWorld about the camera now too: the same T; the camera's step comes in once, by the absolute previous VP)
+    t.viewOffsetBefore = !vol.relative          ? c.identityOffset
+                         : c.cameraBeforeOffset ? c.cameraBeforeOffset
+                                                : c.cameraOffset;
     t.projectionOffsetBefore = c.beforeOffset;
     t.volumeOffsetBefore = 64;  // (prevWorld beside world in each copied block)
     t.fence = c.fence, t.fenceValue = c.fenceValue;

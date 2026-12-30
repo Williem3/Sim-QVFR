@@ -222,6 +222,7 @@ struct Gpu {
 constexpr UINT64 kBlocksAt = 0, kRowsAt = 2ull << 20, kDepthAt = 3ull << 20, kWorldAt = 3584ull << 10,
                  kUpBytes = 4ull << 20;
 constexpr float kWorldPx = 7;  // (the camera's vectors handed: a constant, so a pixel a volume left shows it)
+int beforeControl = 0;  // (the relative scene's controls: the frame before's view with the camera's step out or twice)
 
 bool buffer(ID3D12Device* d, D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES st,
             ComPtr<ID3D12Resource>& out) {
@@ -284,7 +285,7 @@ bool make(Gpu& g) {
     const auto nonPixel = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (!buffer(d, D3D12_HEAP_TYPE_UPLOAD, kUpBytes, D3D12_RESOURCE_STATE_GENERIC_READ, g.up) ||
         !buffer(d, D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_STATE_GENERIC_READ, g.ib) ||
-        !buffer(d, D3D12_HEAP_TYPE_DEFAULT, mv::kMvvRowsBufferBytes, D3D12_RESOURCE_STATE_COMMON, g.rows) ||
+        !buffer(d, D3D12_HEAP_TYPE_DEFAULT, mv::kMvvRowsBufferBytes + 512, D3D12_RESOURCE_STATE_COMMON, g.rows) ||
         !buffer(d, D3D12_HEAP_TYPE_READBACK, 2ull * kW * kH * 4, D3D12_RESOURCE_STATE_COPY_DEST, g.back) ||
         !texture(d, 2 * kW, kH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, nonPixel, g.depth) ||
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -353,7 +354,7 @@ std::vector<Draw> draws_of(const Scene& s, int f) {
     return out;
 }
 void write_rows(Gpu& g, const Scene& s, int f) {
-    std::vector<float> rows(mv::kMvvRowsBufferBytes / 4, 0.0f);
+    std::vector<float> rows((mv::kMvvRowsBufferBytes + 512) / 4, 0.0f);
     for (int eye = 0; eye < 2; ++eye) {
         const M vp = view_projection(s, f, eye), iv = inv(vp), before = view_projection(s, f - 1, eye);
         for (int parity = 0; parity < 2; ++parity) {
@@ -366,6 +367,17 @@ void write_rows(Gpu& g, const Scene& s, int f) {
             float* t = rows.data() + (mv::kMvvCameraAt + (eye * 2 + parity) * 64) / 4;
             t[0] = t[5] = t[10] = t[15] = 1;
             for (int k = 0; k < 3; ++k) t[12 + k] = static_cast<float>(iv[8 + k] / iv[11]);
+            // (the controls' views for the frame before: the camera then (the step left out), and now plus the step
+            // (the step in twice), past the buffer's own end)
+            const M ivb = inv(before);
+            for (int c = 0; c < 2; ++c) {
+                float* u = rows.data() + (mv::kMvvRowsBufferBytes + (c * 4 + eye * 2 + parity) * 64) / 4;
+                u[0] = u[5] = u[10] = u[15] = 1;
+                for (int k = 0; k < 3; ++k) {
+                    const double now = iv[8 + k] / iv[11], then = ivb[8 + k] / ivb[11];
+                    u[12 + k] = static_cast<float>(c == 0 ? then : 2 * now - then);
+                }
+            }
         }
     }
     std::memcpy(g.mapped + kRowsAt, rows.data(), rows.size() * 4);
@@ -435,7 +447,7 @@ void frame(Gpu& g, const Scene& s, int f) {
     src.pResource = g.up.Get(), src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint = {kDepthAt, {DXGI_FORMAT_R32_FLOAT, 2 * kW, kH, 1, 2 * kW * 4}};
     g.ours->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    g.ours->CopyBufferRegion(g.rows.Get(), 0, g.up.Get(), kRowsAt, mv::kMvvRowsBufferBytes);
+    g.ours->CopyBufferRegion(g.rows.Get(), 0, g.up.Get(), kRowsAt, mv::kMvvRowsBufferBytes + 512);
     for (int e = 0; e < 2; ++e) g.ours->CopyResource(g.motion[e].Get(), g.zeros.Get());
     for (D3D12_RESOURCE_BARRIER& b : x) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     g.ours->ResourceBarrier(4, x);
@@ -448,6 +460,9 @@ void frame(Gpu& g, const Scene& s, int f) {
         const uint32_t slotAt = (static_cast<uint32_t>(e) * 2 + (now & 1)) * mv::kMvvSlotBytes + 16;
         c.nowOffset = slotAt + 16 * 7, c.beforeOffset = slotAt + 16 * 11, c.identityOffset = mv::kMvvIdentityAt;
         c.cameraOffset = mv::kMvvCameraAt + (static_cast<uint32_t>(e) * 2 + (now & 1)) * 64;
+        if (beforeControl)  // (1 the step left out, 2 the step in twice)
+            c.cameraBeforeOffset =
+                mv::kMvvRowsBufferBytes + ((beforeControl - 1) * 4 + static_cast<uint32_t>(e) * 2 + (now & 1)) * 64;
         c.fence = g.routeFence.Get(), c.fenceValue = g.routeValue + 1;
         mv::impl::vol_apply(c);
     }
@@ -505,7 +520,8 @@ double quantile(std::vector<double> v, double q) {
     std::sort(v.begin(), v.end());
     return v[std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size())))];
 }
-void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMax) {
+double run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMax, bool judge = true) {
+    double worstAll = 0;
     for (int k = 0; k < frames; ++k) frame(g, s, f++);
     const int at = f - 1;
     const mv::VolumesTestCounts c = mv::object_volumes_counts_for_tests();
@@ -578,6 +594,8 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
             continue;
         }
         const double p99 = quantile(st.err, 0.99), mx = quantile(st.err, 1.0);
+        worstAll = std::max(worstAll, p99);
+        if (!judge) continue;
         std::snprintf(line, sizeof(line),
                       "%s, %s: %u pixels (both eyes), error p99 %.3f px, worst %.3f px (motion up to %.1f px)", s.name,
                       s.kinds[k].c_str(), st.pixels, p99, mx, st.largest);
@@ -592,7 +610,8 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
         "the %.0f cm floor cut (left to the world's vectors) %u, changed %u; pixels of one part inside another "
         "part's bounds of the same car (not judged) %u",
         s.name, still.still, still.stillChanged, 100 * mv::kObjFloorCut, below, belowChanged, overlapPx);
-    gate("untouched", still.still > 0 && still.stillChanged * 1000 <= still.still, line);
+    if (judge) gate("untouched", still.still > 0 && still.stillChanged * 1000 <= still.still, line);
+    return worstAll;
 }
 
 const float kBodyLo[3] = {-1, 0, -2.3f}, kBodyHi[3] = {1, 1.3f, 2.3f};
@@ -768,7 +787,20 @@ int SIM_QVFR_TEST_MAIN() {
 #elif OVP_SCENE == 4
     run(g, cars_scene(), f, 16, 0.25, 1.5);
 #else
-    run(g, relative_scene(), f, 16, 0.25, 1.5);
+    {
+        const Scene s = relative_scene();
+        run(g, s, f, 16, 0.25, 1.5);
+        // Controls: the frame before's view with the camera's step left out, and with it in twice: both must fail.
+        const char* names[] = {"", "the camera's step left out", "the camera's step in twice"};
+        for (int c = 1; c <= 2; ++c) {
+            beforeControl = c;
+            const double p99 = run(g, s, f, 2, 0.25, 1.5, false);
+            control(
+                "camera_step", p99 > 1.0,
+                std::string(s.name) + ", " + names[c] + ": the worst part's p99 error " + std::to_string(p99) + " px");
+        }
+        beforeControl = 0;
+    }
 #endif
     mv::set_object_motion(false);
     simqvfr::log_process_ending();

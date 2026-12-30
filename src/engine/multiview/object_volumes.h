@@ -45,8 +45,9 @@ struct VolCall {
     double terms[2] = {};
     float jitter[2] = {};
     uint32_t nowOffset = 0, beforeOffset = 0, identityOffset = 0;
-    uint32_t cameraOffset = 0;     // T(the camera now) in `rows`: for worlds relative to the camera of the frame now
-    ID3D12Fence* fence = nullptr;  // the route's fence and the value our list signals once it ran
+    uint32_t cameraOffset = 0;        // T(the camera now) in `rows`: for worlds relative to the camera of the frame now
+    uint32_t cameraBeforeOffset = 0;  // (the tests' controls: another view for the frame before; 0 the same)
+    ID3D12Fence* fence = nullptr;     // the route's fence and the value our list signals once it ran
     uint64_t fenceValue = 0;
     float cockpitM = 0;    // the route's cockpit distance (its head-only pixels), metres
     uint64_t roomGen = 0;  // the depth room's generation (the eyes' places read back for it)
