@@ -692,17 +692,28 @@ struct Run {
     }
     void refresh_lowered() {
         printf(" the headset's refresh lowered while the game runs\n");
-        game.run(20);
         const int64_t lower = kFakePeriod * 3 / 2;
-        rt.frames.set_period(lower);
-        game.run(90);  // (over 2 s at the new refresh)
-        const double a = game_refreshes_a_frame(40, lower);
-        check(clean() && a > 1.8 && a < 2.2,
+        const auto lowered = [&](bool watchOff) {
+            fg::refresh_watch_off_for_tests(watchOff);
+            game.run(20);
+            rt.frames.set_period(lower);
+            game.run(90);  // (over 2 s at the new refresh)
+            const double a = game_refreshes_a_frame(40, lower);
+            rt.frames.set_period(kFakePeriod);
+            game.run(30);
+            fg::refresh_watch_off_for_tests(false);
+            return a;
+        };
+        const int lines = in_log("framegen paced: the headset's refresh changed");
+        const uint64_t restarts = fg::refresh_restarts_for_tests();
+        const double a = lowered(false);
+        const int said = in_log("framegen paced: the headset's refresh changed") - lines;
+        check(clean() && a > 1.8 && a < 2.2 && said == 1 && fg::refresh_restarts_for_tests() == restarts + 1,
               "50 to 33 Hz: the game at half the new refresh again, " + std::to_string(a).substr(0, 4) +
-                  " refreshes a frame (the refresh change line " +
-                  std::to_string(in_log("framegen paced: the headset's refresh changed")) + ")");
-        rt.frames.set_period(kFakePeriod);
-        game.run(30);
+                  " refreshes a frame, the refresh change line " + std::to_string(said));
+        const double off = lowered(true);
+        check(clean() && off < 1.3, "control, the watch off (the engine before): " + std::to_string(off).substr(0, 4) +
+                                        " refreshes a frame, nothing generated (FAIL as it must)");
     }
 
     void errors() {
