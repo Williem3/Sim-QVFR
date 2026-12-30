@@ -1470,21 +1470,24 @@ bool automatic_step(int, int& work) {
     }
     return true;
 }
-// Automatic at the full rate when the headset's refresh changes (50 to 33 Hz): after the engine's fresh pace it starts
-// over at 2x, as the D3D11 engine (refresh_changed).
-// Automatic at the full rate when the headset's refresh changes (50 to 33 Hz): after the engine's fresh pace it starts
-// over at 2x, as the D3D11 engine (refresh_changed). Control: Automatic left as it was at the fresh pace.
+// Automatic at the full rate when the headset's refresh changes (50 to 33 Hz). It falls back to 2x by itself while the
+// change lasts (the refreshes come late), so the start-over shows afterwards: Automatic keeps the shortest period it saw
+// (automatic.h), so without starting over it counts a 30 ms refresh as two 20 ms ones (as 15 ms): the light game's need
+// fits that, but at the full rate it delivers half of such a refresh, so it returns there and drops back; started over,
+// it stays there. Control: Automatic left as it was at the fresh pace.
 struct AutoRefresh {
-    bool fullBefore = false;
-    int after = -1;
+    bool fullBefore = false, fullAgain = false;
+    int after = -1, framesToFull = 0;
+    int dropsBack = 0, framesAtTwo = 0;  // once at the full rate again, in the 120 frames after
 };
 AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
     Run r;
-    r.frames = 900;
+    r.frames = 1400;
     r.automatic = true;
     r.gpuMs = 2.0;
     r.faults = faults;
     int phase = 0, count = 0;
+    bool wasTwo = false;
     uint64_t restartsAt = 0;
     AutoRefresh out;
     r.each = [&](int, int&) {
@@ -1500,10 +1503,17 @@ AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
         } else if (phase == 2 && fg::refresh_restarts_for_tests() != restartsAt) {
             out.after = fg::frames_per_game_frame();
             phase = 3, count = 0;
-        } else if (phase == 3 && count > 5) {
-            return false;
+        } else if (phase == 3 && !two) {  // the full rate again at the new refresh
+            out.fullAgain = true;
+            out.framesToFull = count;
+            phase = 4, count = 0;
+        } else if (phase == 4) {  // does it stay there?
+            out.dropsBack += two && !wasTwo;
+            out.framesAtTwo += two;
+            if (count >= 120) return false;
         }
-        return count < 400;
+        wasTwo = two;
+        return count < (phase >= 3 ? 500 : 400);
     };
     seen = play(r);
     fakeXr->frames.set_period(kPeriod);
@@ -1512,15 +1522,18 @@ AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
 void automatic_refresh() {
     Seen s;
     const AutoRefresh a = automatic_refresh_run({}, s);
-    gate("automatic_refresh", !s.errors && !s.debug && a.fullBefore && a.after == 2,
-         "at the full rate before the change " + n(a.fullBefore) + "; after the fresh pace " + n(a.after) +
-             " frames a game frame (2: started over at 2x)");
+    gate("automatic_refresh", !s.errors && !s.debug && a.fullBefore && a.after == 2 && a.fullAgain && a.dropsBack == 0,
+         "at the full rate before the change " + n(a.fullBefore) + "; at the fresh pace " + n(a.after) +
+             " frames a game frame; the full rate again at 33 Hz " + n(a.fullAgain) + " after " + n(a.framesToFull) +
+             " frames, then back to 2x " + n(a.dropsBack) + " times, " + n(a.framesAtTwo) + " of 120 frames at 2x");
     fg::Faults kept;
     kept.automaticKept = true;
     Seen k;
     const AutoRefresh c = automatic_refresh_run(kept, k);
-    control("automatic_refresh", c.fullBefore && c.after == 1,
-            "Automatic left as it was at the fresh pace: after it " + n(c.after) + " frames a game frame");
+    control("automatic_refresh", c.fullBefore && (!c.fullAgain || c.dropsBack > 0),
+            "Automatic left as it was at the fresh pace (its shortest period 20 ms): the full rate again " +
+                n(c.fullAgain) + ", then back to 2x " + n(c.dropsBack) + " times, " + n(c.framesAtTwo) +
+                " of 120 frames at 2x");
 }
 
 Seen automatic_run(double gpuMs, int cap, const fg::Faults& faults = {}) {
@@ -2123,12 +2136,25 @@ void held_queue_control() {
 }
 
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
+// SQVFR_HOOKUP_PART (ctest sets it, three entries under ctest's limit): "automatic" the scenes named automatic*,
+// "trace" those named frame_trace*, "rest" all the others, unset all; the warm-up always.
+int scenesRan = 0;
 void within(const char* scene, int seconds, void (*run)()) {
+    const bool warm = std::strcmp(scene, "warm_up") == 0;
+    char part[32] = {};
+    if (!warm && GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part))) {
+        const std::string name(scene);
+        const bool automatic = name.rfind("automatic", 0) == 0, trace = name.rfind("frame_trace", 0) == 0;
+        if ((std::strcmp(part, "automatic") == 0 && !automatic) || (std::strcmp(part, "trace") == 0 && !trace) ||
+            (std::strcmp(part, "rest") == 0 && (automatic || trace)))
+            return;
+    }
     char only[256] = {};  // SQVFR_HOOKUP_ONLY=<scene>[,<scene>...]: those scenes alone (and the warm-up)
-    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && std::strcmp(scene, "warm_up") != 0) {
+    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && !warm) {
         const std::string list = "," + std::string(only) + ",";
         if (list.find("," + std::string(scene) + ",") == std::string::npos) return;
     }
+    if (!warm) ++scenesRan;
     std::atomic<bool> done{false};
     std::thread t([&] {
         run();
@@ -2209,7 +2235,7 @@ int SIM_QVFR_TEST_MAIN() {
     within("bars_rule", 10, bars_rule);
     within("own_rate", 120, own_rate);
     within("automatic", 300, automatic);
-    within("automatic_refresh", 240, automatic_refresh);
+    within("automatic_refresh", 420, automatic_refresh);
     within("automatic_split", 240, automatic_split);
     within("frame_trace", 240, frame_trace);
     within("frame_trace_sessions", 240, frame_trace_sessions);
@@ -2243,6 +2269,10 @@ int SIM_QVFR_TEST_MAIN() {
     within("fault_in_the_mod", 120, fault_in_the_mod);
     within("held_queue", 240, held_queue);
     within("held_queue_control", 120, held_queue_control);  // (last: its device is removed)
+    char part[32] = {};
+    GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part));
+    std::printf("framegen_paced_d3d12_hookup: %d scenes ran (part %s)\n", scenesRan, part[0] ? part : "all");
+    check(scenesRan > 0, "framegen_paced_d3d12_hookup: at least one scene ran");  // (a run of none is no pass)
     timeEndPeriod(1);
     return test_result();
 }
