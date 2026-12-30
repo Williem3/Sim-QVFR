@@ -2162,6 +2162,12 @@ target_include_directories(log_level_test PRIVATE src)
 target_compile_definitions(log_level_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(log_level_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(log_level_test PRIVATE sim_qvfr_core)
+# The log's cap per kind of message (src/log.cpp): a flood stopped past its kind's limit, the others going on, the cost
+# of a kind's lookup, with its control (tests/log_cap_test.cpp).
+sim_qvfr_test(log_cap_test tests/log_cap_test.cpp)
+target_include_directories(log_cap_test PRIVATE src)
+target_compile_definitions(log_cap_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(log_cap_test PRIVATE sim_qvfr_core)
 
 # Offline check of the hang watch's module log and its minidump, written by the launcher as the dump helper
 # (tests/hang_watch_test.cpp).
