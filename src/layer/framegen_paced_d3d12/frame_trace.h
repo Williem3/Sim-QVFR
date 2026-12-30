@@ -38,7 +38,7 @@ struct FrameRecord {
 // The frame's segments in ms, -1 where an end isn't known.
 struct Segments {
     double waitToBegin = -1;     // our xrWaitFrame's return to its xrBeginFrame call: the game's own stage
-    double beginToSubmit = -1;   // our xrBeginFrame's return to its first submission
+    double waitToSubmit = -1;    // our xrWaitFrame's return to its first submission (before or after its begin)
     double submitToEnd = -1;     // its last submission to its xrEndFrame call
     double endToWait = -1;       // its xrEndFrame call to the pacer's next xrWaitFrame call
     double queueLag = -1;        // its first submission to its queue reaching it (the queue still busy before)
@@ -57,7 +57,7 @@ inline double ms_between(int64_t from, int64_t to) {
 inline Segments segments_of(const FrameRecord& f) {
     Segments s;
     s.waitToBegin = ms_between(f.waitReturn, f.beginCall);
-    s.beginToSubmit = ms_between(f.beginReturn, f.firstSubmit);
+    s.waitToSubmit = ms_between(f.waitReturn, f.firstSubmit);
     s.submitToEnd = ms_between(f.lastSubmit, f.endCall);
     s.endToWait = ms_between(f.endCall, f.nextWaitCall);
     s.queueLag = ms_between(f.firstSubmit, f.gpuStart);
@@ -76,7 +76,7 @@ class Summary {
     void add(const FrameRecord& f) {
         const Segments s = segments_of(f);
         ++frames_;
-        const double v[kCount] = {s.waitToBegin, s.beginToSubmit,  s.submitToEnd, s.endToWait,
+        const double v[kCount] = {s.waitToBegin, s.waitToSubmit,   s.submitToEnd, s.endToWait,
                                   s.queueLag,    s.gpuAfterEnd,    s.gpu,         s.prevGpuToBegin,
                                   s.inSlot,      s.presentBlocked, s.inFlight};
         if (f.inFlight >= 0) ++inFlightOf_[std::min(f.inFlight, 3)];
@@ -101,9 +101,9 @@ class Summary {
         char flight[80];
         std::snprintf(flight, sizeof(flight), "%s (0: %d, 1: %d, 2: %d, 3 or more: %d)", ms(10).c_str(), inFlightOf_[0],
                       inFlightOf_[1], inFlightOf_[2], inFlightOf_[3]);
-        return std::to_string(frames_) + " frames: wait return to begin call " + ms(0) + " ms, begin to first submit " +
-               ms(1) + ", last submit to end " + ms(2) + ", end to next wait " + ms(3) +
-               "; the game's GPU: its queue " + ms(4) + " after its first submit, done " + ms(5) +
+        return std::to_string(frames_) + " frames: wait return to begin call " + ms(0) +
+               " ms, wait return to first submit " + ms(1) + ", last submit to end " + ms(2) + ", end to next wait " +
+               ms(3) + "; the game's GPU: its queue " + ms(4) + " after its first submit, done " + ms(5) +
                " after the end call (" + ms(6) + " busy), the frame before's GPU done to this begin " + ms(7) +
                "; this begin " + ms(8) + " after our xrEndFrame return; its Present " + ms(9) + " ms blocked (" + sync +
                "); its frames in flight at its begin " + flight + "; submissions not on the binding's queue " +

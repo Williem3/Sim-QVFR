@@ -1780,7 +1780,7 @@ void frame_trace() {
                  limEndToWait = mean_of(trace_values(limiter.log, "end to next wait ")),
                  limPrev = mean_of(trace_values(limiter.log, "the frame before's GPU done to this begin "));
     const double flight1 = mean_of(trace_values(chain.log, "its frames in flight at its begin ")),
-                 beginToSubmit = mean_of(trace_values(chain.log, "begin to first submit "));
+                 beginToSubmit = mean_of(trace_values(chain.log, "wait return to first submit "));
     const int chainLines = count_of(chain.log, "framegen paced d3d12: frame trace, "),
               limLines = count_of(limiter.log, "framegen paced d3d12: frame trace, ");
     std::printf("framegen_paced_d3d12_hookup frame trace: chain at 72 Hz, a second's fps / held in begin ms: %s\n",
@@ -1797,7 +1797,7 @@ void frame_trace() {
          "the CPU after its GPU: the frame before's GPU done to this begin " + std::to_string(chainPrev).substr(0, 5) +
              " ms (its CPU's 8), end to next wait " + std::to_string(chainEndToWait).substr(0, 5) +
              ", wait return to begin " + std::to_string(chainWaitBegin).substr(0, 5) + ", its GPU done " +
-             std::to_string(chainGpu).substr(0, 5) + " ms after the end call, begin to its first submit " +
+             std::to_string(chainGpu).substr(0, 5) + " ms after the end call, wait return to its first submit " +
              std::to_string(beginToSubmit).substr(0, 5) + " ms; " + n(chainLines) + " lines");
     gate("frame_trace_limiter",
          !limiter.errors && limLines >= 5 && limEndToWait > 4 && count_of(limiter.log, "presented to: window") >= 1 &&

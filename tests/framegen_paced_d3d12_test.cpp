@@ -462,7 +462,7 @@ void frame_trace_segments() {
     bare.waitReturn = 200 * ms;
     bare.beginCall = 230 * ms;
     sum.add(bare);
-    const bool ok = g.waitToBegin == 19 && g.beginToSubmit == 1 && g.submitToEnd == 1 && g.endToWait == 1 &&
+    const bool ok = g.waitToBegin == 19 && g.waitToSubmit == 21 && g.submitToEnd == 1 && g.endToWait == 1 &&
                     g.queueLag == 1 && g.gpuAfterEnd == 13 && g.gpu == 18 && g.prevGpuToBegin == 1 && g.inSlot == 9 &&
                     g.presentBlocked == 0.5 && sum.frames() == 2 && sum.average(0) == 24.5 && sum.average(6) == 18;
     gate("frame_trace_segments", ok,

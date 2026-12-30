@@ -60,6 +60,7 @@ struct Pending {
 std::mutex m;  // everything below; a leaf: nothing is called with it held but the log
 ID3D12CommandQueue* gameQueue = nullptr;
 ID3D12CommandQueue* ourQueue = nullptr;  // the presenter's: never the game's work
+std::atomic<DWORD> presenterThread{0};   // its calls into the runtime submit the runtime's work: not the game's
 ComPtr<ID3D12Fence> fence;  // the trace's own, Signalled on the game's queue before a frame's first submission
 uint64_t fenceValue = 0;
 FrameRecord cur;             // the frame from our xrWaitFrame's return to the pacer's next call
@@ -88,7 +89,9 @@ thread_local int inHook = 0;         // a wrapper's call on to the real queue: c
 thread_local bool inOurEnd = false;  // inside our xrEndFrame: the engine's own submissions
 
 void record_submit(ID3D12CommandQueue* q) {
-    if (!recording.load(std::memory_order_relaxed) || inHook > 1 || q == ourQueue) return;
+    if (!recording.load(std::memory_order_relaxed) || inHook > 1 || q == ourQueue ||
+        GetCurrentThreadId() == presenterThread.load(std::memory_order_relaxed))
+        return;
     if (inOurEnd) {
         ++seenOurs;
         return;
@@ -468,6 +471,7 @@ void end_signal(ID3D12Fence* f, uint64_t v) {
 }
 
 void presenter_end_return() {
+    presenterThread = GetCurrentThreadId();
     if (!on()) return;
     const int64_t now = clock_ns();
     std::lock_guard lock(m);
