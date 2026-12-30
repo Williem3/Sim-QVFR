@@ -87,6 +87,87 @@ std::vector<mv::ObjDraw> scene(int f, int n, int moving, float speed, int lateBy
     return v;
 }
 
+// The recorder's objects: a formula-like car, a GT with a big wing and a tall SUV side by side, the SUV's box
+// overlapping the GT's; each part its own moving matrix with its own bounds (no size decides anything).
+struct Part {
+    float x, y, z, lo[3], hi[3];
+    uint32_t bones = 0;
+};
+void add_car(std::vector<mv::ObjDraw>& out, float cx, const Part* parts, int n, uint32_t& id) {
+    for (int i = 0; i < n; ++i) {
+        Obj now, before;
+        now.x = cx + parts[i].x, now.y = parts[i].y, now.z = 20 + parts[i].z;
+        before = now, before.z -= 1.3f;  // (60 m/s at 45 frames a second)
+        for (int k = 0; k < 3; ++k)
+            now.lo[k] = before.lo[k] = parts[i].lo[k], now.hi[k] = before.hi[k] = parts[i].hi[k];
+        now.id = before.id = id++;
+        mv::ObjDraw d = draw_of(now, before);
+        if (parts[i].bones) std::memcpy(d.f + 35, &parts[i].bones, 4);
+        out.push_back(d);
+    }
+}
+void cars() {
+    const Part formula[] = {
+        {0, 0, 0, {-0.7f, 0, -2.5f}, {0.7f, 0.9f, 2.5f}},                      // body (tub, sidepods)
+        {0.8f, 0.33f, 1.6f, {-0.15f, -0.33f, -0.33f}, {0.15f, 0.33f, 0.33f}},  // open wheels, outside the tub
+        {-0.8f, 0.33f, 1.6f, {-0.15f, -0.33f, -0.33f}, {0.15f, 0.33f, 0.33f}},
+        {0.8f, 0.36f, -1.6f, {-0.2f, -0.36f, -0.36f}, {0.2f, 0.36f, 0.36f}},
+        {-0.8f, 0.36f, -1.6f, {-0.2f, -0.36f, -0.36f}, {0.2f, 0.36f, 0.36f}},
+        {0.5f, 0.3f, 1.6f, {-0.3f, -0.03f, -0.1f}, {0.3f, 0.03f, 0.1f}},  // suspension arms
+        {-0.5f, 0.3f, 1.6f, {-0.3f, -0.03f, -0.1f}, {0.3f, 0.03f, 0.1f}},
+        {0, 0.1f, 2.6f, {-0.9f, -0.05f, -0.3f}, {0.9f, 0.05f, 0.3f}},          // front wing
+        {0, 0.9f, -2.4f, {-0.5f, -0.1f, -0.2f}, {0.5f, 0.1f, 0.2f}},           // rear wing
+        {0, 0.8f, 0.2f, {-0.3f, -0.1f, -0.4f}, {0.3f, 0.1f, 0.4f}},            // halo
+        {0.45f, 0.7f, 0.6f, {-0.06f, -0.04f, -0.03f}, {0.06f, 0.04f, 0.03f}},  // mirrors
+        {-0.45f, 0.7f, 0.6f, {-0.06f, -0.04f, -0.03f}, {0.06f, 0.04f, 0.03f}},
+        {0, 0.6f, 0, {-0.25f, -0.3f, -0.5f}, {0.25f, 0.3f, 0.5f}, 40},  // driver (skinned)
+    };
+    const Part gt[] = {
+        {0, 0, 0, {-1.0f, 0, -2.3f}, {1.0f, 1.25f, 2.3f}},  // body
+        {0.8f, 0.34f, 1.35f, {-0.17f, -0.34f, -0.34f}, {0.17f, 0.34f, 0.34f}},
+        {-0.8f, 0.34f, 1.35f, {-0.17f, -0.34f, -0.34f}, {0.17f, 0.34f, 0.34f}},
+        {0.8f, 0.34f, -1.35f, {-0.17f, -0.34f, -0.34f}, {0.17f, 0.34f, 0.34f}},
+        {-0.8f, 0.34f, -1.35f, {-0.17f, -0.34f, -0.34f}, {0.17f, 0.34f, 0.34f}},
+        {0, 1.3f, -2.1f, {-0.9f, -0.05f, -0.2f}, {0.9f, 0.05f, 0.2f}},       // big wing
+        {0, 0.05f, 2.3f, {-0.9f, -0.02f, -0.1f}, {0.9f, 0.02f, 0.1f}},       // splitter
+        {0, 0.2f, -2.25f, {-0.7f, -0.1f, -0.15f}, {0.7f, 0.1f, 0.15f}},      // diffuser
+        {1.0f, 0.95f, 0.8f, {-0.1f, -0.05f, -0.05f}, {0.1f, 0.05f, 0.05f}},  // mirror housings
+        {-1.0f, 0.95f, 0.8f, {-0.1f, -0.05f, -0.05f}, {0.1f, 0.05f, 0.05f}},
+    };
+    const Part suv[] = {
+        {0, 0, 0, {-1.0f, 0.2f, -2.4f}, {1.0f, 1.8f, 2.4f}},  // body (0.2 m ground clearance)
+        {0.85f, 0.4f, 1.45f, {-0.13f, -0.4f, -0.4f}, {0.13f, 0.4f, 0.4f}},
+        {-0.85f, 0.4f, 1.45f, {-0.13f, -0.4f, -0.4f}, {0.13f, 0.4f, 0.4f}},
+        {0.85f, 0.4f, -1.45f, {-0.13f, -0.4f, -0.4f}, {0.13f, 0.4f, 0.4f}},
+        {-0.85f, 0.4f, -1.45f, {-0.13f, -0.4f, -0.4f}, {0.13f, 0.4f, 0.4f}},
+    };
+    const auto run = [&](float grow, uint32_t (&parts)[3], uint32_t& objects, uint32_t& skinned) {
+        std::vector<mv::ObjDraw> d;
+        uint32_t id = 500;
+        add_car(d, 0, formula, 13, id);
+        add_car(d, 2.5f, gt, 10, id);
+        add_car(d, 4.6f, suv, 5, id);  // (0.1 m apart: their grown boxes and the GT's mirror overlap the SUV's)
+        const std::vector<mv::ObjGroup> g = mv::obj_groups(d);
+        const std::vector<mv::ObjCar> c = mv::obj_cars(g, grow);
+        objects = static_cast<uint32_t>(c.size()), skinned = 0;
+        for (int k = 0; k < 3; ++k) parts[k] = 0;
+        for (const mv::ObjCar& x : c) {
+            const float px = g[x.body].world.m[3][0];
+            const int which = px < 1.2f ? 0 : px < 3.55f ? 1 : 2;
+            parts[which] += x.parts, skinned += x.bones;
+        }
+    };
+    uint32_t parts[3], objects = 0, skinned = 0;
+    run(0.3f, parts, objects, skinned);
+    gate("objects", objects == 3 && parts[0] == 13 && parts[1] == 10 && parts[2] == 5 && skinned == 1,
+         "a formula-like car, a GT, an SUV beside it (their grown boxes overlapping): objects " + std::to_string(objects) + ", parts " +
+             std::to_string(parts[0]) + "/13, " + std::to_string(parts[1]) + "/10, " + std::to_string(parts[2]) +
+             "/5, skinned " + std::to_string(skinned));
+    run(0.0f, parts, objects, skinned);  // (no margin: the open wheels outside the tub start objects of their own)
+    control("objects", objects != 3,
+            "boxes not grown: objects " + std::to_string(objects) + " (the open wheels alone)");
+}
+
 void logic() {
     // The layout: recognised; control: the blocks shifted by one row (world where the census says prevWorld ends).
     const std::vector<mv::ObjDraw> a = scene(10, 40, 8, 1.5f), b = scene(11, 40, 8, 1.5f);
@@ -138,6 +219,7 @@ void logic() {
     int named = 0;
     for (const mv::ObjGroup& x : mv::obj_groups(big)) named += std::strcmp(x.kind, "other") != 0 ? 1 : 0;
     control("groups", named == 0, "10 m blocks named a body or a wheel: " + std::to_string(named));
+    cars();
 }
 
 // ---------------------------------------------------------------- the recorder on WARP, through the hooks
@@ -363,6 +445,9 @@ void recorder() {
          "pair read back: slots " + std::to_string(r.slots[0]) + "/" + std::to_string(r.slots[1]) + ", landed " +
              std::to_string(r.landed[0]) + "/" + std::to_string(r.landed[1]) + ", not seen made " +
              std::to_string(r.unseen) + ", layout " + (r.layoutWhy ? r.layoutWhy : "recognised"));
+    gate("recorder_objects", r.cars == kMoving && !r.cameraKnown,
+         "moving objects " + std::to_string(r.cars) + " of " + std::to_string(kMoving) +
+             " (each 10 m apart), distance " + (r.cameraKnown ? "known" : "not known (no MSAA route here: said)"));
     gate("recorder_prev_world", layout && r.movingMatched == kMoving && r.movingPrevIsBefore == kMoving,
          "moving matched " + std::to_string(r.movingMatched) + ", prevWorld the frame before's " +
              std::to_string(r.movingPrevIsBefore) + ", static " + std::to_string(r.statics) + " (shifted " +

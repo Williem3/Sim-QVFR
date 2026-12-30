@@ -11,6 +11,9 @@
 #include "engine/multiview/logic_object_motion.h"
 #include "engine/periphery_mip.h"
 #include "engine/multiview/object_motion_tests.h"
+#include "engine/multiview/msaa_vectors.h"
+#include "engine/multiview/msaa_vectors_shader.h"
+#include <cmath>
 
 #include <algorithm>
 #include <cstdio>
@@ -38,6 +41,10 @@ constexpr int kObjGroupLines = 12;        // moving groups named per frame
 // One-instance draws (ACE's tyres): each root parameter of the first 4 a frame, CBVs' first 256 bytes copied too.
 constexpr uint32_t kObjTyres = 4, kObjTyreParams = 8, kObjTyreBytes = 256;
 constexpr UINT64 kObjTyreAt = static_cast<UINT64>(kObjSlots) * kObjSlotBytes;  // (their place in the read-back)
+// The MSAA route's rows (the camera: the cars' distance), copied at the pair's second frame end, after the tyres.
+constexpr UINT64 kObjRowsAt = kObjTyreAt + kObjTyres * kObjTyreParams * kObjTyreBytes;
+constexpr UINT64 kObjRbBytes = kObjRowsAt + kMvvRowsBytes;
+constexpr int kObjCarLines = 16;  // objects named per frame
 
 struct ObjMeta {
     uint64_t vs = 0, ps = 0;
@@ -69,6 +76,10 @@ struct Obj {
     std::mutex lock;  // (the frame end only: the hook touches the frames by their atomics and its own slot)
     ID3D12Device* device = nullptr;
     ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> rowsAl;  // (our list copying the route's rows into the read-back)
+    ComPtr<ID3D12GraphicsCommandList> rowsList;
+    uint64_t rowsListValue = 0;  // the fence value after its last use
+    int rowsInverse = -1;        // the inverse block's row in the copied rows (-1: not copied this pair)
     uint64_t fenceValue = 0;
     ObjFrame frames[2];  // the pair (by the stamp's parity)
     uint32_t pairFirst = 0;
@@ -108,7 +119,7 @@ void reset_frame(ObjFrame& f, uint32_t stamp) {
         void* p = nullptr;
         const D3D12_RANGE none{0, 0};
         if (SUCCEEDED(f.rb->Map(0, &none, &p))) {
-            std::memset(p, 0, static_cast<size_t>(kObjTyreAt) + kObjTyres * kObjTyreParams * kObjTyreBytes);
+            std::memset(p, 0, static_cast<size_t>(kObjRbBytes));
             f.rb->Unmap(0, nullptr);
         }
     }
@@ -124,7 +135,14 @@ bool obj_setup() {
     obj.fenceValue = 0, obj.state = 0;
     objArmed.store(0);
     Own own;
+    obj.rowsAl.Reset(), obj.rowsList.Reset(), obj.rowsListValue = 0;
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&obj.fence)))) return false;
+    if (SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&obj.rowsAl))) &&
+        SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, obj.rowsAl.Get(), nullptr,
+                                            IID_PPV_ARGS(&obj.rowsList))))
+        obj.rowsList->Close();
+    else
+        obj.rowsAl.Reset(), obj.rowsList.Reset();  // (the cars' distance not known; the rest as before)
     for (ObjFrame& f : obj.frames)
         if (!make_rb(f.rb)) return obj.fence.Reset(), false;
     obj.device = device.Get();
@@ -137,7 +155,7 @@ bool make_rb(ComPtr<ID3D12Resource>& rb) {
     const D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
     const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
                                  0,
-                                 kObjTyreAt + kObjTyres * kObjTyreParams * kObjTyreBytes,
+                                 kObjRbBytes,
                                  1,
                                  1,
                                  1,
@@ -212,7 +230,7 @@ std::vector<ObjDraw> read_frame(ObjFrame& f) {
     std::vector<ObjDraw> out;
     const uint32_t n = std::min(f.slots.load(), kObjSlots);
     void* p = nullptr;
-    const D3D12_RANGE all{0, static_cast<SIZE_T>(kObjTyreAt + kObjTyres * kObjTyreParams * kObjTyreBytes)};
+    const D3D12_RANGE all{0, static_cast<SIZE_T>(kObjRbBytes)};
     if (!f.rb || FAILED(f.rb->Map(0, &all, &p))) return out;
     log_tyres(f, static_cast<const uint8_t*>(p));
     out.resize(n);
@@ -268,6 +286,60 @@ void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d) {
     }
 }
 
+// At the pair's second frame end, its game lists submitted: the route's rows of this frame copied into the read-back
+// on our list (the camera for the cars' distance). Our list's allocator reused only once its last use passed.
+void copy_rows(ObjFrame& f) {
+    obj.rowsInverse = -1;
+    int inverse = -1;
+    const ComPtr<ID3D12Resource> rows = mvv_rows_for_log(inverse);
+    if (!rows || !obj.rowsList || !f.rb || inverse < 0 || inverse + 8 > 32) return;
+    const uint64_t done = obj.fence->GetCompletedValue();
+    if (done == UINT64_MAX || done < obj.rowsListValue) return;  // (never waited for)
+    Own own;
+    if (FAILED(obj.rowsAl->Reset()) || FAILED(obj.rowsList->Reset(obj.rowsAl.Get(), nullptr))) return;
+    obj.rowsList->CopyBufferRegion(f.rb.Get(), kObjRowsAt, rows.Get(), 0, kMvvRowsBytes);  // (COMMON: promoted)
+    if (FAILED(obj.rowsList->Close())) return;
+    ID3D12CommandList* l[] = {obj.rowsList.Get()};
+    queue->ExecuteCommandLists(1, l);
+    obj.rowsInverse = inverse;
+}
+
+// The objects (moving matrix groups joined by geometry) of a frame: one line each, nearest first, with what each
+// has and lacks; `camera` null: the route's rows not copied (distance not known).
+void log_cars(const ObjFrame& f, const std::vector<ObjDraw>& d, const float* camera) {
+    const std::vector<ObjGroup> g = obj_groups(d);
+    std::vector<ObjCar> cars = obj_cars(g);
+    const auto dist = [&](const ObjCar& c) {
+        if (!camera) return -1.0f;
+        float s = 0;
+        for (int k = 0; k < 3; ++k) s += (c.place[k] - camera[k]) * (c.place[k] - camera[k]);
+        return std::sqrt(s);
+    };
+    if (camera)
+        std::sort(cars.begin(), cars.end(), [&](const ObjCar& a, const ObjCar& b) { return dist(a) < dist(b); });
+    uint32_t noShape = 0, bones = 0;
+    for (const ObjCar& c : cars) noShape += c.noShape, bones += c.bones;
+    logf(
+        "d3d12 multiview: object motion log: frame %u objects: %zu moving objects (moving matrix groups %zu joined "
+        "by place inside a larger group's box), parts without a shape %u, skinned parts %u; not seen by this log: "
+        "ExecuteIndirect calls %u (their objects not attributable), draws not copied (render pass %u, bundle %u, no "
+        "root CBV at 2 %u, buffer not seen made %u, not an upload heap's %u), parts drawn without a direct draw "
+        "(bindless tyres if not drawn directly, GPU-culled parts); distance %s",
+        f.stamp.load(), cars.size(), g.size(), noShape, bones, f.indirect.load(), f.inPass.load(), f.inBundle.load(),
+        f.noRoot2.load(), f.unseen.load(), f.notUpload.load(),
+        camera ? "from the camera (the MSAA route's rows)" : "not known (the MSAA route's rows not recorded)");
+    for (size_t i = 0; i < cars.size() && i < kObjCarLines; ++i) {
+        const ObjCar& c = cars[i];
+        const ObjGroup& body = g[c.body];
+        logf(
+            "d3d12 multiview: object motion log: frame %u object %zu: %.1f m away, first box %.2f x %.2f x %.2f m, "
+            "moved %.3f a frame; parts (matrix groups) %u, draws %u: without a shape %u, skinned %u, one-instance "
+            "(tyre-like) %u",
+            f.stamp.load(), i, dist(c), c.extent[0], c.extent[1], c.extent[2], body.moved, c.parts, c.draws, c.noShape,
+            c.bones, c.oneInstance);
+    }
+}
+
 void analyse_pair() {
     if (!obj.frames[0].rb || !obj.frames[1].rb)
         return log_line("d3d12 multiview: object motion log: a pair's read-back gone: not read");
@@ -298,8 +370,29 @@ void analyse_pair() {
         why ? refusedText.c_str() : "");
     log_frame(obj.frames[obj.pairFirst & 1], a);
     log_frame(obj.frames[(obj.pairFirst + 1) & 1], b);
+    uint32_t carsSeen = 0;
+    bool cameraSeen = false;
+    {  // (the second frame's objects; the camera from its rows when copied)
+        const ObjFrame& f = obj.frames[(obj.pairFirst + 1) & 1];
+        float camera[3] = {};
+        bool known = false;
+        void* p = nullptr;
+        const D3D12_RANGE rr{static_cast<SIZE_T>(kObjRowsAt), static_cast<SIZE_T>(kObjRbBytes)};
+        if (obj.rowsInverse >= 0 && f.rb && SUCCEEDED(f.rb->Map(0, &rr, &p))) {
+            const float* slot = reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kObjRowsAt +
+                                                               ((obj.pairFirst + 1) & 1) * kMvvSlotBytes);
+            const float* r2 = slot + 4 + 4 * (obj.rowsInverse + 2);  // ((0, 0, 1, 0) through the inverse)
+            if (std::isfinite(r2[3]) && std::fabs(r2[3]) > 1e-12f)
+                for (int k = 0; k < 3; ++k) camera[k] = r2[k] / r2[3], known = std::isfinite(camera[k]);
+            const D3D12_RANGE none{0, 0};
+            f.rb->Unmap(0, &none);
+        }
+        log_cars(f, b, known ? camera : nullptr);
+        carsSeen = static_cast<uint32_t>(obj_cars(obj_groups(b)).size()), cameraSeen = known;
+    }
     ObjectMotionTestResult& t = obj.last;
     t = ObjectMotionTestResult{};
+    t.cars = carsSeen, t.cameraKnown = cameraSeen;
     t.pairs = obj.pairsLogged + 1;
     t.landed[0] = la.landed, t.landed[1] = lb.landed;
     t.slots[0] = obj.frames[obj.pairFirst & 1].slots.load();
@@ -492,11 +585,13 @@ void object_motion_frame() {
     if (obj.state == 1) {
         if (now == obj.pairFirst || now == obj.pairFirst + 1) {  // (the frame's lists submitted: our fence after them)
             ObjFrame& f = obj.frames[now & 1];
+            if (now == obj.pairFirst + 1) copy_rows(f);
             f.fenceValue = ++obj.fenceValue;
             {
                 Own own;
                 queue->Signal(obj.fence.Get(), f.fenceValue);
             }
+            if (obj.rowsInverse >= 0 && now == obj.pairFirst + 1) obj.rowsListValue = f.fenceValue;
             f.closed.store(true);
             objArmed.store(now == obj.pairFirst ? now + 1 : 0);
             if (now == obj.pairFirst + 1) obj.state = 2;
