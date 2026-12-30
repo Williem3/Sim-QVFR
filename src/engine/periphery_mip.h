@@ -51,6 +51,12 @@ void set_msaa_vectors_log(bool on);
 void set_msaa_depth_fill_own_list(bool on);
 // [experiment] framegen_msaa_vectors and its limits (live): d3d12_multiview.h's.
 void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t cutCm, uint32_t cutDeg);
+// [experiment] ace_object_motion_log (live, 0 by default): the game's per-draw object blocks recorded, numbers only
+// (engine/multiview/object_motion.h); object_motion_frame at each xrEndFrame (off: one load).
+void set_object_motion_log(bool on);
+// [experiment] ace_object_motion: the moving draws as volumes on the MSAA route's vectors (object_volumes.h).
+void set_object_motion(bool on);
+void object_motion_frame();
 // [experiment] ace_multiview_sky_own_map (live): d3d12_multiview.h's.
 void set_sky_own_map(bool on);
 // ... and where its value came from ("ACE's default", "set in the ini", ...: a literal), for its lines.
