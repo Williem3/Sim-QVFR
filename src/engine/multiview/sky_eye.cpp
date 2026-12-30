@@ -1659,6 +1659,12 @@ void sky_fog_draw(List* l, ListState& s) {
 
 namespace {
 
+// The remaps a frame asks for again (the measure, the grids line, the state log, the rows) made once: SkyRemapKeep.
+thread_local SkyRemapKeep remapKeep;
+SkyRemap remap_of(const SkyGrid& g, const SkyEyeProjection& e) {
+    return remapKeep.get(g, e);
+}
+
 // The eye's projection from its copied rows: view value k = its row's x, y, z; projection rows' four components.
 SkyEyeProjection eye_of(const uint8_t* p, const dxil::EyeUvShape& uv, int e) {
     SkyEyeProjection out;
@@ -1749,7 +1755,7 @@ std::string grids_line(const Slot& gs, const uint8_t* gp, uint64_t gf, const Sky
             mm.kind = SkyMeasure::kGrid;
             mm.edges = e = sky_edges(grid, eyes);
             for (int x = 0; x < 2; ++x) {
-                const SkyRemap rm = sky_remap(grid, eyes[x]);
+                const SkyRemap rm = remap_of(grid, eyes[x]);
                 mm.ok[x] = rm.ok, mm.shift[x] = rm.shiftTexels;
             }
             verdict = sky_verdict_of(mm);
@@ -1832,7 +1838,7 @@ SkyMeasure measure(const Slot& sl, Slot* gridSlot, const uint8_t* gridBytes, uin
     m.kind = SkyMeasure::kGrid;
     m.edges = sky_edges(grid, eyes);
     for (int e = 0; e < 2; ++e) {
-        const SkyRemap rm = sky_remap(grid, eyes[e]);
+        const SkyRemap rm = remap_of(grid, eyes[e]);
         m.ok[e] = rm.ok, m.shift[e] = rm.shiftTexels, m.clamped[e] = rm.clampedPercent;
         if (!rm.ok) m.why[e] = rm.why;
     }
@@ -2066,7 +2072,7 @@ std::string set_rows(const SkyMeasure& m, const SkyGrid& grid, const SkyEyeProje
     std::string text = "d3d12 multiview: sky eye fix: rows: ";
     bool any = false;
     for (int e = 0; e < 2; ++e) {
-        const SkyRemap r = understood ? sky_remap(grid, eyes[e]) : SkyRemap{};
+        const SkyRemap r = understood ? remap_of(grid, eyes[e]) : SkyRemap{};
         const bool remap = understood && r.ok && m.shift[e] >= kSkyFitTexels;
         for (int k = 0; k < 8; ++k) cap.h[e][k] = remap ? r.h[k] : 0.0f;
         any = any || remap;
@@ -2408,7 +2414,7 @@ int copy_eye(const Slot& gs, const uint8_t* gp, uint64_t gf, uint32_t k, const S
     SkyGrid grid;
     for (int a = 0; a < 3; ++a) grid.origin[a] = r[0][a], grid.dx[a] = r[1][a], grid.dy[a] = r[2][a];
     grid.w = g.w, grid.h = g.h;
-    const SkyRemap a = sky_remap(grid, eyes[0]), b = sky_remap(grid, eyes[1]);
+    const SkyRemap a = remap_of(grid, eyes[0]), b = remap_of(grid, eyes[1]);
     if (!a.ok || !b.ok) return -1;
     const double lo = std::min(a.shiftTexels, b.shiftTexels), hi = std::max(a.shiftTexels, b.shiftTexels);
     if (hi < kSkyFitTexels || lo * 4 > hi) return -1;

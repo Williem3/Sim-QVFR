@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace simqvfr::mv12 {
@@ -127,7 +128,8 @@ inline SkyRemap sky_remap(const SkyGrid& g, const SkyEyeProjection& e) {
                 continue;
             }
             const double mu = q[0] / q[2], mv = q[1] / q[2];
-            r.shiftTexels = std::max({r.shiftTexels, std::fabs(mu - u) * g.w, std::fabs(mv - v) * g.h});
+            // (two-argument max in the list's order: the same value, no max_element call per sample)
+            r.shiftTexels = std::max(std::max(r.shiftTexels, std::fabs(mu - u) * g.w), std::fabs(mv - v) * g.h);
             if (mu < lo[0] || mu > hi[0] || mv < lo[1] || mv > hi[1]) ++clamped;
         }
     const double n = kSkySamples * kSkySamples;
@@ -141,6 +143,32 @@ inline SkyRemap sky_remap(const SkyGrid& g, const SkyEyeProjection& e) {
     r.ok = true;
     return r;
 }
+
+// The last remaps made, kept by their exact inputs: a frame's measure, grids line, state log and rows ask for the same
+// grid and eye several times, and sky_remap is pure (bitwise-equal inputs, the same remap). A miss makes it anew.
+struct SkyRemapKeep {
+    static constexpr int kKept = 12;  // (3 grid copies x 2 eyes, and the frame before's eyes for two)
+    struct Entry {
+        SkyGrid g;
+        SkyEyeProjection e;
+        SkyRemap r;
+    };
+    Entry kept[kKept];
+    int n = 0, next = 0;
+    uint64_t hits = 0, made = 0;
+    SkyRemap get(const SkyGrid& g, const SkyEyeProjection& e) {
+        for (int i = 0; i < n; ++i)
+            if (std::memcmp(&kept[i].g, &g, sizeof(g)) == 0 && std::memcmp(&kept[i].e, &e, sizeof(e)) == 0) {
+                ++hits;
+                return kept[i].r;
+            }
+        Entry& at = kept[next];
+        at.g = g, at.e = e, at.r = sky_remap(g, e);
+        next = (next + 1) % kKept, n = n < kKept ? n + 1 : n;
+        ++made;
+        return at.r;
+    }
+};
 
 // A direction's angles (degrees, x then y) in eye `frame`'s view: its view rows' x and y over z, z's sign taken from
 // that eye's centre direction (a game's view may look down -z).

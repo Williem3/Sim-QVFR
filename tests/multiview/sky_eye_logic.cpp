@@ -88,6 +88,145 @@ void sky_case(const Case& c, int& bad) {
     check(ok, c.name);
 }
 
+// sky_remap as it was before its per-sample max was written as two-argument maxes (the reference for the same results).
+mv::SkyRemap sky_remap_before(const mv::SkyGrid& g, const mv::SkyEyeProjection& e) {
+    mv::SkyRemap r;
+    if (!g.w || !g.h) return r.why = "the map's size isn't known", r;
+    mv::SkyMat3 gridInv, eyeInv;
+    if (!mv::sky_inverse(mv::sky_grid_matrix(g), gridInv)) return r.why = "the grid's rays don't span a frustum", r;
+    if (!mv::sky_inverse(mv::sky_eye_matrix(e), eyeInv)) return r.why = "the eye's projection can't be inverted", r;
+    const mv::SkyMat3 m = mv::sky_multiply(mv::sky_multiply(mv::sky_texel_to_uv(g), gridInv),
+                                           mv::sky_multiply(eyeInv, mv::sky_uv_to_clip()));
+    if (!(m[2][2] > 0)) return r.why = "the eye's centre lies behind the grid's plane", r;
+    for (int i = 0; i < 8; ++i) r.h[i] = static_cast<float>(m[i / 3][i % 3] / m[2][2]);
+    for (const float v : r.h)
+        if (!std::isfinite(v)) return r.why = "the remap isn't finite", r;
+    int clamped = 0, behind = 0;
+    const double lo[2] = {0.5 / g.w, 0.5 / g.h}, hi[2] = {1 - lo[0], 1 - lo[1]};
+    for (int j = 0; j < mv::kSkySamples; ++j)
+        for (int i = 0; i < mv::kSkySamples; ++i) {
+            const double u = (i + 0.5) / mv::kSkySamples, v = (j + 0.5) / mv::kSkySamples;
+            const auto q = mv::sky_apply3(m, u, v, 1.0);
+            if (!(q[2] > 0)) {
+                ++behind, ++clamped;
+                continue;
+            }
+            const double mu = q[0] / q[2], mvv = q[1] / q[2];
+            r.shiftTexels = std::max({r.shiftTexels, std::fabs(mu - u) * g.w, std::fabs(mvv - v) * g.h});
+            if (mu < lo[0] || mu > hi[0] || mvv < lo[1] || mvv > hi[1]) ++clamped;
+        }
+    const double n = mv::kSkySamples * mv::kSkySamples;
+    r.clampedPercent = 100.0 * clamped / n;
+    r.behindPercent = 100.0 * behind / n;
+    r.identity = behind == 0 && r.shiftTexels < mv::kSkyIdentityTexels;
+    if (r.identity) {
+        const float one[8] = {1, 0, 0, 0, 1, 0, 0, 0};
+        std::copy(std::begin(one), std::end(one), r.h);
+    }
+    r.ok = true;
+    return r;
+}
+// Every field, bit for bit.
+bool same_remap(const mv::SkyRemap& a, const mv::SkyRemap& b) {
+    return a.ok == b.ok && a.why == b.why && a.identity == b.identity && std::memcmp(a.h, b.h, sizeof(a.h)) == 0 &&
+           std::memcmp(&a.shiftTexels, &b.shiftTexels, sizeof(double)) == 0 &&
+           std::memcmp(&a.clampedPercent, &b.clampedPercent, sizeof(double)) == 0 &&
+           std::memcmp(&a.behindPercent, &b.behindPercent, sizeof(double)) == 0;
+}
+
+// The remap's cheaper max and the kept remaps (SkyRemapKeep) give what sky_remap gave before, bit for bit, over the
+// test headsets, random eyes and grids, and the refusals; a frame's asks (the measure, the grids line, the state log,
+// the rows) are made once each. Offline timings beside them.
+void sky_remap_same_checks(const SkyEyeSpec& left, const SkyEyeSpec& right, const mv::SkyGrid& gl) {
+    std::vector<std::pair<mv::SkyGrid, mv::SkyEyeProjection>> in;
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    const auto rnd = [&](double a, double b) {  // (a fixed sequence: the same inputs every run)
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return a + (b - a) * static_cast<double>(seed >> 11) / 9007199254740992.0;
+    };
+    for (int k = 0; k < 200; ++k) {
+        const SkyEyeSpec eye = sky_fov(rnd(30, 70), rnd(30, 70), rnd(30, 60), rnd(30, 60), rnd(-15, 15), k % 3 == 0);
+        const SkyEyeSpec of =
+            k % 4 == 0 ? eye : sky_fov(rnd(30, 70), rnd(30, 70), rnd(30, 60), rnd(30, 60), rnd(-15, 15), k % 3 == 0);
+        const uint32_t w = 16 + static_cast<uint32_t>(rnd(0, 400)), h = 16 + static_cast<uint32_t>(rnd(0, 300));
+        in.push_back({sky_grid_for(of, w, h, rnd(0.1, 10)), sky_projection(eye)});
+    }
+    in.push_back({gl, sky_projection(left)}), in.push_back({gl, sky_projection(right)});
+    mv::SkyGrid flat = gl, empty = gl, behind = gl;
+    for (int c = 0; c < 3; ++c) flat.dy[c] = flat.dx[c], behind.origin[c] = -behind.origin[c];
+    empty.w = 0;
+    in.push_back({flat, sky_projection(right)}), in.push_back({empty, sky_projection(right)});
+    in.push_back({behind, sky_projection(right)});
+    int differ = 0, refused = 0;
+    for (const auto& [g, e] : in) {
+        const mv::SkyRemap a = mv::sky_remap(g, e), b = sky_remap_before(g, e);
+        differ += same_remap(a, b) ? 0 : 1, refused += a.ok ? 0 : 1;
+    }
+    std::printf("d3d12 multiview gate sky eye remap same: inputs %zu (refused %d), differing fields %d -> %s\n",
+                in.size(), refused, differ, differ == 0 && refused >= 2 ? "PASS" : "CHECK");
+    check(differ == 0 && refused >= 2, "sky eye: the remap's cheaper max gives the same remap, bit for bit");
+    // (a frame's asks as sky_eye_frame makes them: the measure's two, the grids line's three copies x two eyes, the
+    // state log's and the own map's copy_eye pairs, the rows' two; then the next frame's eyes moved)
+    mv::SkyRemapKeep keep;
+    int keptDiffer = 0, asks = 0;
+    const mv::SkyGrid copies[3] = {in[1].first, in[2].first, in[3].first};
+    for (int frame = 0; frame < 4; ++frame) {
+        mv::SkyEyeProjection eyes[2] = {in[10 + frame].second, in[20 + frame].second};
+        const int order[][2] = {{0, 0}, {0, 1}, {0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 0}, {2, 1},
+                                {0, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 0}, {0, 1}, {0, 0}, {0, 1}};
+        for (const auto& [c, e] : order) {
+            keptDiffer += same_remap(keep.get(copies[c], eyes[e]), sky_remap_before(copies[c], eyes[e])) ? 0 : 1;
+            ++asks;
+        }
+    }
+    const bool keptOk = keptDiffer == 0 && keep.made == 4 * 6 && keep.hits == static_cast<uint64_t>(asks) - 4 * 6;
+    std::printf("d3d12 multiview gate sky eye remap kept: asks %d, made %llu, kept %llu, differing %d -> %s\n", asks,
+                static_cast<unsigned long long>(keep.made), static_cast<unsigned long long>(keep.hits), keptDiffer,
+                keptOk ? "PASS" : "CHECK");
+    // Control: an eye one bit off isn't taken for the kept one (made anew), and the other eye's kept remap handed
+    // for this eye is caught as different.
+    mv::SkyEyeProjection off = in[23].second;
+    uint64_t bits;
+    std::memcpy(&bits, &off.proj[0][0], sizeof(bits)), ++bits, std::memcpy(&off.proj[0][0], &bits, sizeof(bits));
+    const uint64_t madeBefore = keep.made;
+    (void)keep.get(copies[0], off);
+    const bool missed = keep.made == madeBefore + 1 &&
+                        !same_remap(keep.get(copies[0], in[13].second), sky_remap_before(copies[0], in[23].second));
+    std::printf(
+        "d3d12 multiview gate sky eye remap kept control: an eye one bit off made anew %d, the other eye's remap "
+        "handed -> %s\n",
+        static_cast<int>(keep.made - madeBefore), missed ? "FAIL as it must" : "CHECK");
+    check(keptOk && missed, "sky eye: the kept remaps are sky_remap's, made once a frame each");
+    // (offline timing: one remap before and now, and a frame's 16 asks before and kept)
+    const auto us = [](auto&& fn, int n) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) fn(i);
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
+    };
+    volatile double sink = 0;
+    const double before =
+        us([&](int i) { sink = sink + sky_remap_before(in[i % 200].first, in[i % 200].second).shiftTexels; }, 400);
+    const double now =
+        us([&](int i) { sink = sink + mv::sky_remap(in[i % 200].first, in[i % 200].second).shiftTexels; }, 400);
+    mv::SkyRemapKeep timedKeep;
+    const double frameBefore = us(
+        [&](int i) {
+            for (int a = 0; a < 16; ++a)
+                sink = sink + sky_remap_before(copies[a % 3], in[(i + a % 2) % 200].second).shiftTexels;
+        },
+        50);
+    const double frameKept = us(
+        [&](int i) {
+            for (int a = 0; a < 16; ++a)
+                sink = sink + timedKeep.get(copies[a % 3], in[(i + a % 2) % 200].second).shiftTexels;
+        },
+        50);
+    std::printf(
+        "     sky eye remap offline timing: one remap %.1f us before, %.1f us now; a frame's 16 asks (6 distinct) "
+        "%.1f us before, %.1f us kept\n",
+        before, now, frameBefore, frameKept);
+}
+
 }  // namespace
 
 // An eye: its tangents (left, right, up, down, signed: left and down negative), its yaw (canting, degrees) and whether
@@ -245,6 +384,7 @@ void sky_eye_logic_checks() {
                     movedSayings, movedSaid ? "FAIL as it must" : "CHECK");
         check(sayings == 1 && movedSaid, "sky eye: the line quiet under jitter, said on a real change");
     }
+    sky_remap_same_checks(cases[0].eye[0], cases[0].eye[1], gl);
     std::printf("d3d12 multiview gate sky eye logic: cases %zu, wrong %d -> %s\n", std::size(cases), bad,
                 bad ? "CHECK" : "PASS");
 }
