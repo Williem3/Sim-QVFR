@@ -257,7 +257,7 @@ void feed_automatic(Session& s, int64_t at, double busy) {
     calls.waitWorkNs = g.waitWorkNs;
     calls.renderNs = g.needBeginThread == GetCurrentThreadId() && g.beginCallNs > last ? at - g.beginCallNs : -1;
     calls.renderHeldNs = g.renderHeldNs;
-    const int64_t cpu = g.faults.summedHolds ? std::max<int64_t>(0, interval - held) : cpu_need(calls);
+    const int64_t cpuNs = g.faults.summedHolds ? std::max<int64_t>(0, interval - held) : cpu_need(calls);
     if (calls.split) {
         ++g.need.split;
         g.need.waitWorkMax = std::max(g.need.waitWorkMax, calls.waitWorkNs);
@@ -268,8 +268,8 @@ void feed_automatic(Session& s, int64_t at, double busy) {
                 "larger of the waiting thread's own work and the rendering thread's, our holds off each",
                 (unsigned long)g.needWaitThread, (unsigned long)GetCurrentThreadId());
     }
-    g.need.add(cpu, gpu, unknown);
-    const Automatic::Switch sw = g.automatic.frame(at, period, interval, cpu, gpu);
+    g.need.add(cpuNs, gpu, unknown);
+    const Automatic::Switch sw = g.automatic.frame(at, period, interval, cpuNs, gpu);
     if (!sw.happened) return;
     if (sw.to == Automatic::Mode::Full)
         logf(

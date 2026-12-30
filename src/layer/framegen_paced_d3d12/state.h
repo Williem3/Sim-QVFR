@@ -309,11 +309,11 @@ struct Need {
     unsigned frames = 0, unknown = 0, split = 0;  // split: of them on split threads
     int64_t cpuSum = 0, cpuMax = 0, gpuSum = 0, gpuMax = 0;
     int64_t waitWorkMax = 0, renderMax = 0;  // split: each thread's own work, the longest
-    void add(int64_t cpu, int64_t gpu, bool gpuUnknown) {
+    void add(int64_t cpuNs, int64_t gpuNs, bool gpuUnknown) {
         ++frames;
         unknown += gpuUnknown;
-        cpuSum += cpu, gpuSum += gpu;
-        cpuMax = std::max(cpuMax, cpu), gpuMax = std::max(gpuMax, gpu);
+        cpuSum += cpuNs, gpuSum += gpuNs;
+        cpuMax = std::max(cpuMax, cpuNs), gpuMax = std::max(gpuMax, gpuNs);
     }
 };
 
