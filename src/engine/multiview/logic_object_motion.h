@@ -159,6 +159,15 @@ struct ObjPrevVerdict {
 };
 // `offset`: the camera's step between the frames for worlds relative to each frame's camera (prevWorld about the
 // camera now: the frame before's world is prevWorld moved by the step); null: absolute worlds.
+// Two worlds alike: their axes within `axes` (unitless) and their places within `metres`.
+inline bool obj_matrix_close(const ObjMatrix& a, const ObjMatrix& b, float axes, float metres) {
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            if (!(std::fabs(a.m[i][j] - b.m[i][j]) <= axes)) return false;
+    for (int j = 0; j < 3; ++j)
+        if (!(std::fabs(a.m[3][j] - b.m[3][j]) <= metres)) return false;
+    return true;
+}
 inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std::vector<ObjDraw>& b,
                                        const float* offset = nullptr) {
     ObjPrevVerdict v;
@@ -187,7 +196,9 @@ inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std:
         ObjMatrix prev = nb.prev;
         if (offset)
             for (int c = 0; c < 3; ++c) prev.m[3][c] += offset[c];
-        const bool before = obj_matrix_diff(prev, ab.world) < (offset ? 2e-3f : 1e-4f);
+        // (the places within 1 cm with the camera's step put in, as the rows' floats allow far from the origin;
+        // within 0.1 mm without it)
+        const bool before = obj_matrix_close(prev, ab.world, 1e-4f, offset ? 0.01f : 1e-4f);
         const bool own = obj_matrix_diff(nb.prev, nb.world) < 1e-6f;
         const bool moved = obj_matrix_diff(nb.world, ab.world) > 1e-5f;
         if (allZero) ++v.zero;
@@ -845,8 +856,9 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
             }
             ObjPlanVolume v = groups[big].second;
             const ObjMatrix& into = meshOf(v.slot).world;
+            const uint32_t seen = meshOf(v.slot).lastSeen;
             for (size_t i = 0; i < groups.size(); ++i)
-                if (i != big)
+                if (i != big && meshOf(groups[i].second.slot).lastSeen == seen)  // (one read-back's poses only)
                     obj_box_into(meshOf(groups[i].second.slot).world, groups[i].second.lo, groups[i].second.hi, into,
                                  v.lo, v.hi);
             p.v.push_back(v);

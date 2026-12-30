@@ -221,6 +221,23 @@ void check_rows(const float* slot, uint32_t inverseRow) {
                 for (int k = 0; k < 3; ++k) vol.forward[k] = f[k] / n;
         }
     }
+    if (!vol.upSaid) {  // (the floor cut takes y as up: the rows' camera says whether it is)
+        const float* r1 = slot + 4 + 4 * (inverseRow + 1);
+        const float* r3 = slot + 4 + 4 * (inverseRow + 3);
+        float u[4], up[3], n = 0;
+        for (int j = 0; j < 4; ++j) u[j] = r1[j] + 0.5f * r2[j] + r3[j];
+        if (std::fabs(u[3]) > 1e-12f && std::fabs(r2[3]) > 1e-12f) {
+            for (int k = 0; k < 3; ++k) up[k] = u[k] / u[3] - r2[k] / r2[3], n += up[k] * up[k];
+            n = std::sqrt(n);
+            if (n > 1e-6f && std::isfinite(n)) {
+                vol.upSaid = true;
+                logf("d3d12 multiview: object motion: the rows' camera up %.3f %.3f %.3f: %s", up[0] / n, up[1] / n,
+                     up[2] / n,
+                     std::fabs(up[1] / n) >= 0.5f ? "the world's up is y (the floor cut's axis)"
+                                                  : "the world's up is NOT y here: the floor cut may cut a side");
+            }
+        }
+    }
     const float* inv = slot + 4 + 4 * inverseRow;
     const float* cur = inv + 16;
     double worst = 0, pr[4][4] = {};
