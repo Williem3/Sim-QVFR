@@ -32,13 +32,26 @@ constexpr uint32_t kObjSlots = 2048;      // blocks a sampled frame (more: count
 constexpr ULONGLONG kObjEveryMs = 10000;  // a pair of consecutive frames every 10 s
 constexpr int kObjPairsMost = 24;         // pairs logged a session (each a handful of lines)
 constexpr int kObjGroupLines = 12;        // moving groups named per frame
+// One-instance draws (ACE's tyres): each root parameter of the first 4 a frame, CBVs' first 256 bytes copied too.
+constexpr uint32_t kObjTyres = 4, kObjTyreParams = 8, kObjTyreBytes = 256;
+constexpr UINT64 kObjTyreAt = static_cast<UINT64>(kObjSlots) * kObjSlotBytes;  // (their place in the read-back)
 
 struct ObjMeta {
     uint64_t vs = 0, ps = 0;
     uint32_t indices = 0, instances = 0;
 };
+struct ObjTyre {
+    uint64_t vs = 0, ps = 0;
+    uint32_t indices = 0;
+    uint8_t kind[kObjTyreParams] = {};  // 0 none, 1 table, 2 constants, 3 CBV (copied), 4 SRV/UAV, 5 CBV not copied
+    uint64_t va[kObjTyreParams] = {};
+    uint32_t constants[kObjTyreParams] = {};
+    uint32_t value[kObjTyreParams][16] = {};
+};
 struct ObjFrame {
     uint32_t stamp = 0;
+    std::atomic<uint32_t> tyres{0};
+    ObjTyre tyre[kObjTyres];
     std::atomic<uint32_t> slots{0};
     std::atomic<uint32_t> overflow{0}, unseen{0}, notUpload{0}, noRoot2{0}, indirect{0};
     ObjMeta meta[kObjSlots];
@@ -64,13 +77,13 @@ Obj obj;
 void reset_frame(ObjFrame& f, uint32_t stamp) {
     f.stamp = stamp;
     f.slots.store(0), f.overflow.store(0), f.unseen.store(0), f.notUpload.store(0), f.noRoot2.store(0);
-    f.indirect.store(0);
+    f.indirect.store(0), f.tyres.store(0);
     f.closed.store(false);
     if (f.rb) {  // (blocks never copied read back as zeros: not landed)
         void* p = nullptr;
         const D3D12_RANGE none{0, 0};
         if (SUCCEEDED(f.rb->Map(0, &none, &p))) {
-            std::memset(p, 0, static_cast<size_t>(kObjSlots) * kObjSlotBytes);
+            std::memset(p, 0, static_cast<size_t>(kObjTyreAt) + kObjTyres * kObjTyreParams * kObjTyreBytes);
             f.rb->Unmap(0, nullptr);
         }
     }
@@ -90,7 +103,7 @@ bool obj_setup() {
     const D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
     const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
                                  0,
-                                 static_cast<UINT64>(kObjSlots) * kObjSlotBytes,
+                                 kObjTyreAt + kObjTyres * kObjTyreParams * kObjTyreBytes,
                                  1,
                                  1,
                                  1,
@@ -106,12 +119,66 @@ bool obj_setup() {
     return true;
 }
 
+// The one-instance draws' parameters (their CBVs' first 256 bytes as read back): a line each, and where a matrix is.
+void log_tyres(const ObjFrame& f, const uint8_t* rb) {
+    const uint32_t n = std::min(f.tyres.load(), kObjTyres);
+    for (uint32_t t = 0; t < n; ++t) {
+        const ObjTyre& y = f.tyre[t];
+        std::string text;
+        bool matrix = false;
+        for (uint32_t i = 0; i < kObjTyreParams; ++i) {
+            char one[160];
+            if (y.kind[i] == 1) {
+                std::snprintf(one, sizeof(one), "; p%u table %llx", i, static_cast<unsigned long long>(y.va[i]));
+                text += one;
+            } else if (y.kind[i] == 2) {
+                std::snprintf(one, sizeof(one), "; p%u %u constants:", i, y.constants[i]);
+                text += one;
+                for (uint32_t k = 0; k < y.constants[i]; ++k) {
+                    float fv;
+                    std::memcpy(&fv, &y.value[i][k], 4);
+                    std::snprintf(one, sizeof(one), " %u(%.4g)", y.value[i][k], fv);
+                    text += one;
+                }
+            } else if (y.kind[i] == 3 || y.kind[i] == 5) {
+                std::snprintf(one, sizeof(one), "; p%u CBV %llx%s", i, static_cast<unsigned long long>(y.va[i]),
+                              y.kind[i] == 5 ? " (not copied: its buffer not followed)" : ":");
+                text += one;
+                if (y.kind[i] == 3) {
+                    float v[64];
+                    std::memcpy(v, rb + kObjTyreAt + (t * kObjTyreParams + i) * kObjTyreBytes, sizeof(v));
+                    for (int k = 0; k < 64; ++k) {
+                        std::snprintf(one, sizeof(one), " %.4g", v[k]);
+                        text += one;
+                    }
+                    for (int k = 0; k + 16 <= 64; k += 4)
+                        if (obj_orientation(v + k)) {
+                            std::snprintf(one, sizeof(one), " [an affine matrix at float %d]", k);
+                            text += one, matrix = true;
+                        }
+                }
+            } else if (y.kind[i] == 4) {
+                std::snprintf(one, sizeof(one), "; p%u root SRV/UAV", i);
+                text += one;
+            }
+        }
+        logf(
+            "d3d12 multiview: object motion log: frame %u one-instance draw %u (shader %016llx %016llx, %u indices): "
+            "root parameters%s -> %s",
+            f.stamp, t, static_cast<unsigned long long>(y.vs), static_cast<unsigned long long>(y.ps), y.indices,
+            text.c_str(),
+            matrix ? "an affine matrix in its root CBVs"
+                   : "no matrix in its root CBVs (behind a bindless index: the constants above): not reached");
+    }
+}
+
 std::vector<ObjDraw> read_frame(ObjFrame& f) {
     std::vector<ObjDraw> out;
     const uint32_t n = std::min(f.slots.load(), kObjSlots);
     void* p = nullptr;
-    const D3D12_RANGE all{0, static_cast<SIZE_T>(n) * kObjSlotBytes};
-    if (!n || FAILED(f.rb->Map(0, &all, &p))) return out;
+    const D3D12_RANGE all{0, static_cast<SIZE_T>(kObjTyreAt + kObjTyres * kObjTyreParams * kObjTyreBytes)};
+    if (FAILED(f.rb->Map(0, &all, &p))) return out;
+    log_tyres(f, static_cast<const uint8_t*>(p));
     out.resize(n);
     for (uint32_t i = 0; i < n; ++i) {
         ObjDraw& d = out[i];
@@ -149,7 +216,7 @@ void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d) {
         "our %u slots; buffer not seen made %u, not an upload heap's %u; draws without a root CBV at 2: %u); moving "
         "(world != prevWorld) %u, distinct moving matrices %zu, distinct id words among them %zu, plausible car bodies "
         "%u, wheels %u; one-instance draws (tyre-like) %u (moving %u); with bones %u (moving %u); ExecuteIndirect "
-        "calls %u (their objects not read)",
+        "calls %u (their objects not read: car parts could be among them)",
         f.stamp, std::min(f.slots.load(), kObjSlots), landed, f.overflow.load(), kObjSlots, f.unseen.load(),
         f.notUpload.load(), f.noRoot2.load(), moving, g.size(), ids.size(), bodies, wheels, one, oneMoving, skinned,
         skinnedMoving, f.indirect.load());
@@ -217,37 +284,85 @@ void analyse_pair() {
 
 }  // namespace
 
+// The upload buffer holding [va, va + need) and the offset there (null: not followed, or not an upload heap's).
+ID3D12Resource* upload_at(D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 need, UINT64& offset, UINT64& left, bool& unseen) {
+    ID3D12Resource* buf = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS lo = 0, hi = 0;
+    AcquireSRWLockShared(&liveBufLock);
+    auto it = liveBufs.upper_bound(va);
+    if (it != liveBufs.begin() && (--it)->second.end >= va + need)
+        buf = static_cast<ID3D12Resource*>(const_cast<void*>(it->second.buffer)), lo = it->first, hi = it->second.end;
+    ReleaseSRWLockShared(&liveBufLock);
+    unseen = !buf;
+    if (!buf) return nullptr;
+    thread_local const void* lastBuf = nullptr;
+    thread_local D3D12_GPU_VIRTUAL_ADDRESS lastLo = 0;
+    thread_local bool lastUpload = false;
+    if (buf != lastBuf ||
+        lo != lastLo) {  // (an upload heap's buffer is always a copy source; another's state isn't known)
+        D3D12_HEAP_PROPERTIES hp{};
+        lastUpload = SUCCEEDED(buf->GetHeapProperties(&hp, nullptr)) && hp.Type == D3D12_HEAP_TYPE_UPLOAD;
+        lastBuf = buf, lastLo = lo;
+    }
+    offset = va - lo, left = hi - va;
+    return lastUpload ? buf : nullptr;
+}
+
+// A one-instance draw (ACE's tyres): what its root parameters hold, CBVs copied, constants as set.
+void obj_tyre(List* l, ListState& s, ObjFrame& f, UINT indices) {
+    const std::shared_ptr<const RootShape> shape = s.gfxRoot ? shape_of(s.gfxRoot) : nullptr;
+    if (!shape || f.tyres.load(std::memory_order_relaxed) >= kObjTyres) return;
+    const uint32_t t = f.tyres.fetch_add(1, std::memory_order_relaxed);
+    if (t >= kObjTyres) return;
+    ObjTyre& y = f.tyre[t];
+    y = ObjTyre{};
+    const std::pair<uint64_t, uint64_t> h = pso_hashes(s.gamePso);
+    y.vs = h.first, y.ps = h.second, y.indices = indices;
+    for (uint32_t i = 0; i < shape->params.size() && i < kObjTyreParams; ++i) {
+        const TableShape& ts = shape->params[i];
+        if (ts.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+            y.kind[i] = 1, y.va[i] = s.gfxTables[i];
+        } else if (ts.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+            y.kind[i] = 2, y.constants[i] = std::min<uint32_t>(ts.constants, 16);
+            if (s.gfxConsts)
+                for (uint32_t k = 0; k < y.constants[i]; ++k) y.value[i][k] = s.gfxConsts[i * 64 + k];
+        } else if (ts.type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+            y.va[i] = s.gfxCbv[i];
+            UINT64 off = 0, left = 0;
+            bool unseen = false;
+            ID3D12Resource* buf = y.va[i] ? upload_at(y.va[i], 16, off, left, unseen) : nullptr;
+            y.kind[i] = buf ? 3 : 5;
+            if (buf) {
+                Own own;
+                l->CopyBufferRegion(f.rb.Get(), kObjTyreAt + (t * kObjTyreParams + i) * kObjTyreBytes, buf, off,
+                                    std::min<UINT64>(left, kObjTyreBytes));
+            }
+        } else {
+            y.kind[i] = 4;
+        }
+    }
+}
+
 void obj_draw(List* l, ListState& s, UINT indices, UINT instances) {
     const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
     if (objArmed.load(std::memory_order_acquire) != stamp) return;  // (the frame end reset it before arming)
     ObjFrame& f = obj.frames[stamp & 1];
     if (f.stamp != stamp || f.closed || !f.rb) return;
+    if (instances == 1) obj_tyre(l, s, f, indices);
     // (the block: root 2's CBV as the list set it; the list state hooks follow root CBVs)
     const D3D12_GPU_VIRTUAL_ADDRESS va = s.gfxCbv[2];
     if (!va) return void(f.noRoot2.fetch_add(1, std::memory_order_relaxed));
-    ID3D12Resource* buf = nullptr;
-    D3D12_GPU_VIRTUAL_ADDRESS lo = 0, hi = 0;
-    AcquireSRWLockShared(&liveBufLock);
-    auto it = liveBufs.upper_bound(va);
-    if (it != liveBufs.begin() && (--it)->second.end >= va + kObjBlockBytes)
-        buf = static_cast<ID3D12Resource*>(const_cast<void*>(it->second.buffer)), lo = it->first, hi = it->second.end;
-    ReleaseSRWLockShared(&liveBufLock);
-    if (!buf) return void(f.unseen.fetch_add(1, std::memory_order_relaxed));
-    thread_local const void* lastBuf = nullptr;
-    thread_local bool lastUpload = false;
-    if (buf != lastBuf) {  // (an upload heap's buffer is always a copy source; any other's state isn't known)
-        D3D12_HEAP_PROPERTIES hp{};
-        lastUpload = SUCCEEDED(buf->GetHeapProperties(&hp, nullptr)) && hp.Type == D3D12_HEAP_TYPE_UPLOAD;
-        lastBuf = buf;
-    }
-    if (!lastUpload) return void(f.notUpload.fetch_add(1, std::memory_order_relaxed));
-    (void)hi;
+    UINT64 off = 0, left = 0;
+    bool unseen = false;
+    ID3D12Resource* buf = upload_at(va, kObjBlockBytes, off, left, unseen);
+    if (unseen) return void(f.unseen.fetch_add(1, std::memory_order_relaxed));
+    if (!buf) return void(f.notUpload.fetch_add(1, std::memory_order_relaxed));
     const uint32_t slot = f.slots.fetch_add(1, std::memory_order_relaxed);
     if (slot >= kObjSlots) return void(f.overflow.fetch_add(1, std::memory_order_relaxed));
     const std::pair<uint64_t, uint64_t> h = pso_hashes(s.gamePso);
     f.meta[slot] = {h.first, h.second, indices, instances};
     Own own;
-    l->CopyBufferRegion(f.rb.Get(), static_cast<UINT64>(slot) * kObjSlotBytes, buf, va - lo, kObjBlockBytes);
+    l->CopyBufferRegion(f.rb.Get(), static_cast<UINT64>(slot) * kObjSlotBytes, buf, off, kObjBlockBytes);
 }
 
 void obj_indirect() {
@@ -261,6 +376,11 @@ void obj_indirect() {
 void set_object_motion_log(bool on) {
     if (impl::objLogOn.exchange(on) == on) return;
     if (!on) impl::objArmed.store(0);
+    if (on) {  // (each switch on: a fresh budget, the first pair at once)
+        std::lock_guard<std::mutex> lock(impl::obj.lock);
+        impl::obj.pairsLogged = 0, impl::obj.lastPair = 0;
+        if (impl::obj.state == 1) impl::obj.state = 0;
+    }
     log_line(on ? "d3d12 multiview: object motion log ON (ace_object_motion_log=1): every 10 s two consecutive frames' "
                   "direct draws' root-2 blocks copied on the GPU and read back late, numbers only"
                 : "d3d12 multiview: object motion log off (ace_object_motion_log=0)");

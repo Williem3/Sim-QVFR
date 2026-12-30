@@ -22,6 +22,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace simqvfr::mv12 {
@@ -65,6 +66,7 @@ struct Mvl {
     const uint8_t* mapped = nullptr;
     Slot slots[kMvlSlots];
     uint32_t next = 0, stampNext = 1, copies = 0, dropped = 0, ringFull = 0;
+    bool currentSaid[2] = {};  // (the current block's check, once an eye)
     ULONGLONG copySecondAt = 0;
     uint32_t copiesThisSecond = 0;
     int secondLines = 0;
@@ -187,6 +189,29 @@ void read_slots(uint64_t now) {
         rows_text(text, rows, slot.rows, slot.inverse, "inverse block");
         rows_text(text, rows, slot.rows, slot.previous, "previous block");
         log_line(text.c_str());
+        // The block right after the inverse (ACE: rows 7-10): the non-inverted view-projection of now when the inverse
+        // x it is the identity (frame generation's volumes need it).
+        const int cur = slot.inverse + 4;
+        if (slot.inverse >= 0 && static_cast<uint32_t>(cur) + 4 <= slot.rows && cur != slot.previous &&
+            !mvl.currentSaid[eye & 1]) {
+            double worst = 0;
+            const float* a = rows + 4 * slot.inverse;
+            const float* m = rows + 4 * cur;
+            double p[4][4] = {};
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    for (int k = 0; k < 4; ++k) p[i][j] += static_cast<double>(a[i * 4 + k]) * m[k * 4 + j];
+            const double s = p[3][3];
+            for (int i = 0; i < 4 && s != 0; ++i)
+                for (int j = 0; j < 4; ++j) worst = std::max(worst, std::fabs(p[i][j] / s - (i == j ? 1.0 : 0.0)));
+            const bool identity = s != 0 && worst < 1e-3;
+            mvl.currentSaid[eye & 1] = true;
+            logf(
+                "d3d12 multiview: msaa vectors log: current block: eye %d: the inverse block (rows %d-%d) x rows %d-%d "
+                "= the identity within %.3g -> rows %d-%d %s",
+                eye, slot.inverse, slot.inverse + 3, cur, cur + 3, worst, cur, cur + 3,
+                identity ? "ARE the non-inverted view-projection of now" : "are NOT the non-inverted view-projection");
+        }
         slot.stamp = 0;
     }
 }

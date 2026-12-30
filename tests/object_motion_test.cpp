@@ -238,7 +238,7 @@ double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n; ++i) {
         g.l->SetGraphicsRootConstantBufferView(2, va + base + static_cast<UINT64>(i) * 256);
-        g.l->DrawIndexedInstanced(3, 2, 0, 0, 0);
+        g.l->DrawIndexedInstanced(3, i == 0 ? 1 : 2, 0, 0, 0);  // (one tyre-like draw: its parameters logged)
     }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     g.l->Close();
