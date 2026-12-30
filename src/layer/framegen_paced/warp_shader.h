@@ -31,7 +31,7 @@ cbuffer Warp : register(b0) {
     float4 fturn0, fturn1, fturn2;  // the eye's frame -> the focus view's (rows)
 #ifdef SQVFR_PACED_D3D12
     float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out); y z: mismatch()'s
-                  // floor and least change (framegen_paced_d3d12_dark)
+                  // floor and least change, w 1: its values encoded (framegen_paced_d3d12_dark)
     float4 react;       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1: by its value)
     float4 beforeArea;  // the frame before's eye kept (Picture Perfect): xy its corner, zw 1 / its size (0: none)
     float4 vecUnit;     // xy the outer view's vectors' texels per its pixel; z 1: the planted defect (the push alone);
@@ -656,9 +656,12 @@ float mismatch(float2 x, float2 f) {
 }
 #ifdef SQVFR_PACED_D3D12
 #undef mismatch
-// The same check with the D3D12 engine's floor under its ratio (thin.y; the D3D11 warp's 0.02 luma) and the least
-// change it counts (thin.z): a lower floor lets a dark shadow that keeps pace with its car, over a road that moves, hold
-// as frame N drew it. (recon: framegen/paced-d3d12-thin)
+// The check in a perceptual scale whatever the eye's view (thin.w 1: the view hands linear light, an _SRGB or float
+// format, encoded by sRGB's curve, which keeps rising above 1 for HDR; 0: its values as they are, a gamma UNORM view or
+// the switch off), with the D3D12 engine's floor under its ratio (thin.y; the D3D11 warp's 0.02) and the least change it
+// counts (thin.z): a dark shadow that keeps pace with its car over a road that moves held as frame N drew it, a dark
+// picture's noise not. (recon: framegen/paced-d3d12-thin)
+float perceptual(float l) { return thin.w > 0 ? (l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055) : l; }
 float mismatch(float2 x, float2 f) {
     if (hist.x <= 0) return 0;
     [branch] if (drift.w > 0) {
@@ -676,10 +679,10 @@ float mismatch(float2 x, float2 f) {
     float b3 = histIn.SampleLevel(linearClamp, uv + float2(0, ht.y), 0);
     float b4 = histIn.SampleLevel(linearClamp, uv - float2(0, ht.y), 0);
     float lo = min(b0, min(min(b1, b2), min(b3, b4))), hi = max(b0, max(max(b1, b2), max(b3, b4)));
-    lo *= lo;
-    hi *= hi;
-    float now = 0.25 * (luma(read(x + float2(-0.5, -0.5))) + luma(read(x + float2(0.5, -0.5))) +
-                        luma(read(x + float2(-0.5, 0.5))) + luma(read(x + float2(0.5, 0.5))));
+    lo = perceptual(lo * lo);
+    hi = perceptual(hi * hi);
+    float now = perceptual(0.25 * (luma(read(x + float2(-0.5, -0.5))) + luma(read(x + float2(0.5, -0.5))) +
+                                   luma(read(x + float2(-0.5, 0.5))) + luma(read(x + float2(0.5, 0.5)))));
     float d = max(0, max(lo - now, now - hi));
     float m = d > thin.z ? d / (max(now, hi) + thin.y) : 0;
     return smoothstep(hist.w, hist.w * 2, m) * smoothstep(0.5, 1.5, lf);

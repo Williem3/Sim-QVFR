@@ -2672,7 +2672,7 @@ set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 # alone).
 set_tests_properties(ac_player_warp_test PROPERTIES TIMEOUT 900)
 # A game's dumps replayed at the eye's full size on WARP (with SQVFR_PACED_DUMP_DIR; skipped at once without).
-set_tests_properties(framegen_paced_d3d12_dump_replay_test PROPERTIES TIMEOUT 1800)
+set_tests_properties(framegen_paced_d3d12_dump_replay_test PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
 add_test(NAME mod_api_shim_test COMMAND mod_api_shim_test)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

@@ -113,10 +113,15 @@ bool prepare_picture(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12
     if (p.dump && sp.dumps.size() < 4 && (sp.dumps.empty() || sp.dumps.back()->frame() != p.dumpAt)) {
         sp.dumps.push_back(std::make_unique<Dump>());
         if (sp.dumps.back()->record(device, list, p, p.dumpAt)) {
-            char t[200];  // (what the replay needs beyond the inputs: the mode, the step's share, the switches)
-            std::snprintf(t, sizeof(t), "mode %s\nfraction %.9g\nthin %d\nsharp %d\n",
+            // (what the replay needs beyond the inputs: the mode, the step's share, the switches, the eye's view)
+            char t[300];
+            const int e = p.eyeUse[0] >= 0 ? 0 : 1;
+            std::snprintf(t, sizeof(t),
+                          "mode %s\nfraction %.9g\nthin %d\nsharp %d\nview %d\nreactive %d\nfrom_before %d\ndark %d\n",
                           settings.interpolate ? "interpolate" : "extrapolate", (double)framegen_paced::warp::kFraction,
-                          warp12::thin_parts(), settings.sharp ? 1 : 0);
+                          warp12::thin_parts(), settings.sharp ? 1 : 0,
+                          p.eyeUse[e] >= 0 ? (int)uses[p.eyeUse[e]].chain->format : 0, settings.reactive ? 1 : 0,
+                          settings.fromBefore ? 1 : 0, settings.dark ? 1 : 0);
             sp.dumps.back()->note(t);
         }
     }

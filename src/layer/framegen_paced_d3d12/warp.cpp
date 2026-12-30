@@ -34,11 +34,25 @@ namespace w11 = framegen_paced::warp;
 
 std::atomic<bool> beforeByPushForTests{false};   // (the tests' planted defect: set_before_by_push_for_tests)
 std::atomic<bool> beforeHeadOffForTests{false};  // (... set_before_head_term_off_for_tests)
-std::atomic<bool> darkOn{true};
+std::atomic<bool> darkOn{false}, darkEncodeOffForTests{false};
 std::atomic<float> darkFloorForTests{-1}, darkLeastForTests{-1};
-// The colour check's floor under its ratio and the least change it counts (luma), off and on (framegen_paced_d3d12_dark):
-// off the D3D11 warp's.
-constexpr float kDarkFloorOff = 0.02f, kDarkLeastOff = 0, kDarkFloorOn = 0.005f, kDarkLeastOn = 0.004f;
+// The colour check's floor under its ratio and the least change it counts, off and on (framegen_paced_d3d12_dark), on a
+// 0-1 perceptual luma scale when on (sRGB's curve: a gamma UNORM view as it is): off the D3D11 warp's.
+constexpr float kDarkFloorOff = 0.02f, kDarkLeastOff = 0, kDarkFloorOn = 0.005f, kDarkLeastOn = 0.012f;
+// A view whose values the shader reads as linear light: sRGB-encoded or floating-point.
+bool linear_view(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+            return true;
+        default:
+            return false;
+    }
+}
 // t0-t14, u0-u1 (warp_shader.h); t15-t17 the D3D12 block's: the reactive masks, the frame before's eye
 constexpr UINT kSrvs = 19, kUavs = 2, kTable = kSrvs + kUavs;  // (t18: the outer view's vectors, raw)
 constexpr UINT kTables = 512;                                  // ~36 frames of two eyes with a focus view each
@@ -378,8 +392,9 @@ bool from_before_on() {
 void set_dark(bool on) {
     if (darkOn.exchange(on) != on)
         logf("framegen paced d3d12: the colour check in the dark %s (framegen_paced_d3d12_dark=%d)",
-             on ? "on: a dark shadow that keeps pace with its car held as frame N drew it (floor 0.005 luma)"
-                : "off: the D3D11 warp's floor (0.02 luma)",
+             on ? "on: on a perceptual scale whatever the eye's format, floor 0.005, a change counted from 0.012 (0-1 "
+                  "luma): a dark shadow that keeps pace with its car held as frame N drew it"
+                : "off: the D3D11 warp's check (floor 0.02 on the view's own values)",
              on ? 1 : 0);
 }
 bool dark_on() {
@@ -388,6 +403,9 @@ bool dark_on() {
 void set_dark_for_tests(float floor, float least) {
     darkFloorForTests.store(floor);
     darkLeastForTests.store(least);
+}
+void set_dark_encode_off_for_tests(bool off) {
+    darkEncodeOffForTests.store(off);
 }
 int thin_parts() {
     const int t = thinPartsForTests.load(std::memory_order_relaxed);
@@ -1140,8 +1158,11 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
         p.to(p.reducedMotion, kShaderRead);
         p.to(p.reducedDepth, kShaderRead);
     }
-    const WarpCb wk = warp_constants(s, count == 2 ? &focus : nullptr, before >= 0, flow, fraction, head, p.sharp,
-                                     (uint32_t)cd.Width, cd.Height);
+    WarpCb wk = warp_constants(s, count == 2 ? &focus : nullptr, before >= 0, flow, fraction, head, p.sharp,
+                               (uint32_t)cd.Width, cd.Height);
+    // (framegen_paced_d3d12_dark: the colour check on a perceptual scale; a linear view's values encoded)
+    wk.thin[3] =
+        dark_on() && linear_view(format) && !darkEncodeOffForTests.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     if (!p.constants(&wk, sizeof(wk), p.warpVa))
         return ++p.counts.noDescriptors, p.fail("the constant ring is full", Failure::Passing);
     Read depthOf[2] = {{views[0]->depth, depthFormat[0]}, count == 2 ? Read{views[1]->depth, depthFormat[1]} : Read{}};

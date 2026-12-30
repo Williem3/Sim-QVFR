@@ -10,8 +10,9 @@
 // around it, on against off (no worse over the eye nor in the box); control: off further off in the box in a pair at
 // least. SQVFR_PACED_DUMP_OUT (a folder)
 // keeps each draw's picture and its outer push map as raw texels; SQVFR_PACED_DUMP_BOX "x0 y0 x1 y1" (eye px) a region
-// measured apart; SQVFR_PACED_DUMP_EYE 0 or 1 (0); SQVFR_PACED_DUMP_DARK "floor,least;..." the colour check's settings
-// swept (printed). (recon: framegen/paced-d3d12-thin)
+// measured apart (without one the dark rung says CHECK, not run); SQVFR_PACED_DUMP_EYE 0 or 1 (0); SQVFR_PACED_DUMP_VIEW
+// srgb or unorm (the dump's "view" line, else sRGB as ACE's chains); SQVFR_PACED_DUMP_DARK "floor,least;..." the colour
+// check's settings swept (printed). Without dumps it returns ctest's skip code. (recon: framegen/paced-d3d12-thin)
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
@@ -47,9 +48,12 @@ namespace {
 namespace fs = std::filesystem;
 w12::Warp replayWarp;
 constexpr const char* kReplayName = "framegen_paced_d3d12_dump";
-constexpr DXGI_FORMAT kColourView = DXGI_FORMAT_R8G8B8A8_UNORM;  // the dump's colour is RGBA8 (typeless in ACE)
-constexpr int kEdge = 8;                                         // eye px left out at each edge
-constexpr float kOff = 16.0f;                                    // luma (0-255) off: a pixel that differs
+// The eye's view as the game's chain has it: the dump's "view" line, else SQVFR_PACED_DUMP_VIEW (srgb, unorm), else sRGB
+// (ACE's eye chains: `swapchain ... format 29`). The dump's bytes are the chain's own, read and drawn through it.
+DXGI_FORMAT viewOverride = DXGI_FORMAT_UNKNOWN;
+constexpr int kSkipped = 77;   // (ctest's SKIP_RETURN_CODE for this test: no dumps given)
+constexpr int kEdge = 8;       // eye px left out at each edge
+constexpr float kOff = 16.0f;  // luma (0-255) off: a pixel that differs
 
 // One eye of a dump, as the warp's inputs.
 struct DumpEye {
@@ -62,7 +66,7 @@ struct Dump {
     fs::path dir;
     bool interpolate = false;
     float fraction = 0.5f;
-    int thin = 2, sharp = 1;
+    int thin = 2, sharp = 1, view = 0;
     std::map<std::string, std::vector<float>> numbers;  // "eye0 tan" -> its numbers
     std::map<std::string, std::vector<std::string>> words;
 };
@@ -88,6 +92,7 @@ bool read_dump(const fs::path& dir, Dump& d) {
         if (w[0] == "fraction" && w.size() > 1) d.fraction = std::strtof(w[1].c_str(), nullptr);
         if (w[0] == "thin" && w.size() > 1) d.thin = std::atoi(w[1].c_str());
         if (w[0] == "sharp" && w.size() > 1) d.sharp = std::atoi(w[1].c_str());
+        if (w[0] == "view" && w.size() > 1) d.view = std::atoi(w[1].c_str());
         if (w[0].rfind("eye", 0) != 0) continue;
         // (a key is the leading words up to the first number: "eye0 outer depthTerms", "eye0 before pose")
         size_t k = 1;
@@ -170,9 +175,11 @@ DumpEye load_eye(const Dump& d, int eye) {
     copy_numbers(d, k + " position", e.pose.p);
     copy_numbers(d, k + " before pose", e.before.q);
     copy_numbers(d, k + " before position", e.before.p);
-    e.view = kColourView;
-    e.colour = load_tex(d.dir / (k + "_colour.bin"), e.w, e.h, kColourView, 4);
-    e.target = tex_of(e.w, e.h, kColourView, std::vector<uint32_t>{});
+    e.view = viewOverride != DXGI_FORMAT_UNKNOWN ? viewOverride
+             : d.view                            ? (DXGI_FORMAT)d.view
+                                                 : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    e.colour = load_tex(d.dir / (k + "_colour.bin"), e.w, e.h, e.view, 4);
+    e.target = tex_of(e.w, e.h, e.view, std::vector<uint32_t>{});
     de.ok = !e.colour.bytes.empty() && load_view(d, eye, "outer", e.outer, de.reactive[0]);
     if (de.ok && e.hasFocus) de.ok = load_view(d, eye, "focus", e.focus, de.reactive[1]);
     return de;
@@ -204,7 +211,7 @@ Drawn draw(const DumpEye& n, const DumpEye* prev, bool keep, float fraction, boo
         beforeColour =
             tex12(prev->e.colour, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
         bs.colour = beforeColour.Get();
-        const uint64_t v = run12([&](ID3D12GraphicsCommandList* l) { replayWarp.prepare(l, 0, bs, kColourView); });
+        const uint64_t v = run12([&](ID3D12GraphicsCommandList* l) { replayWarp.prepare(l, 0, bs, prev->e.view); });
         replayWarp.submitted(f12.Get(), v);
     }
     w12::EyeSource s = eye12_of(n.e);
@@ -226,14 +233,14 @@ Drawn draw(const DumpEye& n, const DumpEye* prev, bool keep, float fraction, boo
     view(n.e.outer, n.reactive[0], s.outer, 0);
     if (n.e.hasFocus) view(n.e.focus, n.reactive[1], s.focus, 3);
     {  // (a frame's prepare before its draws, as the engine: its tone for the colour check)
-        const uint64_t v = run12([&](ID3D12GraphicsCommandList* l) { replayWarp.prepare(l, 0, s, kColourView); });
+        const uint64_t v = run12([&](ID3D12GraphicsCommandList* l) { replayWarp.prepare(l, 0, s, n.e.view); });
         replayWarp.submitted(f12.Get(), v);
     }
     ComPtr<ID3D12Resource> target =
         tex12(n.e.target, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const auto from = std::chrono::steady_clock::now();
-    const uint64_t value = run12(
-        [&](ID3D12GraphicsCommandList* l) { d.ok = replayWarp.draw(l, 0, s, target.Get(), kColourView, fraction); });
+    const uint64_t value =
+        run12([&](ID3D12GraphicsCommandList* l) { d.ok = replayWarp.draw(l, 0, s, target.Get(), n.e.view, fraction); });
     d.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
     replayWarp.submitted(f12.Get(), value);
     d.px = read12(target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 4);
@@ -352,7 +359,10 @@ void replay(const Dump* z, const Dump& a, const Dump& b, int eye, const char* ou
                       text_of(bw).c_str(), text_of(bs).c_str());
         inBox = t;
     }
-    const bool ok = shown.ok && whole1.ok && errors == 0 && eWarp.mean < eStill.mean;
+    // (a scene that stands, its frames apart by under half a luma step: the warp no further off than unmoved)
+    const bool standing = eStill.mean < 0.5;
+    const bool ok = shown.ok && whole1.ok && errors == 0 &&
+                    (standing ? eWarp.mean <= eStill.mean + 0.01 : eWarp.mean < eStill.mean);
     std::snprintf(
         what, sizeof(what),
         "%s gate %s: %s%s a whole step against the game's frame: luma off warp %s, unmoved %s%s; WARP ms %.0f "
@@ -385,6 +395,17 @@ void replay(const Dump* z, const Dump& a, const Dump& b, int eye, const char* ou
         ++darkPairs;
         darkBetter += boxOff.mean > boxOn.mean + 0.02;
     }
+    if (box) {  // (diagnostics: the check as b0241d87 had it, its values as the view hands them, 0.005 and 0.004)
+        w12::set_dark(true);
+        w12::set_dark_for_tests(0.005f, 0.004f);
+        w12::set_dark_encode_off_for_tests(true);
+        const Drawn d = draw(from, prev, pp, half);
+        w12::set_dark_encode_off_for_tests(false);
+        w12::set_dark_for_tests(-1, -1);
+        printf("%s %s: as b0241d87 (not encoded, floor 0.005, least 0.004): in the box %s\n", kReplayName, name.c_str(),
+               text_of(outside_of(d.px, ca, cb, w, h, *box)).c_str());
+        keep(out, name + "_b0241d87.rgba", d.px);
+    }
     for (const auto& [floor, least] : sweep) {  // (diagnostics: the colour check's settings, the shown picture)
         w12::set_dark_for_tests(floor, least);
         const Drawn d = draw(from, prev, pp, half);
@@ -393,7 +414,7 @@ void replay(const Dump* z, const Dump& a, const Dump& b, int eye, const char* ou
                least, text_of(outside_of(d.px, ca, cb, w, h, whole)).c_str(), box ? ", in the box " : "",
                box ? text_of(outside_of(d.px, ca, cb, w, h, *box)).c_str() : "");
     }
-    w12::set_dark(true);
+    w12::set_dark(false);
 }
 
 }  // namespace
@@ -403,7 +424,7 @@ int SIM_QVFR_TEST_MAIN() {
     if (!dir || !*dir) {
         printf("%s: skipped (SQVFR_PACED_DUMP_DIR names no folder of framegen-paced-dump-<frame> folders)\n",
                kReplayName);
-        return test_result();
+        return kSkipped;
     }
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
@@ -429,6 +450,10 @@ int SIM_QVFR_TEST_MAIN() {
     const char* out = std::getenv("SQVFR_PACED_DUMP_OUT");
     const char* boxText = std::getenv("SQVFR_PACED_DUMP_BOX");
     const char* eyeText = std::getenv("SQVFR_PACED_DUMP_EYE");
+    if (const char* v = std::getenv("SQVFR_PACED_DUMP_VIEW"))
+        viewOverride = std::strcmp(v, "unorm") == 0  ? DXGI_FORMAT_R8G8B8A8_UNORM
+                       : std::strcmp(v, "srgb") == 0 ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                                     : DXGI_FORMAT_UNKNOWN;
     Box box;
     const bool hasBox =
         boxText && std::sscanf(boxText, "%d %d %d %d", &box.x0, &box.y0, &box.x1, &box.y1) == 4 && box.x1 > box.x0;
@@ -444,7 +469,10 @@ int SIM_QVFR_TEST_MAIN() {
     for (const auto& entry : fs::directory_iterator(root, ec))
         if (entry.is_directory()) take(entry.path());
     std::sort(dumps.begin(), dumps.end(), [](const Dump& x, const Dump& y) { return x.frame < y.frame; });
-    printf(" %zu dump(s) in %s\n", dumps.size(), dir);
+    printf(" %zu dump(s) in %s, the eye read through %s\n", dumps.size(), dir,
+           viewOverride == DXGI_FORMAT_R8G8B8A8_UNORM ? "a gamma UNORM view (SQVFR_PACED_DUMP_VIEW)"
+           : viewOverride != DXGI_FORMAT_UNKNOWN      ? "an sRGB view (SQVFR_PACED_DUMP_VIEW)"
+                                                      : "the dump's view, else sRGB (ACE's chains)");
     if (const char* sw = std::getenv("SQVFR_PACED_DUMP_DARK")) {
         std::istringstream in(sw);
         for (std::string item; std::getline(in, item, ';');) {
@@ -472,6 +500,10 @@ int SIM_QVFR_TEST_MAIN() {
                       "%s gate dark control: the switch off further off in the box in %d of %d pairs -> %s",
                       kReplayName, darkBetter, darkPairs, darkBetter > 0 ? "FAIL as it must" : "CHECK (no worse off)");
         check(darkBetter > 0, what);
+    } else {  // (without a box the dark rung can't tell on from off: said, not passed)
+        std::snprintf(what, sizeof(what), "%s gate dark control not run: no SQVFR_PACED_DUMP_BOX -> CHECK",
+                      kReplayName);
+        check(false, what);
     }
     return test_result();
 }

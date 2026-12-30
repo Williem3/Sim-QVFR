@@ -97,12 +97,15 @@ void set_reactive(bool on);
 bool reactive_on();
 void set_from_before(bool on);
 bool from_before_on();
-// [experiment] framegen_paced_d3d12_dark (live, 1): the colour check's floor lowered so a dark shadow that keeps pace
-// with its car, over a road that moves, holds as frame N drew it (off: the D3D11 warp's). Any thread.
+// [experiment] framegen_paced_d3d12_dark (live, 0 until a run has shown it): the colour check on a perceptual scale
+// whatever the eye's format, its floor lowered, so a dark shadow that keeps pace with its car over a road that moves
+// holds as frame N drew it (off: the D3D11 warp's check). Any thread.
 void set_dark(bool on);
 bool dark_on();
-// (the tests: the colour check's floor and least change, luma; below 0: the switch's)
+// (the tests: the colour check's floor and least change, 0-1 luma; below 0: the switch's)
 void set_dark_for_tests(float floor, float least);
+// (the tests' planted defect: a linear view's values compared as they are, not encoded)
+void set_dark_encode_off_for_tests(bool off);
 // (the tests' planted defect: the frame before read where the push alone says, the head's turn and move and the
 // eye's drift left in)
 void set_before_by_push_for_tests(bool on);

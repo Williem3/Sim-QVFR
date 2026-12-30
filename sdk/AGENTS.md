@@ -3288,24 +3288,26 @@ Found offline (2026-12-29) in the core's `[experiment] framegen_msaa_vectors`; n
 
 ### The dark under a car smears every other picture: a shadow that keeps pace with the car over a moving road (D3D12 paced)
 
-Found offline (2026-12-29) in AC EVO's own frames (`framegen_paced_dump`, chase view, DLAA); not yet seen in a headset
-with the fix.
+Found offline (2026-12-29) in AC EVO's own frames (`framegen_paced_dump`, chase view, DLAA) replayed on WARP; the fix
+is off by default until a run in the game has shown it.
 
 - **See it:** with `framegen_engine_d3d12=paced`, under a car in the chase view the diffuser's fins look doubled or
-  faded on every generated picture: brighter road shows through the dark band below the car's tail.
+  faded on every generated picture: lit road shows through the dark band below the car's tail.
 - **Log:** none on its own. Dump a few frames (`framegen_paced_dump`) and replay them offline (the core's
   `framegen_paced_d3d12_dump_replay_test` with `SQVFR_PACED_DUMP_DIR`): the generated picture lies outside the two real
   frames around it there.
 - **Cause:** in the core: the road under the car moves and its vectors rightly say so, but its shading (the car's
-  shadow and the dark between the fins) stays with the car. The warp moves the shaded road with the road, so lit road
-  from below the shadow lands in it. The colour check that holds such pixels as frame N drew them counted changes
-  against a floor of 0.02 luma, which outweighs the whole change at these dark levels (a shadow of about 0.012 against
-  road of 0.03), so it held them only about a third of the way.
-- **Fix:** in the core: `[experiment] framegen_paced_d3d12_dark` (live, on by default; the D3D12 paced engine's only)
-  lowers that floor to 0.005 and counts a change from 0.004 luma (about one 8-bit step) up. On AC EVO's dumps the
-  generated picture's distance outside the two real frames under the car halves (0.29 to 0.15 luma), and the whole
-  picture's is unchanged. `framegen paced d3d12: the colour check in the dark on: ...` / `off: ...` says when it changes.
-  Nothing for your mod to do.
+  shadow, the dark between the fins) stays with the car, so the warp moves lit road into the shadow. The colour check
+  meant for such pixels compares luma as the eye's view hands it. AC EVO's eye views are sRGB, so it sees linear light:
+  the shadow (0.012 on a 0-1 gamma scale, 0.001 linear) and the road beside it (0.03, 0.002 linear) differ by far less
+  than its floor of 0.02, and it holds nothing there.
+- **Fix:** in the core: `[experiment] framegen_paced_d3d12_dark` (live, 0 by default; the D3D12 paced engine's only)
+  compares on a perceptual scale whatever the view (an sRGB or float view's values encoded with sRGB's curve, a gamma
+  UNORM view's as they are), with a floor of 0.005 and changes under 0.012 not counted (all on a 0-1 luma scale).
+  Measured on AC EVO's dumps through their sRGB view, how far the generated picture lies outside the two real frames
+  under the car, 0-1 luma: 0.0107 to 0.0006, 0.0111 to 0.0007, 0.0125 to 0.0010 (three frames). The engine's start
+  names the switch: `framegen paced d3d12: the D3D12 warp's switches: ... framegen_paced_d3d12_dark=0`. Nothing for
+  your mod to do.
 - **Field:** none.
 
 ## 12. When working on this as an agent
