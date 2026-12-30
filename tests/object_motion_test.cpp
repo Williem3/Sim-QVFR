@@ -1405,36 +1405,53 @@ void dump_label() {
              std::to_string(own) + "; a picture of copies labelled " + std::to_string(copies) + " (the counter)");
     control("dump_label", counter + 1 != 498, "the label before (the counter + 1): " + std::to_string(counter + 1));
 }
-// A raised part keeps its whole box: one car of a body at the floor and a rear wing 0.8 m up as its own group (the
-// per-part level): the body's floor cut, the wing's box whole. Control: the rule before (every volume cut).
+// One road height per object: a car of a body at the floor (-5 cm), a side skirt starting 4 cm above it, a rear
+// wing 0.8 m up and a plank wholly under the height, each its own group (the per-part level). The body and the skirt
+// raised to the same height (lowest + kObjFloorCut, the margin added back later), the wing whole, the plank dropped.
+// Controls: the rule before (every volume cut by its own floor) cuts the wing; the 3 cm threshold rule leaves the
+// skirt's floor under the road height.
 void raised_part() {
     std::unordered_map<uint64_t, mv::ObjMesh> meshes;
     std::vector<uint64_t> slots;
-    for (int part = 0; part < 2; ++part) {
+    const float los[4][3] = {
+        {-1, -0.05f, -2.3f}, {-1.1f, -0.01f, -1.5f}, {-0.8f, -0.05f, -0.2f}, {-0.5f, -0.05f, 1.0f}};
+    const float his[4][3] = {{1, 1.2f, 2.3f}, {-1.0f, 0.3f, 1.5f}, {0.8f, 0.05f, 0.2f}, {0.5f, 0.0f, 1.5f}};
+    const float ys[4] = {0, 0, 0.85f, 0};
+    for (int part = 0; part < 4; ++part) {
         mv::ObjMesh m;
         m.bounds = true, m.lastMoved = m.lastSeen = 100;
-        if (part == 0)
-            m.lo[0] = -1, m.hi[0] = 1, m.lo[1] = -0.05f, m.hi[1] = 1.2f, m.lo[2] = -2.3f, m.hi[2] = 2.3f;
-        else
-            m.lo[0] = -0.8f, m.hi[0] = 0.8f, m.lo[1] = -0.05f, m.hi[1] = 0.05f, m.lo[2] = -0.2f, m.hi[2] = 0.2f;
-        m.place[2] = 10, m.place[1] = part ? 0.85f : 0;
+        for (int k = 0; k < 3; ++k) m.lo[k] = los[part][k], m.hi[k] = his[part][k];
+        m.place[2] = 10, m.place[1] = ys[part];
         m.world.m[0][0] = m.world.m[1][1] = m.world.m[2][2] = m.world.m[3][3] = 1;
-        m.world.m[3][1] = m.place[1], m.world.m[3][2] = 10;
-        m.group = 77 + part, m.object = 1;
-        meshes[500 + part] = m, slots.push_back(500 + part);
+        m.world.m[3][1] = ys[part], m.world.m[3][2] = 10;
+        m.group = 77 + static_cast<uint64_t>(part), m.object = 1;
+        meshes[500 + static_cast<uint64_t>(part)] = m, slots.push_back(500 + static_cast<uint64_t>(part));
     }
     const float cam[3] = {}, fwd[3] = {0, 0, 1};
     const mv::ObjPlan plan = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
-    float bodyLo = 0, wingLo = 0;
-    for (const mv::ObjPlanVolume& v : plan.v) (v.slot == 0 ? bodyLo : wingLo) = v.lo[1];
-    gate("raised_part", plan.v.size() == 2 && bodyLo > -0.05f + mv::kObjFloorCut && wingLo == -0.05f &&
-                            plan.raisedKept == 1 && plan.floorCut == 1,
-         "body floor " + std::to_string(bodyLo) + " (cut), wing floor " + std::to_string(wingLo) +
-             " (whole: -0.05 wanted); raised parts kept whole " + std::to_string(plan.raisedKept));
-    float lo[3] = {-0.8f, -0.05f, -0.2f}, hi[3] = {0.8f, 0.05f, 0.2f};
-    mv::obj_floor_cut(meshes[501].world, lo, hi);
-    control("raised_part", lo[1] != -0.05f,
-            "the rule before (every volume cut): the wing's floor " + std::to_string(lo[1]));
+    float lo[4] = {9, 9, 9, 9};
+    for (const mv::ObjPlanVolume& v : plan.v) lo[v.slot] = v.lo[1];
+    const float height = -0.05f + mv::kObjFloorCut;  // (the object's road height, world y)
+    const float want = height + mv::kObjVolumeMargin;  // (the box's floor before the margin is added back)
+    const bool ok = plan.v.size() == 3 && std::fabs(lo[0] - want) < 1e-5f && std::fabs(lo[1] - want) < 1e-5f &&
+                    lo[2] == -0.05f && lo[3] == 9 && plan.belowDropped == 1 && plan.raisedKept == 1;
+    char t[300];
+    std::snprintf(t, sizeof(t),
+                  "the road height %.3f m: body floor %.3f, skirt (4 cm up) %.3f (both %.3f wanted, the margin added "
+                  "back later), wing %.3f (whole), plank under the height %s",
+                  height, lo[0], lo[1], want, lo[2], lo[3] == 9 ? "dropped" : "KEPT");
+    gate("raised_part", ok, t);
+    float wl[3] = {-0.8f, -0.05f, -0.2f}, wh[3] = {0.8f, 0.05f, 0.2f};
+    mv::obj_floor_cut(meshes[502].world, wl, wh);
+    control("raised_part", wl[1] != -0.05f,
+            "the rule before (every volume cut): the wing's floor " + std::to_string(wl[1]));
+    // (the threshold rule: a volume cut only when its floor lies within 3 cm of the lowest; the skirt 4 cm up kept
+    // whole, so its floor stays under the road height with road in its box)
+    const float skirtFloor = -0.01f, lowest = -0.05f;
+    const bool thresholdCuts = skirtFloor <= lowest + 0.03f;
+    control("raised_part", !thresholdCuts && skirtFloor < height,
+            "the 3 cm threshold rule: the skirt " + std::string(thresholdCuts ? "cut" : "kept whole") +
+                ", its floor " + std::to_string(skirtFloor) + " under the road height " + std::to_string(height));
 }
 void current_block_rounding() {
     std::string line;

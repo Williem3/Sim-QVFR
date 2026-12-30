@@ -816,14 +816,37 @@ struct ObjPlanVolume {
     bool spins = false;
     uint32_t object = 0;  // (its object in the plan: the floor cut is decided against that object's lowest floor)
 };
-// The floor cut reaches only volumes whose floor (in the world, along up) lies this near the object's own lowest: a
-// part above it (a wing, a mirror, a driver, a raised wheel) keeps its whole box and moves with the car.
-inline constexpr float kObjFloorNear = 0.03f;  // metres
 // A box's lowest point along the world's up (y) through its world (row vectors).
 inline float obj_world_floor(const ObjMatrix& world, const float (&lo)[3], const float (&hi)[3]) {
     float y = world.m[3][1];
     for (int k = 0; k < 3; ++k) y += std::min(lo[k] * world.m[k][1], hi[k] * world.m[k][1]);
     return y;
+}
+// A volume's floor raised to one height per object: `target` (the object's lowest floor + kObjFloorCut, the world's y)
+// along its local axis most along up (the same choice as obj_floor_cut), so its world floor becomes max(its own,
+// target); `extra` the margin added back later (as obj_floor_cut's). Returns -1 no axis near up (left as it is), 0
+// above the height (untouched), 1 raised, 2 wholly below the height (to be dropped: a slab there reaches the road).
+inline int obj_floor_raise(const ObjMatrix& world, float (&lo)[3], float (&hi)[3], float target, float extra = 0) {
+    int k = -1;
+    float best = 0;
+    for (int a = 0; a < 3; ++a) {
+        const float n =
+            std::sqrt(world.m[a][0] * world.m[a][0] + world.m[a][1] * world.m[a][1] + world.m[a][2] * world.m[a][2]);
+        const float up = n > 1e-6f ? world.m[a][1] / n : 0;
+        if (std::fabs(up) > std::fabs(best)) best = up, k = a;
+    }
+    if (k < 0 || std::fabs(best) < 0.7f) return -1;
+    const float floor = obj_world_floor(world, lo, hi);
+    if (!(floor < target)) return 0;
+    float top = world.m[3][1];  // (its highest point along up)
+    for (int a = 0; a < 3; ++a) top += std::max(lo[a] * world.m[a][1], hi[a] * world.m[a][1]);
+    if (!(top > target)) return 2;
+    const float local = (target - floor) / std::fabs(world.m[k][1]) + kObjVolumeMargin + extra;
+    if (world.m[k][1] > 0)
+        lo[k] = std::min(lo[k] + local, hi[k]);
+    else
+        hi[k] = std::max(hi[k] - local, lo[k]);
+    return 1;
 }
 struct ObjPlan {
     std::vector<ObjPlanVolume> v;
@@ -831,7 +854,8 @@ struct ObjPlan {
     uint32_t leftOut = 0, leftOutDraws = 0;
     uint32_t repeats = 0, inCockpit = 0, levelChanges = 0;  // (other passes' repeats, nearer than the cockpit)
     uint32_t sameBox = 0, floorCut = 0;  // (draws of one matrix and one box after the first; volumes with a floor cut)
-    uint32_t raisedKept = 0;             // (volumes above their object's lowest floor: kept whole)
+    uint32_t raisedKept = 0;             // (volumes above their object's road height: kept whole)
+    uint32_t belowDropped = 0;           // (volumes wholly below it: dropped, the road's motion there)
 };
 // What a plan keeps of an object for the next frames (its level held a while: no flipping between levels).
 struct ObjLevelMemo {
@@ -984,15 +1008,22 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
         floorOf[i] = obj_world_floor(meshOf(v.slot).world, v.lo, v.hi);
         lowest[v.object] = std::min(lowest[v.object], floorOf[i]);
     }
+    // (one height per object: every non-spinning volume's floor raised to its object's lowest + kObjFloorCut)
+    std::vector<ObjPlanVolume> kept;
+    kept.reserve(p.v.size());
     for (size_t i = 0; i < p.v.size(); ++i) {
         ObjPlanVolume& v = p.v[i];
-        if (v.spins) continue;
-        if (!(floorOf[i] <= lowest[v.object] + kObjFloorNear)) {
-            ++p.raisedKept;
+        const int r =
+            v.spins ? 0
+                    : obj_floor_raise(meshOf(v.slot).world, v.lo, v.hi, lowest[v.object] + kObjFloorCut, floorExtra);
+        if (r == 2) {
+            ++p.belowDropped;
             continue;
         }
-        if (obj_floor_cut(meshOf(v.slot).world, v.lo, v.hi, kObjFloorCut + floorExtra) >= 0) ++p.floorCut;
+        p.floorCut += r == 1 ? 1 : 0, p.raisedKept += r == 0 && !v.spins ? 1 : 0;
+        kept.push_back(v);
     }
+    p.v.swap(kept);
     return p;
 }
 
