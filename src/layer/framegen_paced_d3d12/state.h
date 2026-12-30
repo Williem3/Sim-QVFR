@@ -31,6 +31,7 @@
 #pragma warning(pop)
 #include "layer/framegen_paced/early_wait.h"
 #include "layer/framegen_paced/pace.h"
+#include "layer/framegen_paced_d3d12/automatic_need.h"
 #include "layer/framegen_paced_d3d12/queue.h"
 #include "layer/framegen_paced_d3d12/refresh_watch.h"
 #include "layer/framegen_paced_d3d12/rules.h"
@@ -305,8 +306,9 @@ using SessionPtr = std::shared_ptr<Session>;
 
 // Automatic's inputs over the log's second (feed_automatic): the game's CPU and GPU need it was fed.
 struct Need {
-    unsigned frames = 0, unknown = 0;
+    unsigned frames = 0, unknown = 0, split = 0;  // split: of them on split threads
     int64_t cpuSum = 0, cpuMax = 0, gpuSum = 0, gpuMax = 0;
+    int64_t waitWorkMax = 0, renderMax = 0;  // split: each thread's own work, the longest
     void add(int64_t cpu, int64_t gpu, bool gpuUnknown) {
         ++frames;
         unknown += gpuUnknown;
@@ -338,6 +340,11 @@ struct State {
     int belowPercent = 0, headroomPercent = 0;
     int64_t lastEndNs = 0, heldNs = 0;
     Need need;
+    // The game's frame calls for Automatic's need by thread (automatic_need.h): the waiting thread's last return, its
+    // own work between its last two waits; the rendering thread's xrBeginFrame call and our holds since.
+    DWORD needWaitThread = 0, needBeginThread = 0;
+    int64_t waitReturnNs = 0, waitWorkNs = -1, beginCallNs = 0, renderHeldNs = 0;
+    bool splitLogged = false;
     bool gpuUnknownLogged = false, gpuSourceLogged = false;
     bool unconfirmedLogged = false;  // a whole multiple of the period without the runtime's word, said (once a session)
     // show(): the reason last logged, when, and the changes since (a reason that comes and goes: a line a second).
@@ -382,6 +389,9 @@ SessionPtr own(XrSession session);
 SessionPtr own();
 // The log's window, once a second (engine.cpp). Under g.m.
 void log_window(bool always = false);
+// A hold of ours in xrWaitSwapchainImage, for Automatic's need (engine.cpp). Under g.m.
+void image_held(int64_t ns);
+int image_hold_for_tests();
 // The card's memory now, MB (a test's made-up one if set: set_memory_for_tests). False: the driver doesn't say.
 bool card_memory(ID3D12Device* device, double& usedMb, double& budgetMb);
 

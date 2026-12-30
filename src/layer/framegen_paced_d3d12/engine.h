@@ -132,6 +132,8 @@ struct Faults {
     bool wholeRestarts = false;     // a lasting whole multiple of the period restarts without the runtime's word
     bool gpuIgnored = false;        // Automatic fed 1 ms of GPU whatever the game's GPU time
     bool beginHoldUncounted = false;   // the hold for a free stand-in counted as the game's CPU need
+    bool imageHoldUncounted = false;   // ... the one in xrWaitSwapchainImage
+    bool summedHolds = false;          // the need as the interval less every hold, whichever thread it fell on
     bool destroyAfterTimeout = false;  // a swapchain destroyed below after our queue's wait ran out (still copying)
 };
 void set_faults(const Faults& f);
@@ -202,6 +204,7 @@ void set_memory_for_tests(double budgetMb, double usedMb);
 inline constexpr double kGpuFromLoad = -1, kGpuUnknown = -2;
 void set_game_gpu_for_tests(double ms);
 void set_begin_hold_for_tests(int ms);  // xrBeginFrame holds so long each frame, as for a stand-in that frees late
+void set_image_hold_for_tests(int ms);  // xrWaitSwapchainImage holds so long, as for a stand-in a frame still uses
 uint64_t refresh_restarts_for_tests();  // lasting refresh changes the engine started a fresh pace for
 // The reason now, as a frame of the game would set it (the same one again: its held line, once its second is over).
 void reason_for_tests(Block b);

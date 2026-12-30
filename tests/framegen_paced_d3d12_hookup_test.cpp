@@ -46,6 +46,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <string>
 #include <thread>
@@ -343,6 +344,8 @@ struct Run {
         holdQueueMs = 0;         // our queue held so long from this frame (a GPU busy past every wait's limit)
     bool harnessResets = false;  // the fake runtime's planted defect: its allocator reset after a timed-out wait
     bool noReadBack = false;     // the fake runtime reads nothing back (the presenter never held by it)
+    bool splitWait = false;      // xrWaitFrame on a thread of its own (as AC EVO's game thread), the rest on this one
+    int switchWaitAt = 0;        // ... from this wait on another waiting thread (the game's waiting thread changes)
     fg::Faults faults;
 };
 struct Seen {
@@ -370,9 +373,83 @@ struct Seen {
 };
 bool removalExpected = false;  // (the harness control's run: its device removed, the program ends there)
 
+// A game that waits for its frames on a thread of its own (AC EVO's game thread) and begins, draws and ends them on
+// another: the wait for frame N+1 once frame N is begun. `switchAt`: from that wait on another waiting thread.
+class SplitWait {
+  public:
+    void start(XrSession session, int switchAt) {
+        session_ = session;
+        threads_.emplace_back([this, switchAt] { run(switchAt ? switchAt : INT32_MAX); });
+    }
+    bool take(XrFrameState& st) {
+        std::unique_lock lock(m_);
+        cv_.wait(lock, [&] { return quit_ || !ready_.empty(); });
+        if (ready_.empty()) return false;
+        st = ready_.front();
+        ready_.pop_front();
+        return true;
+    }
+    void begun() {
+        std::lock_guard lock(m_);
+        ++begun_;
+        cv_.notify_all();
+    }
+    void stop() {
+        {
+            std::lock_guard lock(m_);
+            quit_ = true;
+            cv_.notify_all();
+        }
+        for (;;) {  // (a waiting thread may have added its successor: each taken under the lock, then joined)
+            std::thread t;
+            {
+                std::lock_guard lock(m_);
+                if (threads_.empty()) return;
+                t = std::move(threads_.front());
+                threads_.pop_front();
+            }
+            t.join();
+        }
+    }
+
+  private:
+    void run(int stopAt) {
+        for (;;) {
+            {
+                std::unique_lock lock(m_);
+                cv_.wait(lock, [&] { return quit_ || asked_ <= begun_; });
+                if (quit_) return;
+                if (asked_ == stopAt) {  // the next waits on a new thread
+                    threads_.emplace_back([this] { run(INT32_MAX); });
+                    return;
+                }
+                ++asked_;
+            }
+            XrFrameState st{XR_TYPE_FRAME_STATE};
+            const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
+            std::lock_guard lock(m_);
+            if (XR_FAILED(r)) {
+                quit_ = true;
+            } else {
+                ready_.push_back(st);
+            }
+            cv_.notify_all();
+        }
+    }
+    XrSession session_ = XR_NULL_HANDLE;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<XrFrameState> ready_;
+    std::deque<std::thread> threads_;  // (under m_)
+    int asked_ = 0, begun_ = 0;
+    bool quit_ = false;
+};
+
 class Game {
   public:
     explicit Game(const Run& r) : run_(r) {}
+    SplitWait* split = nullptr;
+    XrSession session() const { return session_; }
 
     bool start() {
         XrGraphicsBindingD3D12KHR b{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
@@ -409,8 +486,9 @@ class Game {
     // One frame: wait, begin, draw the bar, release, the composition's record, end.
     bool frame(int k, Seen& seen, int workMs = 0) {
         XrFrameState st{XR_TYPE_FRAME_STATE};
-        if (XR_FAILED(runtime.WaitFrame(session_, nullptr, &st))) return false;
+        if (split ? !split->take(st) : XR_FAILED(runtime.WaitFrame(session_, nullptr, &st))) return false;
         if (XR_FAILED(runtime.BeginFrame(session_, nullptr))) return false;
+        if (split) split->begun();
         if (workMs) hold_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(workMs));  // its CPU
         if (XR_FAILED(runtime.AcquireSwapchainImage(chain_, nullptr, &index_))) return false;
         const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
@@ -619,6 +697,11 @@ Seen play(const Run& r) {
             if (log.find("framegen", at) < end) std::printf("  log: %s\n", log.substr(at, end - at).c_str());
         return seen;
     }
+    SplitWait waiter;
+    if (r.splitWait) {
+        waiter.start(player.session(), r.switchWaitAt);
+        player.split = &waiter;
+    }
     for (int k = 0; k < r.frames; ++k) {
         int workMs = 0;
         if (r.each && !r.each(k, workMs)) break;
@@ -731,6 +814,10 @@ Seen play(const Run& r) {
         fg::our_queue_for_tests(done, sent);
         std::printf("  our queue before the end: done %llu, sent %llu\n", (unsigned long long)done,
                     (unsigned long long)sent);
+    }
+    if (r.splitWait) {
+        player.split = nullptr;
+        waiter.stop();
     }
     seen.broken = fg::picture_broken_for_tests();
     seen.blockAtEnd = fg::block_now();
@@ -1296,6 +1383,22 @@ void automatic() {
     control("automatic_begin_hold", !uncountedFull,
             "the hold counted as the game's CPU: to the full rate " + n(uncountedFull) + " (" +
                 n(count_of(bhc.log, "automatic: to the full rate")) + " lines)");
+    // The hold in xrWaitSwapchainImage alone (25 ms each frame, one thread): ours too.
+    fg::set_image_hold_for_tests(25);
+    const Seen ih = automatic_run(2.0, 260);
+    const bool imageFull = track.toFullNs != 0;
+    const Seen ihc = automatic_run(2.0, 170, [] {
+        fg::Faults f;
+        f.imageHoldUncounted = true;
+        return f;
+    }());
+    const bool imageUncountedFull = track.toFullNs != 0;
+    fg::set_image_hold_for_tests(0);
+    gate("automatic_image_hold", !ih.errors && imageFull,
+         "25 ms held in xrWaitSwapchainImage each frame: to the full rate " + n(imageFull));
+    control("automatic_image_hold", !imageUncountedFull,
+            "that hold counted as the game's CPU: to the full rate " + n(imageUncountedFull) + " (" +
+                n(count_of(ihc.log, "automatic: to the full rate")) + " lines)");
     // A GPU time not known is never 0: 2x stays, said once.
     const Seen u = automatic_run(fg::kGpuUnknown, 170);
     const int said = count_of(u.log, "the game's GPU time not known");
@@ -1309,6 +1412,66 @@ void automatic() {
     control("automatic_gpu_unknown", track.toFullNs != 0,
             "not known fed as 0: to the full rate " + n(track.toFullNs != 0) + " (" +
                 n(count_of(z.log, "automatic: to the full rate")) + " lines)");
+}
+
+// The automatic per-second line's CPU need: its averages (ms) over the log, -1 none.
+double logged_cpu_need(const std::string& log, int& lines) {
+    lines = 0;
+    double sum = 0;
+    const std::string key = "frames: CPU ";
+    for (size_t at = 0; (at = log.find(key, at)) != std::string::npos; at += key.size()) {
+        sum += std::strtod(log.c_str() + at + key.size(), nullptr);
+        ++lines;
+    }
+    return lines ? sum / lines : -1;
+}
+
+// Split threads (the game waits on one thread, renders on another, as AC EVO): our holds on the two overlap in time, so
+// the need is each thread's own work apart, the larger counting (layer/framegen_paced_d3d12/automatic_need.h).
+// - render-bound (25 ms of the rendering thread's own work a frame, a refresh 20 ms): 2x stays, no change, the logged
+//   need about 25 ms; control: every hold off the interval, whichever thread (the rule before), goes to the full rate.
+// - light (2 ms), with the waiting thread changed in mid-run: the full rate reached and kept (at most one change).
+Seen split_run(int workMs, int frames, int switchAt, const fg::Faults& faults = {}) {
+    Run r;
+    r.frames = frames;
+    r.automatic = true;
+    r.gpuMs = 2.0;
+    r.splitWait = true;
+    r.switchWaitAt = switchAt;
+    r.faults = faults;
+    r.each = [workMs](int, int& work) {
+        work = workMs;
+        return true;
+    };
+    return play(r);
+}
+void automatic_split() {
+    const Seen heavy = split_run(25, 200, 0);
+    int lines = 0;
+    const double need = logged_cpu_need(heavy.log, lines);
+    const int heavyUp = count_of(heavy.log, "automatic: to the full rate"),
+              heavyDown = count_of(heavy.log, "automatic: to 2x");
+    gate("automatic_split_heavy",
+         !heavy.errors && !heavyUp && !heavyDown && need > 21 && need < 33 &&
+             count_of(heavy.log, "automatic: split threads (the game waits on") == 1,
+         "25 ms on the rendering thread a frame, waits on another: changes " + n(heavyUp + heavyDown) +
+             ", the logged CPU need " + std::to_string(need).substr(0, 5) + " ms over " + n(lines) + " lines");
+    const Seen summed = split_run(25, 200, 0, [] {
+        fg::Faults f;
+        f.summedHolds = true;
+        return f;
+    }());
+    int sl = 0;
+    const double summedNeed = logged_cpu_need(summed.log, sl);
+    control("automatic_split_heavy", count_of(summed.log, "automatic: to the full rate") > 0,
+            "every hold off the interval, whichever thread: to the full rate " +
+                n(count_of(summed.log, "automatic: to the full rate")) + " times, the need " +
+                std::to_string(summedNeed).substr(0, 5) + " ms");
+    const Seen light = split_run(2, 330, 150);
+    const int up = count_of(light.log, "automatic: to the full rate"), down = count_of(light.log, "automatic: to 2x");
+    gate("automatic_split_light", !light.errors && up == 1 && down == 0,
+         "2 ms a frame, the waiting thread changed at its 150th wait: to the full rate " + n(up) + ", back to 2x " +
+             n(down));
 }
 
 // The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.
@@ -1513,7 +1676,8 @@ int SIM_QVFR_TEST_MAIN() {
     // This work's scenes first (SQVFR_HOOKUP_ONLY picks among them as among the others).
     within("bars_rule", 10, bars_rule);
     within("own_rate", 120, own_rate);
-    within("automatic", 240, automatic);
+    within("automatic", 300, automatic);
+    within("automatic_split", 240, automatic_split);
     within("overlay", 90, overlay);
     within("switch_live", 90, switch_live);
     within("held_two_frames", 90, held_two_frames);

@@ -17,6 +17,7 @@
 #include "games/identity_adapter.h"
 #include "layer/framegen_paced/automatic.h"
 #include "layer/framegen_paced/pace.h"
+#include "layer/framegen_paced_d3d12/automatic_need.h"
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/memory.h"
@@ -432,6 +433,36 @@ void refresh_restart() {
             "reported 2x, a whole multiple restarts without the runtime's word: " + text(t2w));
 }
 
+// ---- Automatic's CPU need by the game's threads (automatic_need.h)
+
+void cpu_need_rule() {
+    constexpr int64_t ms = 1'000'000;
+    fg::FrameCalls one;  // one thread: 40 ms a frame, 15 held to the pace, 10 for a stand-in: 15 its own
+    one.intervalNs = 40 * ms;
+    one.heldNs = 25 * ms;
+    fg::FrameCalls heavy;  // split: the rendering thread's 25 ms of work; the waiting thread held 38 ms meanwhile
+    heavy.intervalNs = 40 * ms;
+    heavy.split = true;
+    heavy.heldNs = 38 * ms + 3 * ms;  // (summed over both threads: overlapping)
+    heavy.waitWorkNs = 2 * ms;
+    heavy.renderNs = 28 * ms;
+    heavy.renderHeldNs = 3 * ms;
+    fg::FrameCalls changed =
+        heavy;  // the waiting thread just changed: its work not known, the rendering thread's counts
+    changed.waitWorkNs = -1;
+    fg::FrameCalls none = changed;  // neither known: the whole interval
+    none.renderNs = -1;
+    const int64_t a = fg::cpu_need(one), b = fg::cpu_need(heavy), c = fg::cpu_need(changed), d = fg::cpu_need(none);
+    gate("cpu_need_rule", a == 15 * ms && b == 25 * ms && c == 25 * ms && d == 40 * ms,
+         "one thread " + std::to_string(a / ms) + " ms; split, render-bound " + std::to_string(b / ms) +
+             " ms; the waiting thread just changed " + std::to_string(c / ms) + " ms; neither known " +
+             std::to_string(d / ms) + " ms (the interval)");
+    const int64_t summed = std::max<int64_t>(0, heavy.intervalNs - heavy.heldNs);
+    control("cpu_need_rule", summed < 16 * ms,
+            "every hold off the interval, whichever thread: the render-bound game's need " +
+                std::to_string(summed / ms) + " ms (under a 50 Hz refresh's limit)");
+}
+
 // ---- the reason's line: a reason that comes and goes says so at most once a second
 
 void reason_lines() {
@@ -635,6 +666,7 @@ int SIM_QVFR_TEST_MAIN() {
     refresh_restart();
     picture_default();
     reason_lines();
+    cpu_need_rule();
     selection();
     memory_estimate();
     memory_rules();

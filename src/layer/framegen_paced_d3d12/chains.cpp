@@ -307,6 +307,7 @@ bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result) {
         while (in_frame()) {
             if (clock_ns() >= until && limited) {
                 result = XR_TIMEOUT_EXPIRED;
+                image_held(clock_ns() - from);  // (ours too, timed out or not)
                 g.stats.imageWait.add(clock_ns() - from);
                 return true;
             }
@@ -335,8 +336,9 @@ bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result) {
         if (logs++ < 5) logf("framegen paced d3d12: a stand-in's copy out of it took over %lu ms", kReadWaitMs);
         s->ours.wait(read, kReadWaitLimitMs - kReadWaitMs);
     }
+    if (const int ms = image_hold_for_tests()) Sleep((DWORD)ms);  // (the tests: a stand-in that frees only so late)
     lock.lock();
-    g.heldNs += clock_ns() - from;  // (ours: off Automatic's CPU need, as the D3D11 engine's image wait)
+    image_held(clock_ns() - from);  // (ours: off Automatic's CPU need, as the D3D11 engine's image wait)
     g.stats.imageWait.add(clock_ns() - from);
     return true;
 }
