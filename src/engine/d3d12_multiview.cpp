@@ -7123,7 +7123,7 @@ struct CullSetup {
 };
 struct CullSample {
     ComPtr<ID3D12Resource> readback;  // the game's commands, then ours (kCullSampleBytes each)
-    uint64_t frame = 0, bytes = 0;
+    uint64_t sequence = 0, frame = 0, bytes = 0;
     uint32_t stride = 0, setup = 0;
     int at = -1;
     bool pending = false, identity = false;
@@ -7190,6 +7190,7 @@ struct FocusCull {
     std::string lastWhy;  // the last skip's reason (the per-second line)
     CullSample sample[kCullSamples];
     uint32_t sampleNext = 0;
+    uint64_t queuedSequence = 0, lastSequence = 0;  // Under lock, same lifetime as the ring and last comparison.
     uint64_t lastSampleTick = 0;
     cull::Compare last;
     std::vector<uint32_t> lastGame, lastOurs;
@@ -8530,6 +8531,7 @@ void cull_sample(List* l, ListState& s, const CullPipe& p, const CullSetup& set,
     }
     const uint64_t bytes = std::min<uint64_t>(set.bufs[at].bytes, kCullSampleBytes);
     slot->pending = true;
+    slot->sequence = ++fc.queuedSequence;
     slot->frame = frames.load();
     slot->bytes = bytes;
     slot->stride = p.fin.stride;
@@ -8581,18 +8583,22 @@ void cull_read(bool all) {
             }
         }
         const cull::Compare cmp = cull::compare(bytes, bytes + kCullSampleBytes, c.bytes, c.stride, c.at);
-        fc.lastGame.clear();
-        fc.lastOurs.clear();
-        for (uint64_t o = 0; c.stride && o + c.stride <= c.bytes; o += c.stride) {
-            uint32_t g = 0, m = 0;
-            std::memcpy(&g, bytes + o + c.at, 4);
-            std::memcpy(&m, bytes + kCullSampleBytes + o + c.at, 4);
-            fc.lastGame.push_back(g);
-            fc.lastOurs.push_back(m);
+        // Slot order can wrap within a frame. Count every proof but publish only the newest mapped pair.
+        if (c.sequence > fc.lastSequence) {
+            fc.lastSequence = c.sequence;
+            fc.last = cmp;
+            fc.lastGame.clear();
+            fc.lastOurs.clear();
+            for (uint64_t o = 0; c.stride && o + c.stride <= c.bytes; o += c.stride) {
+                uint32_t g = 0, m = 0;
+                std::memcpy(&g, bytes + o + c.at, 4);
+                std::memcpy(&m, bytes + kCullSampleBytes + o + c.at, 4);
+                fc.lastGame.push_back(g);
+                fc.lastOurs.push_back(m);
+            }
         }
         const D3D12_RANGE none{0, 0};
         c.readback->Unmap(0, &none);
-        fc.last = cmp;
         const uint64_t k = fc.samples.fetch_add(1);
         const uint32_t proof = focusCullProofMode.load();
         if (!proof) continue;
