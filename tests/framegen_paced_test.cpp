@@ -27,6 +27,7 @@
 #include "layer/framegen_paced/engine.h"
 #include "layer/framegen_paced/hooks.h"
 #include "layer/framegen_paced/pace.h"
+#include "layer/framegen_paced/refresh_watch.h"
 #include "log.h"
 #include "test_util.h"
 
@@ -36,6 +37,16 @@ namespace {
 
 void check(bool ok, const std::string& what) {
     check(ok, what.c_str());
+}
+
+void gate(const char* rung, bool ok, const std::string& values) {
+    std::printf("framegen_paced gate %s: %s -> %s\n", rung, values.c_str(), ok ? "PASS" : "CHECK");
+    check(ok, rung);
+}
+void control(const char* rung, bool failed, const std::string& values) {
+    std::printf("framegen_paced gate %s control: %s -> %s\n", rung, values.c_str(),
+                failed ? "FAIL as it must" : "PASSED (CHECK: the check can't fail)");
+    check(failed, (std::string(rung) + " control").c_str());
 }
 
 constexpr int64_t kPeriod = 13'888'889;  // 72 Hz
@@ -491,6 +502,299 @@ void the_switch() {
     DeleteFileW(ini.c_str());
 }
 
+// ---- a change of the headset's refresh while running (refresh_watch.h)
+
+constexpr int64_t period_of(int hz) {
+    return 1'000'000'000 / hz;
+}
+
+// pace.h fed refreshes at `fromHz`, then at `toHz`: its period after the change and the slots it counts a refresh;
+// Automatic's refresh after it (its return need times its shares).
+struct Measured {
+    int64_t pace = 0, automatic = 0;
+    double slotsPerRefresh = 0;
+};
+Measured measure(int fromHz, int toHz, bool freshAtChange) {
+    Pace pace;
+    Automatic automatic;
+    int64_t time = 1'000'000'000, now = 0;
+    for (int i = 0; i < 200; ++i) {
+        time += period_of(fromHz);
+        now += period_of(fromHz);
+        pace.tick(time, period_of(fromHz));
+        automatic.frame(now, period_of(fromHz), 2 * period_of(fromHz), 1'000'000, 1'000'000);
+    }
+    if (freshAtChange) {
+        pace = Pace{};
+        automatic = Automatic{};
+    }
+    const int64_t from = pace.now().index;
+    for (int i = 0; i < 200; ++i) {
+        time += period_of(toHz);
+        now += period_of(toHz);
+        pace.tick(time, period_of(toHz));
+        automatic.frame(now, period_of(toHz), 2 * period_of(toHz), 1'000'000, 1'000'000);
+    }
+    Measured m;
+    m.pace = pace.period();
+    m.automatic = (int64_t)((double)automatic.return_need_ns() * automatic.belowShare * (1 + automatic.headroomShare));
+    m.slotsPerRefresh = (double)(pace.now().index - from) / 200.0;
+    return m;
+}
+
+bool off_by(int64_t is, int64_t should) {
+    return std::llabs(is - should) > should / 50;
+}
+
+void refresh_change() {
+    const int pairs[][2] = {{120, 90}, {120, 80}, {120, 72}, {120, 60}, {90, 80},  {90, 72},  {90, 60},
+                            {80, 72},  {144, 90}, {144, 72}, {72, 90},  {60, 120}, {90, 120}, {80, 120}};
+    std::string text, broken;
+    bool upwardBroken = false, automaticDiffers = false, anyBroken = false;
+    for (const auto& pr : pairs) {
+        const Measured m = measure(pr[0], pr[1], false);
+        const bool paceOff = off_by(m.pace, period_of(pr[1])), autoOff = off_by(m.automatic, period_of(pr[1]));
+        text += std::to_string(pr[0]) + "->" + std::to_string(pr[1]) + " Hz: pace " + std::to_string(m.pace / 1000) +
+                " us (" + (paceOff ? "BROKEN" : "right") + ", " + std::to_string(m.slotsPerRefresh).substr(0, 4) +
+                " slots a refresh), automatic " + (autoOff ? "BROKEN" : "right") + "; ";
+        if (paceOff) broken += std::to_string(pr[0]) + "->" + std::to_string(pr[1]) + " ";
+        anyBroken |= paceOff;
+        upwardBroken |= paceOff && pr[1] > pr[0];
+        automaticDiffers |= paceOff != autoOff;
+    }
+    std::printf("framegen_paced refresh_change measured: %s\n", text.c_str());
+    // An observation that the fault is real (for the changes named), and only downward, the same in both rules.
+    gate("refresh_change_real", anyBroken && !upwardBroken && !automaticDiffers,
+         "2x broken after: " + (broken.empty() ? std::string("none") : broken) + "; upward broken " +
+             std::to_string(upwardBroken) + ", Automatic unlike the pace " + std::to_string(automaticDiffers));
+    const Measured fresh = measure(120, 80, true);
+    control(
+        "refresh_change_real", !off_by(fresh.pace, period_of(80)),
+        "a fresh pace at the change: 120->80 Hz period " + std::to_string(fresh.pace / 1000) + " us, measures right");
+}
+
+// The presenter's watch and a fresh pace (refresh_watch.h, as presenter.cpp uses them) over made-up refreshes of ours:
+// each with the display's true period, how many of its refreshes the display time steps by (2: we are shown every
+// other one) and the period the runtime reports; the game starts a frame every other slot. `rateHz`: what the runtime
+// says its display runs at (0: XR_FB_display_refresh_rate not there).
+struct Refresh {
+    int64_t period = 0;
+    int steps = 1;
+    int64_t reported = 0;
+};
+enum class Rule { PaceAlone, Watch, Naive, AtOnce, WholeRestarts, RateIgnored };
+struct Watched {
+    int restarts = 0, firstRestart = -1, outOfOrder = 0, unconfirmed = 0, longestHold = 0;
+    int64_t period = 0;
+    double lowest = 1e9;  // the game's frames a true refresh, its lowest one-second window (from `from`)
+    double last = 0;      // ... the last full window
+};
+Watched watch_run(int refreshes, const std::function<Refresh(int)>& at, const std::function<double(int)>& rateHz,
+                  Rule rule, int from = 0) {
+    Pace pace;
+    RefreshWatch w;
+    Watched out;
+    int64_t time = 5'000'000'000, lastTime = 0, lastDue = 0, windowFrom = time;
+    int sinceStart = 0, windowFrames = 0;
+    for (int i = 0; i < refreshes; ++i) {
+        const Refresh r = at(i);
+        time += r.period * r.steps;
+        pace.tick(time, r.reported);
+        int64_t to = 0;
+        const int64_t step = lastTime ? time - lastTime : 0;
+        lastTime = time;
+        bool lasting = false;
+        if (rule == Rule::AtOnce) {
+            lasting = std::llabs(r.reported - pace.period()) > pace.period() / 30;
+            to = r.reported;
+        } else if (rule != Rule::PaceAlone) {
+            lasting = w.refresh(r.reported, step, pace.period(), to);
+        }
+        if (lasting) {
+            const double hz = rule == Rule::RateIgnored ? 0 : rateHz(i);
+            const bool restart =
+                rule != Rule::Watch && rule != Rule::RateIgnored
+                    ? true
+                    : judge_refresh(to, w.steady() ? w.steady() : pace.period(), hz) == RefreshChange::Restart;
+            if (restart) {
+                ++out.restarts;
+                if (out.firstRestart < 0) out.firstRestart = i;
+                if (rule == Rule::Naive) {
+                    pace = Pace{};
+                    pace.tick(time, to);
+                } else {
+                    lastDue += restart_pace(pace, time, to, lastDue, 2);
+                }
+            } else {
+                ++out.unconfirmed;
+            }
+        }
+        ++sinceStart;
+        if (pace.ready(2)) {
+            const Pace::Frame f = pace.start(2);
+            out.outOfOrder += f.due <= lastDue;
+            lastDue = f.due;
+            if (i >= from) out.longestHold = std::max(out.longestHold, sinceStart);
+            sinceStart = 0;
+            ++windowFrames;
+        }
+        if (time - windowFrom >= 1'000'000'000) {  // a second of display time: frames against its true refreshes
+            const double share = (double)windowFrames * (double)r.period / (double)(time - windowFrom);
+            if (i >= from) out.lowest = std::min(out.lowest, share);
+            out.last = share;
+            windowFrom = time;
+            windowFrames = 0;
+        }
+    }
+    out.period = pace.period();
+    return out;
+}
+
+std::string text(const Watched& w) {
+    return "fresh paces " + std::to_string(w.restarts) + " (first at refresh " + std::to_string(w.firstRestart) +
+           "), kept for want of the runtime's word " + std::to_string(w.unconfirmed) + ", period " +
+           std::to_string(w.period / 1000) + " us, the game's lowest second " + std::to_string(w.lowest).substr(0, 4) +
+           " of the refresh, its last " + std::to_string(w.last).substr(0, 4) + ", out of order " +
+           std::to_string(w.outOfOrder) + ", longest wait " + std::to_string(w.longestHold) + " refreshes";
+}
+
+void refresh_restart() {
+    const int64_t p120 = period_of(120), p80 = period_of(80), p60 = period_of(60);
+    const auto none = [](int) { return 0.0; };
+    const auto change = [](int64_t a, int64_t b) {
+        return [=](int i) { return i < 300 ? Refresh{a, 1, a} : Refresh{b, 1, b}; };
+    };
+    // 120 to 80 Hz (not a whole multiple): a fresh pace once the period lasted, without the runtime's word.
+    const Watched down = watch_run(900, change(p120, p80), none, Rule::Watch, 600);
+    const double lastingRefreshes = (double)RefreshWatch::kLastingNs / (double)p80;
+    gate("refresh_restart",
+         down.restarts == 1 && !off_by(down.period, p80) && down.lowest > 0.45 && down.lowest < 0.55 &&
+             !down.outOfOrder && down.longestHold <= 4 && down.firstRestart - 300 <= (int)lastingRefreshes + 3,
+         "120->80 Hz: " + text(down));
+    const Watched alone = watch_run(900, change(p120, p80), none, Rule::PaceAlone, 600);
+    control("refresh_restart", alone.lowest > 0.9, "pace.h alone: " + text(alone));
+    const Watched naive = watch_run(900, change(p120, p80), none, Rule::Naive, 600);
+    control("refresh_restart", naive.outOfOrder > 0, "a fresh pace that doesn't carry the slots on: " + text(naive));
+    // Not set off by one late refresh, nor a second of a reported double period; upward: pace.h's own rule.
+    const auto lateOnce = [=](int i) { return Refresh{p120, i == 400 ? 2 : 1, p120}; };
+    const auto doubledSecond = [=](int i) {
+        return i >= 400 && i < 460 ? Refresh{p120, 2, 2 * p120} : Refresh{p120, 1, p120};
+    };
+    const Watched late = watch_run(900, lateOnce, none, Rule::Watch);
+    const Watched second = watch_run(900, doubledSecond, none, Rule::Watch);
+    const Watched up = watch_run(900, change(p80, p120), none, Rule::Watch);
+    gate("refresh_restart_steady",
+         !late.restarts && !second.restarts && !second.unconfirmed && !up.restarts && !late.outOfOrder &&
+             !off_by(up.period, p120),
+         "one late refresh: " + text(late) + "; 1 s at a reported double period: " + text(second) +
+             "; 80->120 Hz: " + text(up));
+    const Watched eager = watch_run(900, doubledSecond, none, Rule::AtOnce);
+    control("refresh_restart_steady", eager.restarts > 0, "any differing period at once: " + text(eager));
+
+    // Shown every other refresh for 10 s (the display time stepping two refreshes, the period reported twice): a whole
+    // multiple, no word from the runtime: the pace kept, the game never under half the refresh; back after it.
+    const auto halved = [=](int i) {
+        return i >= 300 && i < 900 ? Refresh{p120, 2, 2 * p120} : Refresh{p120, 1, p120};
+    };
+    const auto at120 = [](int) { return 120.0; };
+    // Even at a non-whole ratio, a successful display query outweighs the apparent frame cadence.
+    const auto to80 = change(p120, p80);
+    const Watched conflict = watch_run(900, to80, at120, Rule::Watch);
+    const Watched agrees = watch_run(900, to80, [](int) { return 80.0; }, Rule::Watch, 600);
+    const Watched retry = watch_run(1100, to80, [](int i) { return i < 550 ? 120.0 : 80.0; }, Rule::Watch, 800);
+    gate("refresh_rate_conflict",
+         !conflict.restarts && conflict.unconfirmed >= 2 && agrees.restarts == 1 && !off_by(agrees.period, p80) &&
+             !agrees.outOfOrder && retry.unconfirmed >= 1 && retry.firstRestart >= 550 && retry.restarts == 1 &&
+             !off_by(retry.period, p80) && !retry.outOfOrder && retry.lowest > 0.45 && retry.lowest < 0.55,
+         "12.5 ms, display at 120 Hz: " + text(conflict) + "; at 80 Hz: " + text(agrees) +
+             "; catches up: " + text(retry));
+    const Watched ignore120 = watch_run(900, to80, at120, Rule::RateIgnored);
+    control("refresh_rate_conflict", ignore120.restarts == 1,
+            "the conflicting display rate ignored: " + text(ignore120));
+    const Watched h = watch_run(1500, halved, at120, Rule::Watch, 100);
+    gate("refresh_halved",
+         !h.restarts && h.unconfirmed > 0 && h.lowest >= 0.45 && h.last > 0.45 && !off_by(h.period, p120) &&
+             !h.outOfOrder,
+         "10 s shown every other refresh, the runtime saying 120 Hz: " + text(h));
+    const Watched hw = watch_run(1500, halved, at120, Rule::WholeRestarts, 100);
+    control("refresh_halved", hw.restarts > 0 && hw.lowest < 0.35,
+            "a whole multiple restarts without the runtime's word: " + text(hw));
+    // Late and back again, over and over (3 s every other refresh, 1 s every one).
+    const auto cycles = [=](int i) {
+        const int k = i % 300;  // after 300 at 120 Hz: 180 refreshes of 16.7 ms (3 s), 120 of 8.3 ms (1 s)
+        return i >= 300 && k < 180 ? Refresh{p120, 2, 2 * p120} : Refresh{p120, 1, p120};
+    };
+    const Watched c = watch_run(1800, cycles, at120, Rule::Watch, 100);
+    gate("refresh_halved_cycles", !c.restarts && c.lowest >= 0.45 && !c.outOfOrder,
+         "five cycles of 3 s every other refresh, 1 s every one: " + text(c));
+    const Watched cw = watch_run(1800, cycles, at120, Rule::WholeRestarts, 100);
+    control("refresh_halved_cycles", cw.restarts > 1 && cw.lowest < 0.35,
+            "a whole multiple restarts without the runtime's word: " + text(cw));
+    // 120 to 60 Hz for real: with the runtime's word (60 Hz) a fresh pace; without it the pace kept (the game at the
+    // new refresh, each frame once: the price of not guessing).
+    const auto to60 = change(p120, p60);
+    const auto says60 = [](int i) { return i < 300 ? 120.0 : 60.0; };
+    const Watched yes = watch_run(900, to60, says60, Rule::Watch, 600);
+    const Watched no = watch_run(900, to60, none, Rule::Watch, 600);
+    gate("refresh_halved_confirmed",
+         yes.restarts == 1 && !off_by(yes.period, p60) && yes.lowest > 0.45 && yes.lowest < 0.55 && !yes.outOfOrder &&
+             !no.restarts && no.unconfirmed > 0,
+         "120->60 Hz, the runtime saying 60: " + text(yes) + "; no word from it: " + text(no));
+    const Watched ignored = watch_run(900, to60, says60, Rule::RateIgnored, 600);
+    control("refresh_halved_confirmed", !ignored.restarts, "the runtime's word ignored: " + text(ignored));
+    // Shown two refreshes of three (steps of one and two refreshes): never a lasting period, at 1.5x or 2x reported.
+    const auto twoThirds = [=](int64_t reported) {
+        return [=](int i) {
+            return i >= 300 && i < 1200 ? Refresh{p120, i % 2 ? 2 : 1, reported} : Refresh{p120, 1, p120};
+        };
+    };
+    const Watched t15 = watch_run(1500, twoThirds(p120 * 3 / 2), at120, Rule::Watch);
+    const Watched t2 = watch_run(1500, twoThirds(2 * p120), at120, Rule::Watch);
+    gate("refresh_two_thirds", !t15.restarts && !t2.restarts && !off_by(t15.period, p120) && !off_by(t2.period, p120),
+         "two refreshes of three, reported 1.5x: " + text(t15) + "; reported 2x: " + text(t2));
+    // (a reported 1.5x is pace.h's own period at once: integer rounding takes 12.5 ms as it is, nothing to watch)
+    const Watched t2w = watch_run(1500, twoThirds(2 * p120), at120, Rule::WholeRestarts);
+    control("refresh_two_thirds", t2w.restarts > 0,
+            "reported 2x, a whole multiple restarts without the runtime's word: " + text(t2w));
+}
+
+// What must not change: steady refreshes (72, 90, 120 Hz), a runtime that shows a late game every other refresh for
+// good (its period reported twice, its display stepping two refreshes, the runtime saying the full rate), and bursts
+// of slow frames (a second of reported double periods, then a second at the refresh, again and again).
+void refresh_unchanged() {
+    const auto none = [](int) { return 0.0; };
+    std::string text_;
+    bool ok = true;
+    for (const int hz : {72, 90, 120}) {
+        const int64_t p = period_of(hz);
+        const Watched w = watch_run(2000, [=](int) { return Refresh{p, 1, p}; }, none, Rule::Watch, 200);
+        const Watched alone = watch_run(2000, [=](int) { return Refresh{p, 1, p}; }, none, Rule::PaceAlone, 200);
+        ok &= !w.restarts && !w.unconfirmed && w.period == alone.period && w.lowest == alone.lowest &&
+              w.longestHold == alone.longestHold && !w.outOfOrder;
+        text_ += std::to_string(hz) + " Hz: " + text(w) + "; ";
+    }
+    const int64_t p90 = period_of(90);
+    const auto at90 = [](int) { return 90.0; };
+    const auto halfRate = [=](int i) { return i >= 200 ? Refresh{p90, 2, 2 * p90} : Refresh{p90, 1, p90}; };
+    const Watched h = watch_run(2000, halfRate, at90, Rule::Watch, 100);
+    const Watched hAlone = watch_run(2000, halfRate, at90, Rule::PaceAlone, 100);
+    const Watched hNone = watch_run(2000, halfRate, none, Rule::Watch, 100);
+    ok &= !h.restarts && !hNone.restarts && h.period == hAlone.period && h.lowest == hAlone.lowest && !h.outOfOrder;
+    const auto bursts = [=](int i) {
+        const int k = i % 180;  // a second (90 refreshes) of slow frames reported at twice the period, a second not
+        return i >= 200 && k < 90 ? Refresh{p90, 2, 2 * p90} : Refresh{p90, 1, p90};
+    };
+    const Watched b = watch_run(3000, bursts, none, Rule::Watch, 100);
+    const Watched bAlone = watch_run(3000, bursts, none, Rule::PaceAlone, 100);
+    ok &= !b.restarts && !b.unconfirmed && b.period == bAlone.period && b.lowest == bAlone.lowest && !b.outOfOrder;
+    gate("refresh_unchanged", ok,
+         text_ + "90 Hz shown at half the rate for good, the runtime saying 90: " + text(h) +
+             " (the pace alone: lowest second " + std::to_string(hAlone.lowest).substr(0, 4) +
+             "), no word from it: " + text(hNone) + "; bursts of slow frames, 1 s on, 1 s off: " + text(b));
+    const Watched bEager = watch_run(3000, bursts, none, Rule::AtOnce, 100);
+    control("refresh_unchanged", bEager.restarts > 0, "any differing period at once, in the bursts: " + text(bEager));
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -498,5 +802,8 @@ int SIM_QVFR_TEST_MAIN() {
     the_switch();
     pacing();
     automatic();
+    refresh_change();
+    refresh_restart();
+    refresh_unchanged();
     return test_result();
 }

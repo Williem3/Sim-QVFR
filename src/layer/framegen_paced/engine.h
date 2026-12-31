@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include "xr.h"
 
@@ -47,6 +48,8 @@ struct Api {
     PFN_xrDestroySwapchain destroySwapchain = nullptr;
     PFN_xrDestroySpace destroySpace = nullptr;
     PFN_xrLocateViews locateViews = nullptr;  // without it a generated frame keeps the eye's place of the game's
+    // XR_FB_display_refresh_rate, only where the game enabled it: the display's rate, a change of refresh confirmed.
+    PFN_xrGetDisplayRefreshRateFB displayRate = nullptr;
 
     bool complete() const {
         return wait && begin && end && images && acquire && waitImage && release && createSession && createSwapchain &&
@@ -120,5 +123,14 @@ void totals(uint64_t& game, uint64_t& shown);
 void timings(double& generatedGpuMs, double& refreshMs);
 // The textures of the generated picture now, in bytes (the stand-in images not counted).
 uint64_t picture_bytes();
+// The instance's xrGetDisplayRefreshRateFB, where the game enabled XR_FB_display_refresh_rate (null: not); before the
+// session.
+void set_display_rate(PFN_xrGetDisplayRefreshRateFB get);
+// For the tests: lasting refresh changes a fresh pace was started for; the watch left out (the engine before it).
+uint64_t refresh_restarts_for_tests();
+void refresh_watch_off_for_tests(bool off);
+// For the tests: called in the game's xrEndFrame between taking its frame's slots and handing it to the presenter.
+void set_end_frame_hold_for_tests(std::function<void()> hold);
+void set_end_frame_shift_off_for_tests(bool off);  // (the control: that frame keeps the old pace's slots)
 
 }  // namespace simqvfr::layer::framegen_paced

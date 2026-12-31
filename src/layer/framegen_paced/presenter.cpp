@@ -277,11 +277,16 @@ void count(const Drawn& d, XrResult r, bool render, uint32_t layers) {
 
 // One refresh: the frame begun for `state`, up to its xrEndFrame.
 void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begunNs) {
-    int64_t slot, period;
+    int64_t slot, period, lasting = 0;
     bool render;
     {
         std::lock_guard lock(g.m);
         const Pace::Slot& now = s.pace.tick(state.predictedDisplayTime, state.predictedDisplayPeriod);
+        // A lasting change of the headset's refresh (refresh_watch.h): pace.h would keep the shorter period before it.
+        const int64_t step = s.lastDisplayTime > 0 ? state.predictedDisplayTime - s.lastDisplayTime : 0;
+        s.lastDisplayTime = state.predictedDisplayTime;
+        if (!s.watch.refresh(state.predictedDisplayPeriod, step, s.pace.period(), lasting) || refresh_watch_off())
+            lasting = 0;
         slot = now.index;
         period = s.pace.period();
         render = s.shouldRender = state.shouldRender == XR_TRUE;
@@ -292,6 +297,21 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
             g.stats.lost += (uint64_t)(now.spanned - 1);
         }
         s.changed.notify_all();  // the game may start its next frame
+    }
+    // A whole multiple of the period only with the runtime's word for it, asked with no lock held.
+    if (lasting) {
+        PFN_xrGetDisplayRefreshRateFB rate = nullptr;  // (as set now: the presenter's copy of the calls is older)
+        {
+            std::lock_guard lock(g.m);
+            rate = g.api.displayRate;
+        }
+        float hz = 0;
+        if (rate && XR_FAILED(rate(s.h, &hz))) hz = 0;
+        std::lock_guard lock(g.m);
+        if (int64_t shift = 0; refresh_changed(s, state.predictedDisplayTime, lasting, hz, shift)) {
+            slot = s.pace.now().index;
+            period = s.pace.period();
+        }
     }
     const bool taken = pick(s, slot, begunNs + (int64_t)(kPickShare * (double)period));
     FramePtr f;
