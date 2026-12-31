@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include <intrin.h>
 #include <windows.h>
@@ -25,9 +26,8 @@ struct Worker {
     std::atomic<uint32_t> render{0};
     double busiestSum[3] = {}, renderSum[3] = {}, processSum[3] = {};  // cpu_load_window's, per window
     int samples[3] = {}, renderSamples[3] = {};
-    std::map<uint32_t, double> threadSum;  // cpu_load_threads': each thread's share summed over its samples
+    CpuThreadWindow totals;
     std::map<uint32_t, double> latestShares;  // the latest sample's
-    int threadSamples = 0;
     // Left running at exit (no xrDestroySession), the thread would end the process in std::terminate. At a
     // process exit it has ended, so the join returns at once.
     ~Worker() {
@@ -182,9 +182,9 @@ void run() {
         tsc = now;
         lock.lock();
         for (const auto& [id, percent] : shares)
-            worker.threadSum[id] += percent;
+            worker.totals.sums[id] += percent;
         worker.latestShares = shares;
-        ++worker.threadSamples;
+        ++worker.totals.samples;
         worker.latest = load;
         if (load.valid)
             for (int w = 0; w < 3; ++w) {
@@ -255,6 +255,12 @@ bool cpu_load_start() {
         return true;
     worker.stop = false;
     worker.latest = CpuLoad{};
+    worker.totals = {};
+    worker.latestShares.clear();
+    for (int w = 0; w < 3; ++w) {
+        worker.busiestSum[w] = worker.renderSum[w] = worker.processSum[w] = 0;
+        worker.samples[w] = worker.renderSamples[w] = 0;
+    }
     worker.running = true;
     worker.thread = std::thread(run);
     logf("cpu load: sampling the game's threads every %d ms (the busiest leaves out the physics thread (ACE's, LMU's), the eye tracker's client and Virtual Desktop's pacing: they spin)",
@@ -284,20 +290,12 @@ CpuLoad cpu_load_latest() {
     return worker.latest;
 }
 
-std::vector<ThreadLoad> cpu_load_threads(size_t count) {
-    std::map<uint32_t, double> sums;
-    int samples = 0;
-    {
-        std::lock_guard guard(worker.mutex);
-        sums.swap(worker.threadSum);
-        samples = worker.threadSamples;
-        worker.threadSamples = 0;
-    }
+std::vector<ThreadLoad> cpu_load_threads(const CpuThreadWindow& totals, size_t count) {
     std::vector<ThreadLoad> threads;
-    if (!samples)
+    if (!totals.samples)
         return threads;
-    for (const auto& [id, sum] : sums)
-        threads.push_back({id, sum / samples, {}});
+    for (const auto& [id, sum] : totals.sums)
+        threads.push_back({id, sum / totals.samples, {}});
     std::sort(threads.begin(), threads.end(), [](const ThreadLoad& a, const ThreadLoad& b) { return a.percent > b.percent; });
     if (threads.size() > count)
         threads.resize(count);
@@ -321,9 +319,13 @@ std::vector<ThreadLoad> cpu_load_latest_threads(size_t count) {
     return threads;
 }
 
-CpuLoad cpu_load_window(int& samples, int window) {
+CpuLoad cpu_load_window(int& samples, int window, CpuThreadWindow* totals) {
     std::lock_guard guard(worker.mutex);
     const int w = window == 0 || window == 2 ? window : 1;
+    if (w == 1) {
+        auto saved = worker.totals.take();
+        if (totals) *totals = std::move(saved);
+    }
     CpuLoad load = worker.latest;
     samples = worker.samples[w];
     load.valid = samples > 0;

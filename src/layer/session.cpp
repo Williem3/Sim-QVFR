@@ -38,6 +38,7 @@
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
+#include "layer/report_queue.h"
 #include "layer/turbo.h"
 
 namespace simqvfr::layer {
@@ -409,8 +410,10 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     game->session_running(false);  // no views until it begins
     XrResult r = next.CreateSession(instance, info, session);
     logf("xrCreateSession result=%d bindingType=%d", r, binding ? binding->type : 0);
-    if (XR_SUCCEEDED(r))
+    if (XR_SUCCEEDED(r)) {
+        report_session_start();
         profile_events_session_created(*session);  // before the game can poll an event for it
+    }
     if (XR_SUCCEEDED(r))
         size_sweep_session_start();  // ([experiment] size_sweep: starts again in each session)
     if (XR_SUCCEEDED(r))
@@ -532,7 +535,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     turboWait.stop();  // no runtime wait of the session's left on the worker
     framegen_session_destroyed();  // its own swapchains, before the session's
     mirror_session_destroyed();    // its thread, window and shared slots, before the game's device can go
-    gpu_watch_stop();              // the GPU watch's clock thread
+    gpu_watch_stop();              // drain report and clock workers before probe shutdown and the final ini sync
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
     // inside the runtime at a game exit, with the teardown below under way).
     gaze_thread_stop();
@@ -712,6 +715,7 @@ bool turbo_armed(const XrFrameWaitInfo* info, const XrFrameState* state) {
 // The frame's wait as the overlay, the optimizer and the pacing line count it: the steady period, and how long the
 // game was held (in xrWaitFrame, or with turbo in xrBeginFrame).
 void frame_waited(XrDuration predictedPeriod, double waitMs) {
+    std::lock_guard guard(reportWaitMutex);
     const XrDuration period = pacing_waited(predictedPeriod);
     osd_waited(period);  // the overlay's and the optimizer's budget: the steady period, not a half-rate spell
     if ((experiment.views4 || experiment.measure) && pacing.wait.size() < 4 * kCpuReportFrames) {

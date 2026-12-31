@@ -46,12 +46,26 @@ void cpu_load_stop();
 // The thread that calls xrEndFrame (marked as the render thread in the load).
 void cpu_load_render_thread(uint32_t thread);
 CpuLoad cpu_load_latest();
+// Swap out the log's per-thread counters under the same lock as its aggregate sample.
+struct CpuThreadWindow {
+    std::map<uint32_t, double> sums;
+    int samples = 0;
+
+    CpuThreadWindow take() {
+        CpuThreadWindow saved;
+        saved.sums.swap(sums);
+        saved.samples = samples;
+        samples = 0;
+        return saved;
+    }
+};
+
 // The average of every sample since the last call (the log's window: the busiest thread's share and the
 // render thread's averaged; the name and id the last sample's), and resets.
-CpuLoad cpu_load_window(int& samples, int window = 1);  // 0 the overlay's, 1 the log's, 2 the QVFR optimizer's
-// Every thread's average load since the last call, busiest first (at most `count`), and resets. A thread
-// counts from the samples it was seen in, over the whole window (a thread that ran only part of it shows less).
-std::vector<ThreadLoad> cpu_load_threads(size_t count);
+// 0 the overlay's, 1 the log's (optionally return per-thread totals), 2 the QVFR optimizer's.
+CpuLoad cpu_load_window(int& samples, int window = 1, CpuThreadWindow* totals = nullptr);
+// Rank a completed window and look up names on the reporting thread.
+std::vector<ThreadLoad> cpu_load_threads(const CpuThreadWindow& totals, size_t count);
 // The threads' loads in the latest sample (half a second), busiest first (at most `count`); nothing is reset.
 std::vector<ThreadLoad> cpu_load_latest_threads(size_t count);
 // Per-thread shares from two snapshots, as cpu_load_from (offline tests).

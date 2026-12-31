@@ -5,11 +5,15 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <windows.h>
 
+#include "layer/report_queue.h"
+#include "probe/cpu_load.h"
 #include "quad/osd.h"
 #include "quad/scene_window.h"
 #include "quad/session_stint.h"
@@ -58,6 +62,64 @@ void save_card(const wchar_t* path, const std::vector<uint32_t>& pixels, int wid
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    {  // A blocked reporter must not drain counters belonging to the next window.
+        std::promise<void> entered, resume;
+        auto release = resume.get_future();
+        std::vector<std::vector<ThreadLoad>> delivered;
+        layer::ReportQueue<CpuThreadWindow, 2> queue([&](CpuThreadWindow window) {
+            if (delivered.empty()) {
+                entered.set_value();
+                release.wait();
+            }
+            delivered.push_back(cpu_load_threads(window, 1));
+        });
+        CpuThreadWindow counters{{{1, 100}, {2, 20}}, 2};
+        const bool started = queue.submit(counters.take());
+        check(started, "reports: accept first CPU snapshot");
+        if (started) {
+            entered.get_future().wait();
+            check(counters.sums.empty() && !counters.samples, "reports: capture resets the CPU counters immediately");
+            counters.sums[2] += 30;
+            ++counters.samples;
+            check(queue.submit(counters.take()), "reports: queue independent second CPU sample");
+            counters.sums[1] += 90;
+            ++counters.samples;
+        }
+        resume.set_value();
+        queue.stop();
+        check(delivered.size() == 2 && delivered[0].size() == 1 && delivered[1].size() == 1 &&
+                  delivered[0][0].id == 1 && delivered[0][0].percent == 50 && delivered[1][0].id == 2 &&
+                  delivered[1][0].percent == 30 && counters.samples == 1 && counters.sums.at(1) == 90,
+              "reports: two CPU windows keep their own totals and denominator despite delayed processing");
+    }
+    {  // Hold the consumer while the queue fills. Nothing relies on the machine's speed.
+        std::promise<void> entered, resume;
+        auto release = resume.get_future();
+        std::vector<int> delivered;
+        layer::ReportQueue<std::unique_ptr<int>, 2> queue([&](std::unique_ptr<int> report) {
+            if (*report == 1) {
+                entered.set_value();
+                release.wait();
+            }
+            delivered.push_back(*report);
+        });
+        const bool started = queue.submit(std::make_unique<int>(1));
+        check(started, "reports: first window accepted");
+        if (started) {
+            entered.get_future().wait();
+            check(queue.submit(std::make_unique<int>(2)) && queue.submit(std::make_unique<int>(3)),
+                  "reports: preserve both windows behind a delayed consumer");
+            auto overflow = std::make_unique<int>(4);
+            check(!queue.submit(std::move(overflow)) && overflow && *overflow == 4,
+                  "reports: a full queue refuses the newest snapshot without overwriting a window");
+        }
+        queue.close();  // with both pending windows still in the queue
+        resume.set_value();
+        queue.stop();
+        check(delivered == std::vector<int>{1, 2, 3}, "reports: stop drains accepted windows once and in order");
+        queue.stop();
+        check(!queue.submit(std::make_unique<int>(5)), "reports: no work accepted after teardown");
+    }
     {
         const OsdSummary s = osd_summary(steady(11.111, 5, 7));
         check(close_to(s.fps, 90, 0.1) && close_to(s.budgetMs, 11.111, 0.05) && s.missedPercent == 0 && close_to(s.jitterMs, 0, 0.05),
