@@ -385,7 +385,8 @@ Seen look(size_t from, float perSlot) {
     XrTime lastTime = 0;
     for (size_t i = from; i < fakeXr->shown.size(); ++i) {
         const FakeXr::Frame& f = fakeXr->shown[i];
-        if (f.layers != 2 || f.eye[0].empty() || f.eye[1].empty()) {
+        if (f.layers != 2 || f.eye[0].size() != kW * kH || f.eye[1].size() != kW * kH ||
+            !std::isfinite(f.pose[0].position.y) || f.pose[0].position.y != f.pose[1].position.y) {
             ++s.wrong;
             continue;
         }
@@ -689,16 +690,15 @@ struct Run {
     double game_refreshes_a_frame(int frames, int64_t period) {
         const size_t start = game.starts.size();
         game.run(frames);
+        if (game.starts.size() < start + 2) return 0;
         return (double)(game.starts.back() - game.starts[start]) / (double)(game.starts.size() - 1 - start) /
                (double)period;
     }
-    // The game's frames from `at` on: none lost, none shown after a later one.
-    std::string order_of(size_t at, int& lost, int& backwards) {
-        const Seen s = look(at, 0.5f);
-        lost = s.skipped;
-        backwards = s.backwards;
-        return std::to_string(s.shown) + " refreshes, game frames lost " + std::to_string(s.skipped) +
-               ", shown after a later one " + std::to_string(s.backwards) + ", wrong " + std::to_string(s.wrong);
+    // The cadence alone can be right even if every generated image is a repeat.
+    static bool generated(const Seen& s, bool picturePerfect, int minimum) {
+        return s.wrong == 0 && s.backwards == 0 && s.skipped == 0 && s.asIs >= minimum &&
+               (picturePerfect ? s.between >= minimum && s.moved <= 2 : s.moved >= minimum && !s.between) &&
+               s.astray <= 2;
     }
     // Frames of the game until the engine restarted its pace (`restarts` more than now), at most `ms`.
     bool run_to_restart(uint64_t restarts, int ms) {
@@ -711,9 +711,16 @@ struct Run {
     // presenter has restarted the pace (that frame must get the shift too). `shiftOff`: the engine without it.
     struct Lowered {
         double perFrame = 0;
-        int lost = 0, backwards = 0, said = 0;
+        int said = 0;
         bool restarted = false, held = false;
-        std::string order;
+        Seen transition, after;
+        bool valid() const {
+            return transition.shown > 0 && transition.wrong == 0 && after.shown > 0 && after.wrong == 0;
+        }
+        bool recovered(bool picturePerfect = false) const {
+            return valid() && restarted && said == 1 && perFrame > 1.8 && perFrame < 2.2 && !transition.skipped &&
+                   !transition.backwards && generated(after, picturePerfect, 24);
+        }
     };
     Lowered lower_once(bool holdOne, bool watchOff = false) {
         Lowered out;
@@ -739,8 +746,10 @@ struct Run {
         }
         out.restarted = run_to_restart(restarts, 4000);
         game.run(20);
+        const size_t settled = rt.shown_count();
         out.perFrame = game_refreshes_a_frame(30, lower);
-        out.order = order_of(at, out.lost, out.backwards);
+        out.after = look(settled, 0.5f);
+        out.transition = look(at, 0.5f);
         out.said = in_log("framegen paced: the headset's refresh changed") - lines;
         rt.frames.set_period(kFakePeriod);
         game.run(30);
@@ -748,29 +757,33 @@ struct Run {
         return out;
     }
     std::string text(const Lowered& l) {
-        return std::to_string(l.perFrame).substr(0, 4) + " refreshes a frame, " + l.order + ", the change line " +
-               std::to_string(l.said);
+        const Seen& s = l.transition;
+        return std::to_string(l.perFrame).substr(0, 4) + " refreshes a frame, " + std::to_string(s.shown) +
+               " refreshes, game frames lost " + std::to_string(s.skipped) + ", backwards " +
+               std::to_string(s.backwards) + ", wrong " + std::to_string(s.wrong) + ", change lines " +
+               std::to_string(l.said) + ", after: original " + std::to_string(l.after.asIs) + ", moved " +
+               std::to_string(l.after.moved) + ", interpolated " + std::to_string(l.after.between) + ", astray " +
+               std::to_string(l.after.astray);
     }
 
     void refresh_lowered() {
         printf(" the headset's refresh lowered while the game runs\n");
         set_mode(Mode::TwoX);
         const Lowered a = lower_once(false);
-        check(clean() && a.restarted && a.perFrame > 1.8 && a.perFrame < 2.2 && a.said == 1 && a.lost == 0 &&
-                  a.backwards == 0,
+        check(clean() && a.recovered(),
               "50 to 33 Hz, 2x: the game at half the new refresh again, its frames in order: " + text(a));
         const Lowered off = lower_once(false, true);
-        check(clean() && off.perFrame < 1.3,
-              "control, the watch off (the engine before): " + text(off) + " (nothing generated, FAIL as it must)");
+        check(clean() && off.valid() && !off.restarted && off.said == 0 && off.perFrame > 0.8 && off.perFrame < 1.3 &&
+                  off.after.asIs >= 24 && off.after.moved <= 2,
+              "control, the watch off (the engine before): " + text(off) + " (no steady generation, FAIL as it must)");
 
         // A frame taken before the restart and handed over after it.
         const Lowered h = lower_once(true);
-        check(clean() && h.held && h.restarted && h.lost == 0 && h.backwards == 0 && h.perFrame > 1.8,
-              "a frame held in its xrEndFrame across the restart: " + text(h));
+        check(clean() && h.held && h.recovered(), "a frame held in its xrEndFrame across the restart: " + text(h));
         fg::set_end_frame_shift_off_for_tests(true);
         const Lowered hc = lower_once(true);
         fg::set_end_frame_shift_off_for_tests(false);
-        check(clean() && hc.held && hc.lost > 0,
+        check(clean() && hc.valid() && hc.held && hc.restarted && hc.transition.skipped > 0,
               "control, that frame left with the old pace's slots: " + text(hc) + " (FAIL as it must)");
 
         // Picture Perfect and Automatic across a restart.
@@ -778,8 +791,7 @@ struct Run {
         game.run(20);
         const Lowered pp = lower_once(false);
         set_mode(Mode::TwoX);
-        check(clean() && pp.restarted && pp.perFrame > 1.8 && pp.perFrame < 2.2 && pp.lost == 0 && pp.backwards == 0,
-              "Picture Perfect: " + text(pp));
+        check(clean() && pp.recovered(true), "Picture Perfect: " + text(pp));
         set_mode(Mode::Automatic);  // a light game: at the full rate first, then the change
         const ULONGLONG t0 = GetTickCount64();
         while (fg::frames_per_game_frame() == 2 && GetTickCount64() - t0 < 12000) game.frame({.workMs = 5});
@@ -789,12 +801,12 @@ struct Run {
         const bool restarted = run_to_restart(before, 5000);
         game.run(3, {.workMs = 5});
         const int every = fg::frames_per_game_frame();
-        game.run(10, {.workMs = 5});
+        const Seen automatic = see("Automatic after the refresh change", 10, 0.5f, {.workMs = 5});
         rt.frames.set_period(kFakePeriod);
         game.run(30, {.workMs = 5});
         set_mode(Mode::TwoX);
         game.run(20);
-        check(clean() && fullBefore == 1 && restarted && every == 2,
+        check(clean() && fullBefore == 1 && restarted && every == 2 && generated(automatic, false, 6),
               "Automatic at the full rate before the change (" + std::to_string(fullBefore) +
                   " frames per game frame), after the restart it starts over at 2x (" + std::to_string(every) + ")");
     }

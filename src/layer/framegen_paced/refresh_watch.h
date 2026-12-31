@@ -6,7 +6,7 @@
 // starts with its slots counted on, so the frames in flight keep their order. A whole multiple of the period (2x, 3x) is
 // also what a runtime reports while it shows us every other refresh for a while (SteamVR's motion smoothing, a late
 // presenter): that one restarts only when the runtime itself says its display runs at the new rate
-// (XR_FB_display_refresh_rate, where the game enabled it). Plain arithmetic.
+// (XR_FB_display_refresh_rate, where the game enabled it). A valid contradictory rate vetoes any change.
 #pragma once
 
 #include <algorithm>
@@ -61,13 +61,15 @@ inline bool whole_multiple(int64_t to, int64_t paced) {
     return n >= 2 && std::fabs((double)to - n * (double)paced) <= RefreshWatch::kOff * (double)to;
 }
 // What a lasting period `to` does to a pace at `paced`. `rateHz`: the runtime's own display rate now
-// (xrGetDisplayRefreshRateFB), 0 not known. A ratio that isn't whole (1.5, 1.6, 1.67) restarts: a runtime that shows
-// us fewer refreshes still steps by whole refreshes, which RefreshWatch doesn't count at such a period.
+// (xrGetDisplayRefreshRateFB), 0 not known. Without a usable rate only a non-whole ratio can stand on its own.
+// If the display disagrees, the next sustained window gets another query.
 enum class RefreshChange { Restart, Unconfirmed };
 inline RefreshChange judge_refresh(int64_t to, int64_t paced, double rateHz) {
-    if (!whole_multiple(to, paced)) return RefreshChange::Restart;
-    const bool confirmed = rateHz > 0 && std::fabs(1e9 / rateHz - (double)to) <= RefreshWatch::kOff * (double)to;
-    return confirmed ? RefreshChange::Restart : RefreshChange::Unconfirmed;
+    if (std::isfinite(rateHz) && rateHz > 0) {
+        const bool confirmed = std::fabs(1e9 / rateHz - (double)to) <= RefreshWatch::kOff * (double)to;
+        return confirmed ? RefreshChange::Restart : RefreshChange::Unconfirmed;
+    }
+    return whole_multiple(to, paced) ? RefreshChange::Unconfirmed : RefreshChange::Restart;
 }
 
 // A fresh pace at the refresh for display time `time` with `period`, its slots counted on from `pace`'s. Returns the

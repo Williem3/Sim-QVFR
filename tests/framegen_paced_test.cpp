@@ -697,6 +697,20 @@ void refresh_restart() {
         return i >= 300 && i < 900 ? Refresh{p120, 2, 2 * p120} : Refresh{p120, 1, p120};
     };
     const auto at120 = [](int) { return 120.0; };
+    // Even at a non-whole ratio, a successful display query outweighs the apparent frame cadence.
+    const auto to80 = change(p120, p80);
+    const Watched conflict = watch_run(900, to80, at120, Rule::Watch);
+    const Watched agrees = watch_run(900, to80, [](int) { return 80.0; }, Rule::Watch, 600);
+    const Watched retry = watch_run(1100, to80, [](int i) { return i < 550 ? 120.0 : 80.0; }, Rule::Watch, 800);
+    gate("refresh_rate_conflict",
+         !conflict.restarts && conflict.unconfirmed >= 2 && agrees.restarts == 1 && !off_by(agrees.period, p80) &&
+             !agrees.outOfOrder && retry.unconfirmed >= 1 && retry.firstRestart >= 550 && retry.restarts == 1 &&
+             !off_by(retry.period, p80) && !retry.outOfOrder && retry.lowest > 0.45 && retry.lowest < 0.55,
+         "12.5 ms, display at 120 Hz: " + text(conflict) + "; at 80 Hz: " + text(agrees) +
+             "; catches up: " + text(retry));
+    const Watched ignore120 = watch_run(900, to80, at120, Rule::RateIgnored);
+    control("refresh_rate_conflict", ignore120.restarts == 1,
+            "the conflicting display rate ignored: " + text(ignore120));
     const Watched h = watch_run(1500, halved, at120, Rule::Watch, 100);
     gate("refresh_halved",
          !h.restarts && h.unconfirmed > 0 && h.lowest >= 0.45 && h.last > 0.45 && !off_by(h.period, p120) &&

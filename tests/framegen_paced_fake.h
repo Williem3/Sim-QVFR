@@ -208,6 +208,10 @@ struct FakeXr {
                 image_of(reinterpret_cast<const XrCompositionLayerQuad*>(info->layers[i])->subImage.swapchain);
             if (info->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
             auto p = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
+            if (p->viewCount != 2 || !p->views) {
+                ++chainErrors;
+                continue;
+            }
             for (int e = 0; e < 2; ++e) {
                 f.pose[e] = p->views[e].pose;
                 if (ID3D11Texture2D* t = image_of(p->views[e].subImage.swapchain))
@@ -323,7 +327,7 @@ struct FakeXr {
         d.BindFlags = d.MiscFlags = 0;
         d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         ComPtr<ID3D11Texture2D> s;
-        dev->CreateTexture2D(&d, nullptr, &s);
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &s)) || !s) return;
         ctx->CopySubresourceRegion(s.Get(), 0, 0, 0, 0, t, from, &box);
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(ctx->Map(s.Get(), 0, D3D11_MAP_READ, 0, &map))) return;

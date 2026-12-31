@@ -263,8 +263,8 @@ void set_display_rate(PFN_xrGetDisplayRefreshRateFB get) {
         g.api.displayRate = get;
     }
     logf("framegen paced: the display's rate %s",
-         get ? "from the runtime (XR_FB_display_refresh_rate, enabled by the game): a refresh change to a whole "
-               "multiple of the period is taken once the runtime says so"
+         get ? "from the runtime (XR_FB_display_refresh_rate, enabled by the game): a conflicting display rate "
+               "keeps the current pace"
              : "not known (the game didn't enable XR_FB_display_refresh_rate): a refresh change to a whole multiple "
                "of the period (2x, 3x) is not taken");
 }
@@ -300,13 +300,20 @@ bool refresh_changed(Session& s, int64_t time, int64_t to, double rateHz, int64_
     shift = 0;
     const int64_t was = s.watch.steady() ? s.watch.steady() : s.pace.period();
     if (judge_refresh(to, was, rateHz) == RefreshChange::Unconfirmed) {
-        if (!std::exchange(g.unconfirmedLogged, true))
-            logf(
-                "framegen paced: the runtime's period %.2f ms for %.1f s, %.0f times the pace's %.2f ms, and %s: taken "
-                "for frames shown every other refresh (a late presenter, motion smoothing), the pace kept (once a "
-                "session)",
-                ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, std::round((double)to / (double)was), ms_of(was),
-                rateHz > 0 ? "the runtime says another rate" : "the runtime doesn't say its display's rate");
+        if (!std::exchange(g.unconfirmedLogged, true)) {
+            if (std::isfinite(rateHz) && rateHz > 0)
+                logf(
+                    "framegen paced: the runtime's period %.2f ms for %.1f s conflicts with its display rate %.1f Hz, "
+                    "the pace kept, will check again after a sustained change (once a session)",
+                    ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, rateHz);
+            else
+                logf(
+                    "framegen paced: the runtime's period %.2f ms for %.1f s, %.0f times the pace's %.2f ms, and "
+                    "the runtime doesn't say its display's rate: taken for frames shown every other refresh "
+                    "(a late presenter, motion smoothing), the pace kept (once a session)",
+                    ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, std::round((double)to / (double)was),
+                    ms_of(was));
+        }
         return false;
     }
     shift = restart_pace(s.pace, time, to, s.lastDue, g.armed ? 2 : 1);
