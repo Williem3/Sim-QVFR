@@ -287,6 +287,55 @@ struct Game {
 
 std::string log_text() { return read_text(simqvfr::log_file()); }
 
+#ifdef SQVFR_AC_OFF_TEST
+// A fast synthetic window can submit every frame between two ticks of GetThreadTimes. Give the measured
+// thread a real job on one frame: check both eyes' pixel centres against their off-axis camera matrices.
+// Only a liveness check on the cost meter, never a CPU benchmark.
+bool stock_cpu_tick(UINT width, UINT height) {
+    const auto sample = [](uint64_t& ticks) {
+        FILETIME created, exited, kernel, user;
+        if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
+            std::printf("ac stock CPU setup: GetThreadTimes error %lu -> CHECK\n", GetLastError());
+            return false;
+        }
+        const auto value = [](FILETIME t) { return (uint64_t{t.dwHighDateTime} << 32) | t.dwLowDateTime; };
+        ticks = value(kernel) + value(user);
+        return true;
+    };
+    uint64_t before = 0, now = 0;
+    if (!sample(before)) return false;
+    const ULONGLONG started = GetTickCount64();
+    UINT row = 0;
+    do {
+        for (const auto& eye : kEye) {
+            float cam[80];
+            camera_for(eye, static_cast<float>(width), static_cast<float>(height), cam);
+            for (UINT y = row; y < row + 32; ++y) {
+                const double v = (y % height + 0.5) / height;
+                const double ty = eye[2] + v * (eye[3] - eye[2]);
+                for (UINT x = 0; x < width; ++x) {
+                    const double u = (x + 0.5) / width;
+                    const double tx = eye[0] + u * (eye[1] - eye[0]);
+                    if (!close_to(cam[16] * tx + cam[18], 2 * u - 1, 1e-6) ||
+                        !close_to(cam[21] * ty + cam[22], 1 - 2 * v, 1e-6)) {
+                        std::printf("ac stock CPU setup: camera mismatch at %u,%u -> CHECK\n", x, y % height);
+                        return false;
+                    }
+                }
+            }
+        }
+        row += 32;
+        if (!sample(now)) return false;
+        if (now > before) {
+            std::printf("ac stock CPU setup: %u rows per eye, thread time advanced -> PASS\n", row);
+            return true;
+        }
+    } while (GetTickCount64() - started < 1000);
+    std::printf("ac stock CPU setup: thread time did not advance in 1 s -> CHECK\n");
+    return false;
+}
+#endif
+
 // 0.9.13 (the look probe's saves): a PNG's mean luminance on its 8-bit codes (Rec. 709 weights), by WIC; -1 unread.
 double png_mean(const std::wstring& path, UINT& w, UINT& h) {
     w = h = 0;
@@ -453,6 +502,7 @@ int SIM_QVFR_TEST_MAIN() {
             stockGame.hwResolve = f % 10 == 9;  // (0.9.19: the game's ResolveSubresource goes through untouched)
 #endif
             stockGame.frame();
+            if (f == 49) check(stock_cpu_tick(SW, SH), "the off test: measurable CPU work inside the stock window");
             a->frame_end();
             c0->Flush();  // (the game's present does it)
             if (f % 50 == 0) Sleep(1);

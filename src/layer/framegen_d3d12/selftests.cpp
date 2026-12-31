@@ -14,6 +14,42 @@ namespace simqvfr::layer {
 
 using namespace framegen_d3d12_impl;
 
+namespace {
+// One fixed set on the WARP test's thread. Never retain a device, PSO, descriptor, resource or queue.
+// A rejected session (including the kept-state cap control) cannot populate the cache.
+struct WarpCache {
+    SelftestShaders shaders;
+    unsigned hits = 0, misses = 0;
+    bool enabled = false;
+};
+WarpCache& warp_cache() {
+    static thread_local WarpCache cache;
+    return cache;
+}
+bool init_warp(NativeD3D12& n, ID3D12Device* device) {
+    auto& cache = warp_cache();
+    const bool hit = cache.enabled && cache.shaders.vs;
+    if (!native_init(n, device, nullptr, hit ? &cache.shaders : nullptr)) return false;
+    if (hit) {
+        ++cache.hits;
+    } else {
+        ++cache.misses;
+        if (cache.enabled)
+            cache.shaders = {n.vsBlob, n.psBlob, n.pushPsBlob, n.lumaPsBlob, n.distPsBlob, n.interpPsBlob};
+    }
+    return true;
+}
+}  // namespace
+
+// Called only by the offline framegen_test, on its thread. Empty on entry and released before exit.
+void framegen_d3d12_selftest_cache(bool enable, unsigned& hits, unsigned& misses) {
+    auto& cache = warp_cache();
+    hits = cache.hits;
+    misses = cache.misses;
+    cache = {};
+    cache.enabled = enable;
+}
+
 bool framegen_d3d12_native_selftest() {
     ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, distPs, interpPs;
     const bool shadersOk = native_compile("vs", "vs_5_0", vs) && native_compile("ps", "ps_5_0", ps) &&
@@ -101,7 +137,7 @@ bool framegen_d3d12_native_shutdown_selftest(bool keepOnTimeout, NativeShutdownS
     };
     // A session whose last work waits for `blocker`: its end can't see that work done.
     const auto start_held = [&](NativeD3D12& n) {
-        if (!native_init(n, device.Get(), nullptr)) return false;
+        if (!init_warp(n, device.Get())) return false;
         n.warpQueue->Wait(blocker.Get(), 1);
         if (FAILED(n.warpQueue->Signal(n.fence.Get(), n.fenceValue + 1))) return false;
         ++n.fenceValue;
@@ -159,7 +195,7 @@ bool framegen_d3d12_native_shutdown_selftest(bool keepOnTimeout, NativeShutdownS
     // The same process starts again: a state of its own, its finished work freed at its end.
     {
         NativeD3D12 r{};
-        out.restartFresh = native_init(r, device.Get(), nullptr) && r.warpQueue && r.warpQueue.Get() != queue.Get();
+        out.restartFresh = init_warp(r, device.Get()) && r.warpQueue && r.warpQueue.Get() != queue.Get();
         const ComPtr<ID3D12CommandQueue> rq = r.warpQueue;
         if (rq && SUCCEEDED(rq->Signal(r.fence.Get(), r.fenceValue + 1))) ++r.fenceValue;
         native_shutdown(r);
@@ -175,7 +211,7 @@ bool framegen_d3d12_native_shutdown_selftest(bool keepOnTimeout, NativeShutdownS
     out.keptAtCap = static_cast<int>(native_kept_collect());
     {
         NativeD3D12 c{};
-        out.capRefused = !native_init(c, device.Get(), nullptr);
+        out.capRefused = !init_warp(c, device.Get());
         native_shutdown(c);
     }
 
@@ -210,7 +246,7 @@ bool framegen_d3d12_native_interp_warp_selftest() {
         return false;
 
     NativeD3D12 n{};
-    if (!native_init(n, device.Get(), nullptr)) {
+    if (!init_warp(n, device.Get())) {
         native_shutdown(n);
         return false;
     }
@@ -573,7 +609,7 @@ bool framegen_d3d12_native_extrap_warp_selftest() {
         return false;
 
     NativeD3D12 n{};
-    if (!native_init(n, device.Get(), nullptr)) {
+    if (!init_warp(n, device.Get())) {
         native_shutdown(n);
         return false;
     }

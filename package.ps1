@@ -187,6 +187,7 @@ $repo = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # -FromBuild: the build folder's binaries and the source tree CMake configured it from, checked before anything else:
 # every binary built before the folder's last test run, and that run passed.
 $fromBuildNote = ''
+$managed = $false
 if ($FromBuild) {
     $FromBuild = [IO.Path]::GetFullPath($FromBuild)
     $cacheFile = Join-Path $FromBuild 'CMakeCache.txt'
@@ -209,6 +210,13 @@ if ($FromBuild) {
     $passed = @(Select-String -LiteralPath $lastTest -SimpleMatch 'Test Passed.').Count
     $fromBuildNote = "binaries: build folder $FromBuild (CMake SIM_QVFR_VERSION '$(& $cacheValue 'SIM_QVFR_VERSION')'), " +
                      "its last test run $($tested.ToString('s')): $passed passed"
+    # A managed run can contain several CTest invocations. LastTest alone may be a tiny retry.
+    if (Test-Path -LiteralPath (Join-Path $FromBuild 'verification')) {
+        $managed = $true
+        $note = & python -B (Join-Path $PSScriptRoot 'tools\verify.py') --build $FromBuild --note
+        if ($LASTEXITCODE -ne 0 -or !$note) { throw 'Run tools\verify.ps1 -Stage integration successfully before packaging this managed build.' }
+        $fromBuildNote = "binaries: $note"
+    }
 }
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'dist' }
 # Visual Studio's build environment for Ninja and the MSVC x64 tools, checked before anything is checked out.
@@ -393,6 +401,10 @@ try {
         $target = Join-Path $stage $file
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
         Copy-Item -LiteralPath (Join-Path $releaseFolder $file) -Destination $target
+    }
+    if ($managed) {
+        $copyNote = & python -B (Join-Path $PSScriptRoot 'tools\verify.py') --build $FromBuild --note --staged $stage
+        if ($LASTEXITCODE -ne 0 -or $copyNote -ne $note) { throw 'The staged files do not match the verified build.' }
     }
     # Each mod keeps its own version (its mod.json in src/games/<game>/: bumped when that mod is released on its own,
     # tools/publish-mod.ps1); the package stamps the SDK it was built with. A first-party mod.json must have a
