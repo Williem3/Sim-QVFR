@@ -83,6 +83,11 @@ inline void upscale_ab_keys(UpscaleSettings& s, const std::string* phases, int64
     s.markerX = x >= 0 && x <= 50 ? static_cast<double>(x) : 35.0;
     s.markerY = y >= 0 && y <= 100 ? static_cast<double>(y) : 35.0;
 }
+// The eyes' switch: the player's [dlss] periphery ("1", "0": the launcher's Periphery too) where the launch's settings
+// have it, else the developer key ac_upscale_eyes (-1 unset).
+inline int upscale_eyes_switch(const std::string& periphery, int developerKey) {
+    return periphery == "0" ? 0 : periphery == "1" ? 1 : developerKey;
+}
 inline UpscaleSettings upscale_settings(int on, int selftest, int jitter = -1, int always = -1, int clamp = -1,
                                         int depth = -1, int eyes = -1, int focus = -1, int ab = -1, int maskInputs = -1,
                                         int measure = -1) {

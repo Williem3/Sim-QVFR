@@ -699,7 +699,8 @@ private:
         acmod::UpscaleSettings us = acmod::upscale_settings(
             upOn ? 1 : 0, toggle("ac_upscale_selftest"), toggle("ac_upscale_jitter"), toggle("ac_jitter_always"),
             static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_clamp", -1)),
-            static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_depth", -1)), toggle("ac_upscale_eyes"),
+            static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_depth", -1)),
+            acmod::upscale_eyes_switch(launch_string(L"dlss", L"periphery"), toggle("ac_upscale_eyes")),
             toggle("ac_upscale_focus"), toggle("ac_upscale_ab"), toggle("ac_upscale_mask_inputs"),
             toggle("ac_upscale_measure"));
         {  // 0.9.16: the cycle's phases, frames and marker (ini only)

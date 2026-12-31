@@ -539,6 +539,21 @@ int player_tests() {
                   r.afterEvals == 2 * r.frames && r.afterMoved == 0,
               "the focus views alone: two evaluations a frame past the verdict, jittered, no refusal");
     }
+    // The same from the launcher's Periphery too ([dlss] periphery 0), and its 1 ahead of the developer key's 0.
+    {
+        WritePrivateProfileStringW(L"dlss", L"periphery", L"0", p.ini.c_str());
+        const Refused off = refusal_run({}, pastVerdict, [](Game&) {});
+        WritePrivateProfileStringW(L"dlss", L"periphery", L"1", p.ini.c_str());
+        const Refused on = refusal_run({{L"ac_upscale_eyes", L"0"}}, pastVerdict, [](Game&) {});
+        WritePrivateProfileStringW(L"dlss", L"periphery", nullptr, p.ini.c_str());
+        std::printf("    periphery 0: %zu evaluations in %zu frames; periphery 1: %zu in %zu\n", off.afterEvals,
+                    off.frames, on.afterEvals, on.frames);
+        check(off.afterEvals == 2 * off.frames && off.afterMoved == 0 && !off.notice.sequence &&
+                  off.log.find("ac upscale: refused") == std::string::npos,
+              "[dlss] periphery 0: the focus views alone, no refusal");
+        check(on.afterEvals == 4 * on.frames && on.log.find("ac upscale: refused") == std::string::npos,
+              "[dlss] periphery 1: all four views, whatever ac_upscale_eyes says");
+    }
     // The resolve not recognised (the game resolves straight into 8 bits): refused at the verdict; the control
     // (ac_upscale=1) keeps the service started with nothing evaluated.
     {

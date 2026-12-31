@@ -79,6 +79,8 @@ enum Ctl {
     kDlssUpscaler,
     // AMD FSR's version, FSR 4 or FSR 3.1 ([dlss] fsr_version, live): the FSR rows (LMU's FSR card, ATS and ETS2).
     kDlssFsrVersion,
+    // The periphery upscaled too ([dlss] periphery, next launch): Assetto Corsa's DLSS and FSR rows.
+    kDlssPeriphery,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,
