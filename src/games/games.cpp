@@ -158,6 +158,7 @@ GameFeatures features_of(const json::Value* f) {
     out.multiView = on("multiView");
     out.layerMultiView = on("layerMultiView");
     out.upscalerService = on("upscaler");
+    out.nativeQuadViews = on("nativeQuadViews");
     return out;
 }
 

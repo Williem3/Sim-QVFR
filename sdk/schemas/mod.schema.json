@@ -293,6 +293,10 @@
               "upscaler": {
                 "type": "boolean",
                 "description": "Optional (2026-12-16): the mod runs its views through Sim-QVFR's upscaler service (SqvfrHost::upscale_*): the launcher shows the DLSS / FSR card with the controls the service honours. Absent or false: as before."
+              },
+              "nativeQuadViews": {
+                "type": "boolean",
+                "description": "Optional: on a runtime offering XR_VARJO_quad_views (Pimax, Varjo), submit the four views as a native quad-view projection layer instead of composing them into a native-size stereo swapchain (requires image=separateViews and D3D11 composition)."
               }
             },
             "additionalProperties": false

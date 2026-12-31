@@ -582,7 +582,8 @@ void v4d3d11_region_note() {
 // submitted in place of the quad view session's eyes.
 bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<XrCompositionLayerProjectionView>& copy,
                            ID3D11Device* device, const float (*grade)[3] = nullptr, bool* graded = nullptr,
-                           bool own = false, const XrFovf* stereoEyes = nullptr) {
+                           bool own = false, const XrFovf* stereoEyes = nullptr,
+                           ID3D11Texture2D* atlas = nullptr, const int (*atlasRect)[4] = nullptr) {
     if (graded)
         *graded = false;
     if (v4d3d11.padRetired && --v4d3d11.padRetiredFrames <= 0) {
@@ -645,12 +646,16 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     int64_t format = 0;
     for (int e = 0; e < 2; ++e) {
         const auto it = v4d3d11.chains.find(copy[e].subImage.swapchain);
-        if (it == v4d3d11.chains.end() || !(source[e] = v4d3d11_image(it->second)))
+        if (it == v4d3d11.chains.end())
             return false;  // not this frame
+        if (!atlas && !(source[e] = v4d3d11_image(it->second)))
+            return false;
         if (e == 1 && it->second.format != format)
             return fail("the eyes' images in different formats");
         format = it->second.format;
     }
+    if (atlas)
+        source[0] = source[1] = atlas;
     D3D11_TEXTURE2D_DESC sourceDesc;
     source[0]->GetDesc(&sourceDesc);
     if (sourceDesc.SampleDesc.Count > 1)
@@ -740,18 +745,25 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     if (grade) {
         D3D11_TEXTURE2D_DESC d;
         source[0]->GetDesc(&d);
-        if (d.ArraySize > 1 || copy[0].subImage.imageArrayIndex || copy[1].subImage.imageArrayIndex) {
+        if (d.ArraySize > 1 || (!atlas && (copy[0].subImage.imageArrayIndex || copy[1].subImage.imageArrayIndex))) {
             v4d3d11.padGradeFailed = true;  // the images stay arrays: for the session
             log_line("native quad views: colour correction off: the game's eye images are arrays (the periphery's "
                      "copy can't be graded)");
         } else {
             int from[2][4], to[2][2];
             for (int e = 0; e < 2; ++e) {
-                const XrRect2Di rect = copy[e].subImage.imageRect;
-                from[e][0] = rect.offset.x;
-                from[e][1] = rect.offset.y;
-                from[e][2] = rect.extent.width;
-                from[e][3] = rect.extent.height;
+                if (atlas && atlasRect) {
+                    from[e][0] = atlasRect[e][0];
+                    from[e][1] = atlasRect[e][1];
+                    from[e][2] = atlasRect[e][2];
+                    from[e][3] = atlasRect[e][3];
+                } else {
+                    const XrRect2Di rect = copy[e].subImage.imageRect;
+                    from[e][0] = rect.offset.x;
+                    from[e][1] = rect.offset.y;
+                    from[e][2] = rect.extent.width;
+                    from[e][3] = rect.extent.height;
+                }
                 to[e][0] = static_cast<int>(e * v4d3d11.padW) + pad[e].boxX;
                 to[e][1] = pad[e].boxY;
             }
@@ -770,13 +782,16 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     for (int e = 0; !drewGraded && e < 2; ++e) {
         D3D11_TEXTURE2D_DESC d;
         source[e]->GetDesc(&d);
-        const XrRect2Di rect = copy[e].subImage.imageRect;
-        const D3D11_BOX box{static_cast<UINT>(rect.offset.x), static_cast<UINT>(rect.offset.y), 0,
-                            static_cast<UINT>(rect.offset.x + rect.extent.width),
-                            static_cast<UINT>(rect.offset.y + rect.extent.height), 1};
+        const int rx = atlas && atlasRect ? atlasRect[e][0] : copy[e].subImage.imageRect.offset.x;
+        const int ry = atlas && atlasRect ? atlasRect[e][1] : copy[e].subImage.imageRect.offset.y;
+        const int rw = atlas && atlasRect ? atlasRect[e][2] : copy[e].subImage.imageRect.extent.width;
+        const int rh = atlas && atlasRect ? atlasRect[e][3] : copy[e].subImage.imageRect.extent.height;
+        const UINT arr = atlas ? 0u : copy[e].subImage.imageArrayIndex;
+        const D3D11_BOX box{static_cast<UINT>(rx), static_cast<UINT>(ry), 0,
+                            static_cast<UINT>(rx + rw), static_cast<UINT>(ry + rh), 1};
         simqvfr::copy_region(context, target, 0, static_cast<UINT>(e * v4d3d11.padW + pad[e].boxX),
                                        static_cast<UINT>(pad[e].boxY), 0, source[e],
-                                       D3D11CalcSubresource(0, copy[e].subImage.imageArrayIndex, d.MipLevels), &box, "views4_d3d11.cpp:511");
+                                       D3D11CalcSubresource(0, arr, d.MipLevels), &box, "views4_d3d11.cpp:511");
     }
     context->Release();
     if (experiment.d3d11CaptureFrame) {  // the periphery as the runtime gets it (d3d11_capture_hotkey)
@@ -970,11 +985,23 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     // Under quad.mutex (v4d3d11_compose): the device read here, not inside (a second lock of it threw: issue 29).
     // Eye columns (ACC): the periphery copied into a chain of its own (graded there with colour correction), never
     // submitted out of the game's image with the focus views right below it.
+    const bool atlasPeriphery = separate && game->qvfr_focus_own_targets();
+    int outerAtlasRect[2][4] = {};
+    if (atlasPeriphery) {
+        for (int e = 0; e < 2; ++e) {
+            outerAtlasRect[e][0] = static_cast<int>(std::lround(eyes[e].outerSource[0] * texW));
+            outerAtlasRect[e][1] = static_cast<int>(std::lround(eyes[e].outerSource[1] * texH));
+            outerAtlasRect[e][2] = outer[e].width;
+            outerAtlasRect[e][3] = outer[e].height;
+        }
+    }
     const bool ownPeriphery = nativeQuad.active || !separate;
     const bool wantGrade = ownPeriphery && drawn[0].color[0] > 0;
     bool graded = false;
-    const bool padded = ownPeriphery && v4d3d11_pad_periphery(session, displayTime, periphery, sessionGraphics.d3d11,
-                                                              wantGrade ? &drawn[0].color : nullptr, &graded, !separate);
+    const bool padded = ownPeriphery && v4d3d11_pad_periphery(
+        session, displayTime, periphery, sessionGraphics.d3d11,
+        wantGrade ? &drawn[0].color : nullptr, &graded, !separate || atlasPeriphery, nullptr,
+        atlasPeriphery ? views : nullptr, atlasPeriphery ? outerAtlasRect : nullptr);
     if (!separate && !padded && !v4d3d11.ownPeripheryFailLogged) {
         v4d3d11.ownPeripheryFailLogged = true;
         log_line("views4 d3d11: focus_layer: the periphery's own chain isn't there: submitted out of the game's image "
@@ -1304,10 +1331,14 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         }
         // Eye columns (ACC): a frame the game recorded with its four views (its record places them in its image), not
         // one with its eyes only.
-        const bool sceneAtlas = separate ? render[0] > 0 && render[1] > 0 &&
-                                               desc.Width == 2u * static_cast<UINT>(render[0]) &&
-                                               desc.Height == 2u * static_cast<UINT>(render[1])
-                                         : recorded && !frame.eyesOnly;
+        const bool sceneAtlas = separate
+            ? (game->qvfr_focus_own_targets()
+                   ? (recorded && !frame.eyesOnly && render[0] > 0 && render[1] > 0 &&
+                      atlasUv[2][2] > 0 && atlasUv[2][3] > 0 && atlasUv[3][2] > 0 && atlasUv[3][3] > 0)
+                   : (render[0] > 0 && render[1] > 0 &&
+                      desc.Width == 2u * static_cast<UINT>(render[0]) &&
+                      desc.Height == 2u * static_cast<UINT>(render[1])))
+            : recorded && !frame.eyesOnly;
         // A separate focus layer would require its own narrower projection on a fixed-FOV runtime.
         useLayered = sceneAtlas && !helmetOn && !pad;
         if (sceneAtlas && helmetOn && !v4d3d11.helmetComposedLogged) {

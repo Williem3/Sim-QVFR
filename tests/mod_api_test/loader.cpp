@@ -422,7 +422,7 @@ void mod_adds_a_game() {
     const std::string manifest =
         R"({"id":"newgame","dll":"sim-qvfr-newgame.dll","source":"https://github.com/someone/demo","license":"MIT","games":[
         {"id":"spacesim","name":"Space Sim","short":"SPC","exe":"SpaceSim.exe","steamFolder":"Space Sim","steamAppId":"123456",
-         "launchArgs":"-openxr","features":{"liveResolution":true,"helmet":true,"carLighting":true},"image":"separateViews",
+         "launchArgs":"-openxr","features":{"liveResolution":true,"helmet":true,"carLighting":true,"nativeQuadViews":true},"image":"separateViews",
          "antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"start_protected_game.exe","accent":"#12ab34","icon":"space.png",
          "launchExe":"SpaceStart.exe","openvr":{"dll":"x64\\openvr_api.dll","provide":"opencomposite"}},
         {"id":"ats"},

@@ -337,6 +337,15 @@ Card foveation_card() {
                                    L"the centre.")) +
                    L" " + tr(L"Sim-QVFR checks again at every game start."));
         b.sliders({kWidth, tr(L"Focus width"), s.width}, {kHeight, tr(L"Focus height"), s.height});
+        if (game_has(&games::GameFeatures::nativeQuadViews) && app.runtime.quadViewsUsed &&
+            app.runtime.quadFocusWidth > 0 && app.runtime.quadFocusHeight > 0 &&
+            (s.width > app.runtime.quadFocusWidth + 1 || s.height > app.runtime.quadFocusHeight + 1))
+            b.note(simqvfr::lang::trf(
+                L"Your headset's focus region at the last launch was {runtime_width}% x {runtime_height}%. "
+                L"Anything wider or taller renders focus pixels the headset clips to periphery density: "
+                L"lower Focus width/height here or raise the focus area in Pimax Play / Varjo Base.",
+                {{L"runtime_width", std::to_wstring(app.runtime.quadFocusWidth)},
+                 {L"runtime_height", std::to_wstring(app.runtime.quadFocusHeight)}}));
         // A focus larger than the running game's launch renders at a lower density until the next launch.
         if (LaunchSizes launch; game_has(&games::GameFeatures::liveResolution) && running_launch(launch) &&
                                 (s.inner * s.width > launch.focusWidth * 100 + 50 ||
