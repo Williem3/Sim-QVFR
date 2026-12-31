@@ -624,6 +624,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
     flags_reader_note(s);
     if (ghostProbeOn.load(std::memory_order_relaxed) || s.flagsPass) ghost_draw(l, s);
     if (s.maskWriteRt) mask_writer_seen(l, s, s.maskWriteRt, "a draw into it", s.gamePso, false);
+    fog_observe(l, s, false);
     if (s.stereo && aa_auto()) proj_capture(l, s);
     if (s.stereo && (skyDrawsN.load(std::memory_order_relaxed) || skyRuledN.load(std::memory_order_relaxed)))
         sky_eye_draw(l, s);  // (the sky's eye rows copied; a pipeline carrying the rule unmeasured noted)
@@ -702,6 +703,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         s.splitTwin = t ? t->flagPso.load(std::memory_order_acquire) : nullptr;
         s.splitTwinUav = s.splitTwin ? t->writesUav : -1;  // (written before flagPso was published)
         s.splitTwinSky = s.splitTwin && t->flagSky > 0;
+        s.splitTwinVolume = s.splitTwin && !flagsOnly && t->flagVolume;
         if (flagsOnly) {
             s.flagsSplit = s.splitTwin != nullptr;
             s.flagsTwinRecord = t != nullptr;

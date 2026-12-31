@@ -24,6 +24,9 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
+#include "engine/multiview/fog_ticket.h"
+#include "engine/multiview/native_fog.h"
+#include "engine/periphery_mip.h"
 #include "engine/multiview/logic_sky_eye.h"
 #include "engine/dxil_sky.h"
 #include "test_util.h"
@@ -39,7 +42,7 @@ namespace {
 
 // The grid: rows 0 origin, 2 dx, 3 dy (1 a position, 5.x a paraboloid switch: another ray beside it).
 constexpr char kGridCs[] = R"(
-cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 dx; float p2; float3 dy; uint n;
+cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 gridDx; float p2; float3 dy; uint n;
                            float4 r4; float4 para; };
 RWTexture2D<float4> map : register(u1);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
@@ -48,24 +51,24 @@ RWTexture2D<float4> map : register(u1);
         const float2 q = float2(id.xy) / para.y - 1;
         ray = float3(q.x, 0.5 - dot(q, q) * 0.5, q.y);
     } else {
-        ray = origin + float(id.x) * dx + float(id.y) * dy;
+        ray = origin + float(id.x) * gridDx + float(id.y) * dy;
     }
     ray = normalize(ray);
     map[id.xy] = float4(ray * 0.5 + 0.5, 1);
 })";
 // Near misses: the ray from the UV (id / size) and not normalized.
 constexpr char kGridUvCs[] = R"(
-cbuffer S : register(b1) { float3 origin; float p0; float3 dx; float p2; float3 dy; float size; };
+cbuffer S : register(b1) { float3 origin; float p0; float3 gridDx; float p2; float3 dy; float size; };
 RWTexture2D<float4> map : register(u1);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
     const float2 uv = float2(id.xy) / size;
-    map[id.xy] = float4(normalize(origin + uv.x * dx + uv.y * dy), 1);
+    map[id.xy] = float4(normalize(origin + uv.x * gridDx + uv.y * dy), 1);
 })";
 constexpr char kGridRawCs[] = R"(
-cbuffer S : register(b1) { float3 origin; float p0; float3 dx; float p2; float3 dy; float size; };
+cbuffer S : register(b1) { float3 origin; float p0; float3 gridDx; float p2; float3 dy; float size; };
 RWTexture2D<float4> map : register(u1);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
-    map[id.xy] = float4(origin + float(id.x) * dx + float(id.y) * dy, 1);
+    map[id.xy] = float4(origin + float(id.x) * gridDx + float(id.y) * dy, 1);
 })";
 
 // The stereo sky: the left eye's view rows 5-8 and projection 13-16, the right eye's 106-109 and 110-113 (as a
@@ -221,6 +224,218 @@ void eye_checks() {
 
 #include "dxil_rewrite_sky_warp.inl"
 
+void ticket_checks() {
+    int list = 0;
+    const fog_ticket::Proof writer{&list, 4, 3, 7, 9, true};
+    const fog_ticket::Slot slot{4, 7, 9, 393693};
+    int reader = 0, queue = 0, other = 0;
+    check(writer.precedes(&reader, &queue, &list, &queue, 4, 3) &&
+              !writer.precedes(&reader, &queue, &list, &other, 4, 3) &&
+              !writer.precedes(&reader, &queue, &list, &queue, 4, 2) &&
+              !writer.precedes(&reader, &queue, &list, &queue, 3, 3) &&
+              !writer.precedes(&reader, &queue, &other, &queue, 4, 3) &&
+              !writer.precedes(&list, &queue, &list, &queue, 4, 3),
+          "only the exact earlier recording on the reader's queue qualifies, never a same-list write");
+    for (int mask = 0; mask < 16; ++mask)
+        check(slot.eligible(writer, 4, (mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0) ==
+                  (mask == 15),
+              "volume ticket requires direct queue, writer first, exact reader and fresh descriptors");
+    for (int field = 0; field < 8; ++field) {
+        auto proof = writer;
+        auto candidate = slot;
+        switch (field) {
+            case 0:
+                proof.list = nullptr;
+                break;
+            case 1:
+                --proof.frame;
+                break;
+            case 2:
+                proof.gen = 0;
+                break;
+            case 3:
+                ++proof.heap;
+                break;
+            case 4:
+                --proof.born;
+                break;
+            case 5:
+                proof.complete = false;
+                break;
+            case 6:
+                candidate.index = 393694;
+                break;
+            case 7:
+                ++candidate.frame;
+                break;
+        }
+        check(!candidate.eligible(proof, 4, true, true, true, true), "incomplete or mismatched scatter stays disabled");
+    }
+    using fog_ticket::Copy;
+    fog_ticket::Lane lanes[2]{};
+    check(fog_ticket::acquire(lanes, 0, &reader, 6, slot) == 0 && fog_ticket::acquire(lanes, 0, &other, 7, slot) == 1 &&
+              fog_ticket::acquire(lanes, 0, &list, 8, slot) == UINT32_MAX,
+          "volume: full private ring leaves new readers on the ordinary constants");
+    check(lanes[0].prepare(&reader, 6, true) == Copy::Enable && lanes[1].prepare(&other, 7, false) == Copy::Original &&
+              lanes[0].prepare(&reader, 6, true) == Copy::Replay && lanes[1].prepare(&other, 7, true) == Copy::Replay,
+          "volume: a late unqualified reader and duplicate submissions cannot reuse the first enable");
+    lanes[0].until = 9;
+    lanes[0].reset(&reader, 7);
+    check(!lanes[0].reusable(10), "volume: a different recording cannot release the row");
+    lanes[0].reset(&reader, 6);
+    check(!lanes[0].reusable(8) && !lanes[0].reusable(UINT64_MAX) &&
+              fog_ticket::acquire(lanes, 9, &reader, 8, slot) == 0 &&
+              lanes[0].prepare(&reader, 6, true) == Copy::Unowned && !lanes[0].ticket.sealed,
+          "volume: reset requires fence completion, stale generations cannot touch another recording");
+    lanes[0].until = UINT64_MAX;
+    lanes[0].reset(&reader, 8);
+    check(!lanes[0].reusable(10), "a failed private signal quarantines the recording");
+    for (int flags = 0; flags < 32; ++flags)
+        check(fog_ticket::owner_allows(&queue, flags & 1 ? &queue : &other, flags & 2, flags & 4, flags & 8,
+                                       flags & 16) == (flags == 31),
+              "only a fresh, unique, first writer on the owner direct queue can activate the grid");
+    check(fog_ticket::owner_allows(nullptr, &queue, true, true, true, true) &&
+              !fog_ticket::owner_allows(nullptr, nullptr, true, true, true, true),
+          "only a real writer queue can claim ownership");
+    check(!fog_ticket::readable(0, 0, false) && !fog_ticket::readable(9, 8, false) &&
+              !fog_ticket::readable(9, UINT64_MAX, false) && !fog_ticket::readable(9, 9, true) &&
+              fog_ticket::readable(9, 9, false),
+          "sample requires a completed, unreplayed submission");
+    uint32_t copied[16];
+    for (auto& v : copied) v = 393693;
+    fog_ticket::private_sky(copied, 17);
+    for (unsigned i = 0; i < 16; ++i)
+        check(copied[i] == ((i & 4) ? UINT32_MAX : (i == 1 ? 17u : 0u)),
+              "private rows discard stale sky pairs and default to native");
+    uint32_t cursor = 0;
+    check(fog_ticket::take_prefix(cursor, 2) == 2 && cursor == 2 && fog_ticket::take_prefix(cursor, 5) == 3 &&
+              cursor == 5 && fog_ticket::take_prefix(cursor, 5) == 0,
+          "failed ahead fence never causes a second execution of a submitted prefix");
+    check(fog_ticket::private_barrier(2, 2) && !fog_ticket::private_barrier(3, 2) &&
+              fog_ticket::private_barrier(4, 2) && !fog_ticket::private_barrier(1, UINT32_MAX),
+          "ahead lookup skips only the two inserted barriers");
+    auto high = slot, ultra = slot;
+    ultra.index = 393695;
+    check(!high.eligible(writer, 5, true, true, true, true) && ultra.eligible(writer, 4, true, true, true, true),
+          "either private SRV is allowed only within its own frame");
+    check(!high.seal(false) && !high.seal(true), "a rejected ticket cannot be revived");
+    check(ultra.seal(true) && !ultra.seal(true) && !ultra.seal(false), "a slot publishes at most once");
+}
+
+void volume_checks() {
+    namespace fog = simqvfr::mv12::fog_native;
+    fog::Producer p[2] = {{9, 9, 31, -.16862f}, {10, 10, 32, .16862f}};
+    fog::Candidate l{31, 56, 10, 13}, rightCandidate{32, 62, 11, 14};
+    check(fog::match(p, l, rightCandidate, 15), "native grid from paired injections and reads");
+    check(!fog::match(p, rightCandidate, l, 15) && !fog::match(p, l, l, 15), "reversed and duplicate map rejected");
+    check(!fog::match(p, l, rightCandidate, 14), "view rewritten after capture rejected");
+    auto stale = rightCandidate;
+    stale.born = 14;
+    check(!fog::match(p, l, stale, 16) && !fog::same(rightCandidate, stale), "recycled resource rejected");
+    stale = rightCandidate;
+    stale.written++;
+    check(!fog::same(rightCandidate, stale), "recycled descriptor rejected");
+    p[0].center = 0;
+    check(!fog::match(p, l, rightCandidate, 15), "ambiguous eye rejected");
+    p[0].center = -.16862f;
+    p[1].integrated = 9;
+    check(!fog::match(p, l, rightCandidate, 15), "history from wrong producer rejected");
+    check(fog::taps(0xcf5ed7caabed752cull) == 3 && fog::taps(0) == 0, "verified multi-tap reader only");
+
+    const auto vs = dxil::compile_hlsl(sky_vs(true, "0.5 - cy / cw * 0.5"), {L"-T", L"vs_6_0", L"-E", L"main"});
+    const D3D12_SHADER_BYTECODE vb{vs.data(), vs.size()};
+    std::string input = R"(cbuffer A:register(b0){int4 k[96];}
+cbuffer B:register(b1){uint4 idx[99];}
+Texture2D<float4> base:register(t0);
+Texture3D<float4> vol[]:register(t0,space2);
+SamplerState s:register(s0);
+float4 main(float4 p:SV_Position,uint view:SV_ViewportArrayIndex):SV_Target{
+float2 u=(p.xy-asfloat(idx[98].xy))/asfloat(idx[98].zw);
+float a=saturate(log2(p.w)*k[95].z);
+uint j=idx[90].w;
+return base.SampleLevel(s,u,0)+vol[NonUniformResourceIndex(j<131072?j:1)].SampleLevel(s,float3(u,a),0);
+})";
+    const std::wstring cache = temp_path((L"mv12-volume-cache-" + std::to_wstring(GetCurrentProcessId())).c_str());
+    mv::sky_own_launch_for_tests(1);
+    for (int control = 0; control < 2; ++control) {
+        if (control) input.replace(input.find("idx[90]"), 7, "idx[89]");
+        const auto ps = dxil::compile_hlsl(input, {L"-T", L"ps_6_5", L"-E", L"main"});
+        check(!ps.empty(), "volume fixture compiled");
+        const D3D12_SHADER_BYTECODE pb{ps.data(), ps.size()};
+        for (int eyes = 1; eyes <= 2; ++eyes) {
+            dxil::Options o;
+            o.transform = dxil::Transform::kPixelFocusToEye;
+            o.firstFocusViewport = eyes;
+            o.volumeTaps = 1;
+            auto r = dxil::rewrite(ps.data(), ps.size(), o);
+            if (!control && eyes == 2) {
+                check(r.validated, "native volume DXIL passed the validator");
+                const auto probeIr = dxil::disassemble(r.container.data(), r.container.size());
+                check(probeIr.find("fogprobe") != std::string::npos && probeIr.find("fogvoxel") != std::string::npos &&
+                          probeIr.find("fcmp oge float %sq.fogalpha") != std::string::npos &&
+                          probeIr.find("select i1 %sq.foguse") != std::string::npos &&
+                          probeIr.find("and i1 %sq.foguse") != std::string::npos,
+                      "native descriptor and atlas U survive when the private grid remains unwritten");
+                auto raw = dxil::disassemble(ps.data(), ps.size());
+                auto tap = raw.find(", i32 90)");
+                auto end = raw.rfind(" = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(");
+                if (tap == std::string::npos || end == std::string::npos || end <= tap) {
+                    check(false, "volume fixture shape");
+                    continue;
+                }
+                auto begin = raw.rfind('\n', raw.rfind(" = icmp ult i32 ", end)) + 1;
+                const auto block = raw.substr(begin, raw.find('\n', end) - begin + 1);
+                auto copy = [&](const char* prefix) {
+                    std::string replica = block;
+                    for (size_t at = 0; at < block.size();) {
+                        size_t marker = block.find(" = ", at);
+                        if (marker == std::string::npos) break;
+                        const size_t first = block.find('%', at);
+                        if (first == std::string::npos || first > marker) break;
+                        std::string key = block.substr(first, marker - first);
+                        std::string name = std::string(prefix) + key.substr(1);
+                        for (size_t q = 0; (q = replica.find(key, q)) != std::string::npos; q += name.size()) {
+                            replica.replace(q, key.size(), name);
+                        }
+                        at = block.find('\n', marker) + 1;
+                        if (!at) break;
+                    }
+                    return replica;
+                };
+                raw.insert(begin, copy("%testA") + copy("%testB"));
+                o.volumeTaps = 3;
+                auto triple = dxil::transform_ir(raw, o);
+                size_t count = 0;
+                for (size_t i = 0; (i = triple.ir.find("float %sq.fogout", i)) != std::string::npos; ++i) ++count;
+                check(triple.error.empty() && triple.volumeRead && count == 3,
+                      "all three native volume lookups rewritten together");
+                o.volumeTaps = 1;
+                check(!dxil::transform_ir(raw, o).volumeRead, "unexpected tap count keeps all original lookups");
+            }
+
+            const std::string ir = dxil::disassemble(r.container.data(), r.container.size());
+            check(!r.container.empty() && r.volumeRead == (!control && eyes == 2) &&
+                      (ir.find("sq.fogout") != std::string::npos) == (!control && eyes == 2) &&
+                      (ir.find("sq.fogsrv") != std::string::npos) == (!control && eyes == 2),
+                  "volume sample match and adjacent index refusal");
+        }
+        auto make = [&] {
+            return mv::twin_shaders(vb, pb, dxil::kRemapSpace, dxil::kRemapRegister, cache, false, false, true, false);
+        };
+        mv::set_volume_game(false);
+        auto other = make();
+        mv::set_volume_game(true);
+        auto first = make(), second = make();
+        std::printf("volume gate control %d non-ACE %d first %d cached %d hit %d refused %s\n", control,
+                    other.volumeRead, first.volumeRead, second.volumeRead, second.fromCache, first.why.c_str());
+        check(!other.volumeRead && !first.fromCache && !first.ps.empty() && !first.volumeRead && second.fromCache &&
+                  second.volumeRead == first.volumeRead,
+              "unqualified shader stays unchanged even from disk");
+    }
+    mv::set_volume_game(false);
+    mv::sky_own_launch_for_tests(0);
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
@@ -305,5 +520,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     mv::set_sky_eye_fix(true);  // (as at launch: the twins carry the sky rule)
     sky_warp_checks();
     sky_cache_checks();
+    ticket_checks();
+    volume_checks();
     return test_result();
 }

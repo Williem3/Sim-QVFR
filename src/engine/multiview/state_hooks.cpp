@@ -1,5 +1,6 @@
 // The state hooks patched in on demand, the table, copy, resolve and descriptor heap hooks, and the census readouts.
 #include "engine/multiview/state_hooks.h"
+#include "engine/multiview/sky_eye.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -556,6 +557,10 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
             "ring)",
             desc->NumDescriptors, kCullFixed, rec->cullAt, ringN);
     }
+    // Reserve the last two UAV/SRV pairs only on the qualified ACE heap.
+    if (volume_rule_asked() && rec->count == 999424 && rec->tail == 576 && rec->maskAt == 999936 &&
+        rec->cullAt == 999904 && ringN == 480)
+        ringN -= 4;
     if (tail) rec->ring.reset(ringN);
     if (rec->maskAt != UINT32_MAX) masks_new_heap(d, *rec);  // (every table slot written before any list binds it)
     viewStep.store(rec->step, std::memory_order_relaxed);

@@ -159,8 +159,11 @@ HRESULT STDMETHODCALLTYPE createList1Hook(ID3D12Device4* d, UINT mask, D3D12_COM
                                           D3D12_COMMAND_LIST_FLAGS f, REFIID riid, void** out);
 inline HRESULT STDMETHODCALLTYPE resetHook(List* l, ID3D12CommandAllocator* a, ID3D12PipelineState* p) {
     HookClock clock(kHookLists);
-    if (!ownCalls) new_list(l, p);  // (the game's own pipeline: a twin is chosen at a draw)
+    // A rejected reset leaves a closed list replayable with its original private rows.
+    const bool participant = !ownCalls && state_of(l).fogParticipant;
+    if (!ownCalls && !participant) new_list(l, p);  // (the game's own pipeline: a twin is chosen at a draw)
     const HRESULT hr = resetOriginal(l, a, p);
+    if (SUCCEEDED(hr) && participant) new_list(l, p);
     if (SUCCEEDED(hr) && !ownCalls) prof_list_open(l);
     return hr;
 }

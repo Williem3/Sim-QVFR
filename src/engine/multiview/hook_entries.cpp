@@ -2,6 +2,7 @@
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/core.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -135,10 +136,12 @@ constexpr GUID kCompPsGuid = {0x5e0a7c3d, 0x41b2, 0x4f86, {0x8d, 0x19, 0xc7, 0xa
 
 // {2b8f4c1a-7d3e-4a59-b6e0-9f1c2d3e4a5b}: a resource's liveness (F1b's remade views), beside a room texture's own
 constexpr GUID kLiveGuid = {0x2b8f4c1a, 0x7d3e, 0x4a59, {0xb6, 0xe0, 0x9f, 0x1c, 0x2d, 0x3e, 0x4a, 0x5b}};
+constexpr GUID kFogGuid = {0xe4400552, 0x06b4, 0x412f, {0xbd, 0x06, 0x61, 0x58, 0x89, 0xf9, 0x13, 0x62}};
 bool attach_sentinel(ID3D12Object* object, int kind, uint64_t generation) {
     auto* s = new Sentinel(kind, object, generation);
     // (it holds the sentinel from here)
-    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kind == kKindLive       ? kLiveGuid
+    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kind == kKindFogList    ? kFogGuid
+                                                              : kind == kKindLive     ? kLiveGuid
                                                               : kind == kKindCompPs   ? kCompPsGuid
                                                               : kind == kKindLivePipe ? kLivePipeGuid
                                                               : kind == kKindLiveBuf  ? kLiveBufGuid
@@ -193,9 +196,10 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
 // reference (maskProduced). Other threads may have been killed holding the locks of the tables it would clear, and the
 // tables may be destroyed: nothing touched, nothing locked; once a kind, a line says so. Every sentinel comes through
 // here, so forget_records and the other records need no check of their own. (recon: ace/multiview-exit-crash)
-constexpr const char* kKindNames[] = {"pipeline",         "room texture",     "descriptor heap", "resource",
-                                      "per-eye pipeline", "compose pipeline", "live pipeline",   "live buffer"};
-static_assert(std::size(kKindNames) == kKindLiveBuf + 1, "a name per sentinel kind");
+constexpr const char* kKindNames[] = {"pipeline",      "room texture",     "descriptor heap",
+                                      "resource",      "per-eye pipeline", "compose pipeline",
+                                      "live pipeline", "live buffer",      "volume recording"};
+static_assert(std::size(kKindNames) == kKindFogList + 1, "a name per sentinel kind");
 static_assert(std::size(kKindNames) <= 32, "a bit per sentinel kind");
 std::atomic<uint32_t> exitIgnoredSaid{0};  // a bit per kind
 bool exit_ignored(int kind, const void* key) {
@@ -214,7 +218,9 @@ bool exit_ignored(int kind, const void* key) {
 }
 void dropped(int kind, void* key, uint64_t generation) {
     if (exit_ignored(kind, key)) return;
-    if (kind == kKindPipeline)
+    if (kind == kKindFogList)
+        fog_disposed(generation);
+    else if (kind == kKindPipeline)
         erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
     else if (kind == kKindRoom)
         erase_room(static_cast<ID3D12Resource*>(key), generation);

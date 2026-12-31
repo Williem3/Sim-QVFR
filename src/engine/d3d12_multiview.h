@@ -1363,6 +1363,7 @@ struct TwinShaders {
     std::vector<dxil::MaskRead> readsAt;  // (where each rewritten read's index is: buffer, register, component)
     // The sky eye fix (dxil Options::skyEye): the samples at the eye's screen UV remapped per eye (0: none, skyWhy
     // says why); skyRefused as tileRefused. Also from the cache (a sidecar file).
+    bool volumeRead = false;
     int skySamples = 0;
     int skyOwnHandles = 0;  // (the sky own map: its handles that look up the right eye's index)
     std::string skyWhy, skyRefused;

@@ -66,6 +66,7 @@ uint32_t object_motion_dump(uint64_t dump, uint64_t pictureFrame, uint32_t* coun
 void object_motion_frame();
 // [experiment] ace_multiview_sky_own_map (live): d3d12_multiview.h's.
 void set_sky_own_map(bool on);
+void set_volume_game(bool ace);
 // ... and where its value came from ("ACE's default", "set in the ini", ...: a literal), for its lines.
 void set_sky_own_map_source(const char* from);
 // [experiment] ace_multiview_live_tile_fix, ace_multiview_live_tile_wipe (live): d3d12_multiview.h's.

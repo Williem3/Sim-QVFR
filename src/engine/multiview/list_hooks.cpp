@@ -1,6 +1,7 @@
 // Focus groups' shadow of a list's state, our fence on each queue, and the command list hooks (create, reset, pipeline,
 // root signature).
 #include "engine/multiview/list_hooks.h"
+#include "engine/multiview/sky_eye.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/rooms.h"
@@ -133,6 +134,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
         aa_drop_finals(l);
     }
     ListState& s = state_of(l);
+    if (s.fogLane != UINT32_MAX) fog_reset(l, s);
     const std::shared_ptr<const CompSet> oldSet = comp_let_go(s);  // (its last recording's, let go after the reset)
     if (!s.submitted) {
         for (const ListState::RingUse& u : s.ringUses) {

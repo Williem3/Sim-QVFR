@@ -1,7 +1,10 @@
+#include "engine/multiview/native_fog.h"
 // The pieces (root append, twin shaders), and the start: early hooks, the session, per-frame logs.
 #include "engine/multiview/start.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
+#include "engine/multiview/fog_tail.h"
+
 #include "engine/multiview/resource_guard.h"
 #include "engine/multiview/rooms.h"
 #include "engine/multiview/view_records.h"
@@ -93,6 +96,8 @@ bool append_root_params(const void* blob, size_t size, uint32_t reg, uint32_t sp
         return false;
     }
     std::vector<D3D12_ROOT_PARAMETER1> params(d.pParameters, d.pParameters + d.NumParameters);
+    D3D12_DESCRIPTOR_RANGE1 privateRange{};
+    if (volume_rule_asked()) fog_tail::extend(params.data(), d.NumParameters, privateRange);
     D3D12_ROOT_PARAMETER1 ours{};
     ours.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     ours.Descriptor = {reg, space, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
@@ -146,7 +151,7 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
                            uint32_t reg, uint32_t version, bool perEye, bool screenMasks, bool focusFlag,
                            bool mipBias) {
     // The options the twin rewrite runs with (twin_shaders), hashed: a change to them names new files too.
-    char options[128];
+    char options[160];
     std::snprintf(options, sizeof(options),
                   perEye      ? "per-eye-pair flag array view first1 s%u r%u"
                   : focusFlag ? "stereo-quad flag array view first2 s%u r%u"
@@ -173,6 +178,8 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // (skyown2: the sky's own map per eye, rows 11 and 13, a half-written pair none; only a session that asked)
     if (sky_own_rule_asked())
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " skyown2");
+    if (volume_rule_asked())
+        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " stereo-volume-2");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
@@ -403,7 +410,8 @@ void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, ui
 // The sky eye fix: a twin's remapped samples, why none, and why the rule was refused, beside its shaders.
 std::string sky_text(const TwinShaders& t) {
     return "sky " + std::to_string(t.skySamples) + "\nwhy " + t.skyWhy + "\nrefused " + t.skyRefused + "\n" +
-           (sky_own_rule_asked() ? "own " + std::to_string(t.skyOwnHandles) + "\n" : std::string());
+           (sky_own_rule_asked() ? "own " + std::to_string(t.skyOwnHandles) + "\n" : std::string()) +
+           (volume_rule_asked() ? "volume " + std::to_string(int(t.volumeRead)) + "\n" : std::string());
 }
 bool sky_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     std::istringstream in(std::string(bytes.begin(), bytes.end()));
@@ -414,7 +422,15 @@ bool sky_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
         std::getline(in, *text);
         if (!text->empty() && (*text)[0] == ' ') text->erase(0, 1);
     }
-    return !sky_own_rule_asked() || ((in >> word >> t.skyOwnHandles) && word == "own" && t.skyOwnHandles >= 0);
+    if (sky_own_rule_asked() && (!(in >> word >> t.skyOwnHandles) || word != "own" || t.skyOwnHandles < 0))
+        return false;
+    t.volumeRead = false;
+    if (volume_rule_asked()) {
+        std::string value;
+        if (!(in >> word >> value) || word != "volume" || (value != "0" && value != "1")) return false;
+        t.volumeRead = value == "1";
+    }
+    return true;
 }
 // One line a pixel shader and twin kind: what the sky rule did in its twin (or why not), when it met a sky.
 std::mutex skySaidLock;
@@ -519,6 +535,8 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         po.firstFocusViewport = perEye ? 1 : 2;
         po.linkedVs = t.vs.data();
         po.linkedVsSize = t.vs.size();
+        po.volumeTaps = static_cast<uint8_t>(
+            !perEye && volume_rule_asked() ? fog_native::taps(live_hash(ps.pShaderBytecode, ps.BytecodeLength)) : 0);
         po.screenMasks = screenMasks;
         po.maskProducer = screenMasks && perEye;  // (the producer is a per-eye pass)
         po.mipBias = mipBias;
@@ -600,6 +618,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         t.readsNotAtPos = p.readsNotAtPos;
         t.readsWhy = p.readsWhy;
         t.readsAt = p.readsAt;
+        t.volumeRead = p.volumeRead;
         t.skySamples = p.skySamples;
         t.skyOwnHandles = p.skyOwnHandles;
         if (po.skyEye && !p.skyWhy.empty()) t.skyWhy = p.skyWhy;

@@ -380,7 +380,8 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
 uint32_t declared_rows(const Options& o) {
     if (o.transform != Transform::kPixelFocusToEye) return kRemapRows;
     // (a producer: row 15.zw too; screen tiles: 15.xy)
-    return o.screenMasks || o.maskProducer || o.screenTiles || o.screenReads || o.skyEye ? kMaskRows : kRemapRows;
+    return o.screenMasks || o.maskProducer || o.screenTiles || o.screenReads || o.skyEye || o.volumeTaps ? kMaskRows
+                                                                                                         : kRemapRows;
 }
 
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
@@ -3742,6 +3743,45 @@ bool sky_eye_reads(Module& m, const EyeUvSamples& sites, int inputId, const Opti
     return true;
 }
 
+// ACE stereo lighting uses two haze samples and a separate 3D scattering volume.
+// Follow the bounded descriptor lookup. An unfamiliar or ambiguous chain stays untouched.
+std::vector<size_t> volume_samples(const Module& m, const Body& body) {
+    std::vector<size_t> found;
+    auto rhs = [&](size_t i) {
+        const auto& l = m.lines[i];
+        const auto at = l.find(" = ");
+        return at == std::string::npos ? Inst{} : parse_inst(l.substr(at + 3));
+    };
+    auto defines = [&](size_t i, const std::string& v) { return trim(m.lines[i]).find(v + " = ") == 0; };
+    for (size_t i = body.begin + 6; i < body.end; ++i) {
+        if (m.lines[i].find("@dx.op.sampleLevel.f32(") == std::string::npos) continue;
+        const auto sample = rhs(i), handle = rhs(i - 1), add = rhs(i - 2), sel = rhs(i - 3), cmp = rhs(i - 4);
+        if (sample.args.size() != 11 || sample.args[3] == "undef" || sample.args[7] != "0" ||
+            sample.args[10] != "0.000000e+00" || sample.args[5] == "undef" || sample.args[6] != "undef" ||
+            handle.fn != "dx.op.createHandle" || handle.args.size() != 5 || handle.args[1] != "0" ||
+            handle.args[2] != "1" || !defines(i - 1, sample.args[1]) || add.op != "add" || add.args.size() != 2 ||
+            add.args[1] != "0" || !defines(i - 2, handle.args[3]) || sel.op != "select" || sel.args.size() != 3 ||
+            sel.args[2] != "1" || !defines(i - 3, add.args[0]) || cmp.op != "icmp" || cmp.args.size() != 2 ||
+            cmp.args[0] != sel.args[1] || !defines(i - 4, sel.args[0]) ||
+            m.lines[i - 4].find("icmp ult") == std::string::npos)
+            continue;
+        bool volume = false, depth = false;
+        for (size_t j = i - 5; j > body.begin && i - j <= 35; --j) {
+            if (m.lines[j].find("@dx.op.cbufferLoadLegacy.i32(") != std::string::npos &&
+                m.lines[j].find(", i32 95)") != std::string::npos)
+                depth = true;
+            if (!defines(j, sel.args[1])) continue;
+            const auto extract = rhs(j), load = rhs(j - 1);
+            volume = extract.op == "extractvalue" && extract.args.size() == 2 && extract.args[1] == "3" &&
+                     defines(j - 1, extract.args[0]) && load.fn == "dx.op.cbufferLoadLegacy.i32" &&
+                     load.args.size() == 3 && load.args[2] == "90";
+        }
+        if (!volume || !depth) continue;
+        found.push_back(i);
+    }
+    return found;
+}
+
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;
     Module m;
@@ -4083,6 +4123,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         const bool skyStereo = o.firstFocusViewport != 1;  // (a per-eye twin's buffer holds its draw's eye)
         if (!skySites.lines.empty())
             for (int k = 0; k < (skyStereo ? 4 : 2); ++k) rowList.push_back(kSkyRow + k);
+        std::vector<size_t> fogSites;
+        if (o.volumeTaps && skyStereo && readsXy && declared_rows(o) == kMaskRows) {
+            fogSites = volume_samples(m, body);
+            if (fogSites.size() != o.volumeTaps) fogSites.clear();
+        }
+        if (!fogSites.empty() && std::find(rowList.begin(), rowList.end(), kSkyRow) == rowList.end())
+            rowList.push_back(kSkyRow);
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;
@@ -4193,6 +4240,73 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                           : std::string();
             if (!sky_eye_reads(m, skySites, skyInput, o, b, rows, eye1, edit, decls, r)) return r;
         }
+        if (!fogSites.empty()) {
+            const auto& f = rows.v[kSkyRow];
+            const std::string rightEye =
+                viewIdVs ? right
+                         : b.emit("fogeye", "icmp ne i32 " + b.emit("fogbit", "and i32 " + viewIndex + ", 1") + ", 0");
+            const auto leftSrv = b.emit("fogleft", "bitcast float " + f[1] + " to i32");
+            const auto rightSrv = b.emit("fogright", "bitcast float " + f[2] + " to i32");
+            const auto valid = b.emit(
+                "fogon", "and i1 " + rightEye + ", " + b.emit("fogrow", "fcmp oeq float " + f[0] + ", 0.000000e+00"));
+            const auto inRange = b.emit(
+                "fogok", "and i1 " +
+                             b.emit("fogset", "icmp eq i32 " + b.emit("fogreserved", "and i32 " + rightSrv + ", -3") +
+                                                  ", 393693") +
+                             ", " + b.emit("foglimit", "icmp ult i32 " + rightSrv + ", 393696"));
+            const auto enabled = b.emit("fogenabled", "and i1 " + valid + ", " + inRange);
+            if (!m.has("@dx.op.textureLoad.f32("))
+                decls.push_back(
+                    "declare %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32, %dx.types.Handle, i32, i32, i32, i32, "
+                    "i32, i32, i32) nounwind readonly");
+            for (const size_t fogSite : fogSites) {
+                const size_t at = fogSite - 1;
+                if (edit.replace.count(at) || edit.replace.count(fogSite)) {
+                    r.error = "overlapping volume rewrite";
+                    return r;
+                }
+                std::string src = m.lines[at], ln = m.lines[fogSite];
+                const auto handle = parse_inst(src.substr(src.find(" = ") + 3)),
+                           op = parse_inst(ln.substr(ln.find(" = ") + 3));
+                const auto& index = handle.args[3];
+                const auto& u = op.args[3];
+                auto& before = edit.before[at];
+                auto ins = [&](const char* name, const std::string& expr) {
+                    const auto id = b.tmp(name);
+                    before.push_back("  " + id + " = " + expr);
+                    return id;
+                };
+                const auto hit =
+                    ins("foghit", "and i1 " + enabled + ", " + ins("fogeq", "icmp eq i32 " + index + ", " + leftSrv));
+                // The scatter gate is uniform over the whole dispatch. A missed output or depth leaves
+                // alpha at -1. Probe a single unfiltered voxel so neither interpolation nor atlas U can
+                // hide that sentinel. Inactive lanes use only the original sample's descriptor.
+                const auto probeIndex = ins("fogprobe", "select i1 " + hit + ", i32 " + rightSrv + ", i32 " + index);
+                const auto probe =
+                    ins("foghandle", "call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 1, i32 " +
+                                         probeIndex + ", i1 true)");
+                const auto voxel =
+                    ins("fogvoxel", "call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle " +
+                                        probe + ", i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0)");
+                const auto alpha = ins("fogalpha", "extractvalue %dx.types.ResRet.f32 " + voxel + ", 3");
+                const auto written = ins("fogwritten", "fcmp oge float " + alpha + ", 0.000000e+00");
+                const auto use = ins("foguse", "and i1 " + hit + ", " + written);
+                const auto mapped = ins("fogsrv", "select i1 " + use + ", i32 " + rightSrv + ", i32 " + index);
+                // A shared SPS rectangle produces atlas U in the right half. Already-local reads stay local.
+                const auto atlas = ins("fogatlas", "fcmp oge float " + u + ", 1.000000e+00");
+                const auto sub = ins("fogsub", "fsub float " + u + ", 1.000000e+00");
+                const auto out = ins("fogout", "select i1 " + ins("fogmove", "and i1 " + use + ", " + atlas) +
+                                                   ", float " + sub + ", float " + u);
+                if (!replace_call_args(src, {{3, mapped}, {4, "true"}}) || !replace_call_args(ln, {{3, out}})) {
+                    r.error = "native volume lookup";
+                    return r;
+                }
+                edit.replace[at] = src;
+                edit.replace[fogSite] = ln;
+            }
+            r.volumeRead = true;
+        }
+
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, !viewIdVs, readsXy || viewIdVs || !skySites.lines.empty(), false, false, viewIdVs,
                          declared_rows(o), types, decls);
@@ -4505,6 +4619,7 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.readsNotAtPos = edit.readsNotAtPos;
     r.readsWhy = edit.readsWhy;
     r.readsAt = edit.readsAt;
+    r.volumeRead = edit.volumeRead;
     r.skySamples = edit.skySamples;
     r.skyOwnHandles = edit.skyOwnHandles;
     r.skyWhy = edit.skyWhy;
@@ -4593,4 +4708,81 @@ std::vector<uint8_t> compile_hlsl(const std::string& source, const std::vector<s
     return std::vector<uint8_t>(p, p + object->GetBufferSize());
 }
 
+}  // namespace simqvfr::dxil
+
+// Duplicate the known scatter store for a qualified output.
+namespace simqvfr::dxil {
+std::vector<uint8_t> fog_mirror_cs(const uint8_t* data, size_t len, uint32_t original, uint32_t extra, uint32_t depth,
+                                   uint32_t reg, uint32_t space, std::string& error) {
+    error = "unsupported scatter";
+    if (!data || len != 4600 || original <= 1 || original >= 131072 || extra < 131072 || extra >= 1000000 ||
+        (depth != 128 && depth != 160))
+        return {};
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < len; ++i) h = (h ^ data[i]) * 1099511628211ull;
+    if (h != 0x5698b674822de8bdull) return {};
+    auto ir = disassemble(data, len, &error);
+    Module module;
+    module.load(ir);
+    Options version;
+    version.lowerValidatorVersion = true;
+    std::string notes;
+    if (!check_valver(module, version, notes, error)) return {};
+    if (!notes.empty() && (dxc_load().validatorMajor != 1 || dxc_load().validatorMinor < 8)) return {};
+    version.reg = reg;
+    version.space = space;
+    Entry entry;
+    int range = -1;
+    if (!read_entry(module, entry, error) || entry.stage != "cs" ||
+        !add_remap_cbuffer(module, entry, version, range, error))
+        return {};
+    std::vector<std::string> prologue;
+    Builder builder(prologue);
+    Rows rows;
+    emit_cbuffer(builder, entry, version, range, {0}, rows);
+    prologue.push_back("  %sq.enabled = fcmp oeq float " + rows.v[0][0] + ", 1.000000e+00");
+    add_declarations(module, entry, false, false, false, false);
+    Body body;
+    if (!find_body(module, entry, body, error)) return {};
+    ir = apply(module, body, Edit{}, prologue);
+    auto store = ir.find("  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %13,");
+    if (store == std::string::npos || ir.find("  call void @dx.op.textureStore", store + 1) != std::string::npos)
+        return {};
+    auto end = ir.find('\n', store);
+    if (end == std::string::npos) return {};
+    auto copy = ir.substr(store, end - store);
+    copy.replace(copy.find("%13,"), 3, "%sq.extra");
+    std::string code = "  %sq.right = icmp eq i32 %11, " + std::to_string(original) + "\n";
+    code += "  %sq.depth = icmp eq i32 %18, " + std::to_string(depth) + "\n";
+    code +=
+        "  %sq.match = and i1 %sq.right, %sq.depth\n  %sq.ok = and i1 %sq.enabled, %sq.match\n  br i1 %sq.ok, label "
+        "%sq.write, label %sq.done\nsq.write:\n";
+    code += "  %sq.extra = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 " +
+            std::to_string(extra) + ", i1 false)\n";
+    code += copy + "\n  br label %sq.done\nsq.done:\n";
+    ir.insert(end + 1, code);
+    unsigned count = 0;
+    for (size_t p = 0; (p = ir.find(", %22 ]", p)) != std::string::npos; ++count) ir.replace(p, 7, ", %sq.done ]");
+    if (count != 6) {
+        error = "scatter loop";
+        return {};
+    }
+    ComPtr<IDxcAssembler> assembler;
+    ComPtr<IDxcOperationResult> assembled;
+    auto text = blob_of(ir.data(), ir.size(), DXC_CP_UTF8);
+    HRESULT status = E_FAIL;
+    ComPtr<IDxcBlob> out;
+    if (!text || FAILED(dxc().compilerCreate(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler))) ||
+        FAILED(assembler->AssembleToContainer(text.Get(), &assembled)) || !assembled ||
+        FAILED(assembled->GetStatus(&status)) || FAILED(status) || FAILED(assembled->GetResult(&out)) || !out) {
+        error = "scatter assembly: " + error_text(assembled.Get());
+        return {};
+    }
+    auto begin = static_cast<const uint8_t*>(out->GetBufferPointer());
+    std::vector<uint8_t> result(begin, begin + out->GetBufferSize());
+    bool ran = false;
+    error = validate(result, true, ran);
+    if (!ran || !error.empty()) return {};
+    return result;
+}
 }  // namespace simqvfr::dxil

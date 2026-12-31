@@ -9,6 +9,8 @@
 #include "engine/multiview/leave_out.h"
 #include "engine/multiview/pipelines.h"
 #include "engine/multiview/sky_eye.h"
+#include "engine/multiview/fog_tail.h"
+
 #include "engine/twin_boost.h"
 #include "games/game_notice.h"
 #include "lang.h"
@@ -82,6 +84,8 @@ HRESULT root_made(ID3D12Device* d, UINT node, const void* blob, SIZE_T size, REF
             rootMasks.erase(static_cast<ID3D12RootSignature*>(*out));
         ReleaseSRWLockExclusive(&rootLock);
     }
+    if (volume_rule_asked() && out && *out && riid == __uuidof(ID3D12RootSignature))
+        fog_tail::certify(static_cast<ID3D12RootSignature*>(*out), appended.data(), appended.size(), index);
     bump(kRootsAppended);
     if (opts.screenMasks && say(kSayMaskTable, 6))
         logf("d3d12 multiview: screen masks: root signature %p: %s", out ? *out : nullptr,
@@ -319,6 +323,7 @@ void make_flag_twin(Job& job) {
     AcquireSRWLockExclusive(&twinLock);
     if (const auto it = twins.find(job.game); it != twins.end() && it->second == job.twin) {
         job.twin->writesUav = vsUav == 1 || psUav == 1 ? 1 : vsUav == 0 && psUav == 0 ? 0 : -1;
+        job.twin->flagVolume = f.volumeRead;
         job.twin->flagSky = f.skySamples;  // (split draws: their eyes by this twin too, sky eye fix)
         job.twin->flagPso.store(pso, std::memory_order_release);
         published = true;

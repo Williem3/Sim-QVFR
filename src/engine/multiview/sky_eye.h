@@ -79,10 +79,21 @@ bool sky_eye_fix_on();
 bool sky_eye_rule_asked();
 // [experiment] ace_multiview_sky_own_map asked at launch (the twins' own-map lookup; live after that).
 bool sky_own_rule_asked();
+bool volume_rule_asked();
 bool sky_eye_remapping();
 // Each eye's remap rows (logic_sky_eye.h SkyRemap::h; [0] 0: the game's read) as frame() writes them in rows 10-13,
 // and the line for a change of the key.
 void sky_eye_rows(float (&h)[2][8]);
+void fog_snapshot(uint32_t slot, unsigned row, const float* data);
+void fog_disposed(uint64_t);
+void fog_reset(List*, const ListState&);
+D3D12_GPU_VIRTUAL_ADDRESS fog_rows(List*, ListState&);
+void fog_execute(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*,
+                 const std::function<void(UINT, ID3D12CommandList* const*, UINT)>&);
+void fog_publish(uint32_t slot, float (&h)[2][8]);
+void mirror_note(const D3D12_SHADER_BYTECODE&);
+bool mirror_scatter(List*, ListState&, UINT, UINT, UINT);
+void fog_observe(List*, ListState&, bool);
 
 }  // namespace impl
 }  // namespace simqvfr::mv12

@@ -368,6 +368,7 @@ void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     // (and ace_multiview_leave_out's graphics record: its shaders would name this one instead of its cs; the stream
     // route's note_pipeline after this keeps a compute stream's own)
     if (object && !ownCalls) leave_out_forget(object);
+    if (object && !ownCalls) mirror_note(cs);
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
     if (object && !ownCalls && opts.liveEyes) live_pipe_note(object, {}, {}, cs);
     if (object && !ownCalls && opts.aaTrace) aa_trace_keep(cs);

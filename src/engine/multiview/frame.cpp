@@ -518,6 +518,7 @@ void frame(const Geometry& given) {
     static_assert(
         dxil::kMaskValueRow * 4 + dxil::kMaskSlots <= dxil::kSkyRow * 4 && dxil::kSkyRow + 4 == dxil::kTileLiveRow,
         "rows 10-13 hold no slot's value");
+    fog_publish(next, skyRows);
     int skyEye = -1;  // (-1: both eyes; 0 or 1: a per-eye buffer's)
     const auto live_row = [&rows, &tileRow, &skyRows, &skyEye, readX, readY](float x, float y, bool focusRow = true) {
         for (int e = 0; e < 2; ++e)
@@ -537,12 +538,14 @@ void frame(const Geometry& given) {
         if (focus) {                              // (the flag-0 constants: none, the eye masks)
             live_row(maskX, maskY);
             std::memcpy(constantsMapped + (next * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes, rows, sizeof(rows));
+            if (volume_rule_asked()) fog_snapshot(next, 2, rows);
             mask_bits(rows, maskBits, maskValues);
             live_row(maskX, maskY);
         } else {
             live_row(0.0f, 0.0f, false);  // (the eyes' own: never read in an eye; as remap_rows left them, 0)
         }
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
+        if (volume_rule_asked()) fog_snapshot(next, focus, rows);
         if (!focus) sky_rows_test_hook();  // (the tests: pairs let go in the middle of the copies)
     }
     for (int e = 0; e < 2; ++e) {

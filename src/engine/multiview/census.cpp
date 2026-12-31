@@ -375,7 +375,9 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         // (live gpu time: an eye dispatch cut to the region, or run by its twin, with the patches before it)
         const uint64_t twins0 = liveTwinDispatches.load(std::memory_order_relaxed);
         const uint32_t timed = lx != x || ly != y ? lg_begin(l) : 0;
-        live_call(l, s, true, [&] { dispatchOriginal(l, lx, ly, z); });
+        live_call(l, s, true, [&] {
+            if (lx != x || ly != y || !mirror_scatter(l, s, lx, ly, z)) dispatchOriginal(l, lx, ly, z);
+        });
         lg_end(l, timed, liveTwinDispatches.load(std::memory_order_relaxed) != twins0 ? kLgTwinDispatch : kLgCutDispatch);
         lg_call_done(l);
         dprobe_after(l, s, lx, ly, z);  // (only a dispatch dprobe_before took: else nothing)
@@ -405,6 +407,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     if (opts.screenMasks) ao_dispatch(l, s, x, y, z);  // (focus screen masks: a compute producer's dispatch named)
     if (mask_writers_on()) mask_writer_dispatch(l, s);
     if (opts.aaTrace) aa_trace_dispatch(l, s);  // (a traced or asked-for compute pass: its shader and arguments)
+    fog_observe(l, s, true);
     if (skyGridsN.load(std::memory_order_relaxed)) sky_grid_dispatch(l, s, x, y);  // (a ray grid's rows copied)
     if (skyDerivedN.load(std::memory_order_relaxed)) sky_any_dispatch(l, s, x, y);  // (a pass over the grid's maps)
 }

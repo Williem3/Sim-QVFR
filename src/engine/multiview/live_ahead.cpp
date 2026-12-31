@@ -6,6 +6,7 @@
 // key off stays in place whole; one started with it on takes our list at its first patch moved (or stays in place when
 // none can be had). The key off costs the counting.
 #include "engine/multiview/live_ahead.h"
+#include "engine/multiview/fog_ticket.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/deferred_capture.h"
@@ -245,7 +246,7 @@ bool live_ahead_patch(List* l, ListState& s, D3D12_GPU_VIRTUAL_ADDRESS src, uint
     aheadN.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
-bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
+bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds, UINT beforeWriter) {
     if (!recsWithLists.load(std::memory_order_relaxed)) return false;  // (none of ours: as given, nothing taken)
     // (which lists of the batch have a list of ours: closed now if still open, under the lists' lock as the hook
     // reads their states)
@@ -255,6 +256,7 @@ bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* 
         std::lock_guard<std::mutex> guard(recLock);
         AcquireSRWLockShared(&listLock);
         for (UINT i = 0; i < n; ++i) {
+            if (fog_ticket::private_barrier(i, beforeWriter)) continue;
             const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
             if (it == lists.end() || !it->second) continue;
             const auto r = recs.find(it->second.get());
@@ -282,7 +284,8 @@ bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* 
     for (UINT i = 0; i < n; ++i) {
         if (!ours[i]) continue;
         const UINT upTo = after ? i + 1 : i;  // (the control: the game's list first)
-        if (upTo > start) executeOriginal(q, upTo - start, cmds + start);
+        const UINT prefix = fog_ticket::take_prefix(start, upTo);
+        if (prefix) executeOriginal(q, prefix, cmds + upTo - prefix);
         // (its fence on this queue, made at its first run here: none can be had, or too many queues: not run, the
         // game's list reads its slots unwritten: counted as not closed)
         ID3D12Fence* fence = nullptr;
@@ -308,7 +311,6 @@ bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* 
         ID3D12CommandList* one[] = {ours[i]->list.Get()};
         executeOriginal(q, 1, one);
         q->Signal(fence, value);
-        start = upTo;
         preLists.fetch_add(1, std::memory_order_relaxed);
     }
     if (n > start) executeOriginal(q, n - start, cmds + start);

@@ -43,6 +43,10 @@
 
 namespace simqvfr::dxil {
 
+// Duplicate the recognized scatter store to the private UAV. Refuse unknown shader layouts.
+std::vector<uint8_t> fog_mirror_cs(const uint8_t* data, size_t len, uint32_t original, uint32_t extra, uint32_t depth,
+                                   uint32_t reg, uint32_t space, std::string& error);
+
 inline constexpr uint32_t kRemapSpace = 999;
 inline constexpr uint32_t kRemapRegister = 0;
 inline constexpr uint32_t kRemapRows = 7;
@@ -163,6 +167,7 @@ struct Options {
     // held at 1/1024 or more); a = 0 the game's read. Behind a view-instanced twin refused (a periphery pixel's eye
     // isn't known there).
     bool skyEye = false;
+    uint8_t volumeTaps = 0;  // ACE stereo lighting, qualified native pair only
     // ... and the sky's own map per eye (with skyEye, a stereo twin): each of those samples whose texture is a bindless
     // index reads, in the right eye and its focus view, the index paired with the game's in rows 11 and 13 ((left,
     // right) x 4, bit patterns) where no remap is in force (10.x and 12.x 0); an index in no pair, and the left eye, as
@@ -213,6 +218,7 @@ struct Result {
     int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
     std::string readsWhy;
     std::vector<MaskRead> readsAt;  // ... where each rewritten read's index is (slot unused)
+    bool volumeRead = false;
     int skySamples = 0;             // Options::skyEye: the samples remapped, or why none
     int skyOwnHandles = 0;          // Options::skyOwnMap: the bindless handles of those samples that look up a pair
     std::string skyWhy;
@@ -236,6 +242,7 @@ struct IrEdit {
     int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
     std::string readsWhy;
     std::vector<MaskRead> readsAt;
+    bool volumeRead = false;
     int skySamples = 0;
     int skyOwnHandles = 0;
     std::string skyWhy;

@@ -27,7 +27,7 @@ bool live_ahead_patch(List* l, ListState& s, D3D12_GPU_VIRTUAL_ADDRESS src, uint
 // The game's submission: our list (closed here if still open) run before each list that has one, in an
 // ExecuteCommandLists of its own (the game's batch split around them). False: none (the caller submits the batch as
 // given; with none of ours anywhere it returns at once).
-bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
+bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds, UINT beforeWriter = UINT_MAX);
 // Each second: the patches by source, and how many went ahead; recordings gone let go, another device's lists freed.
 void live_ahead_second();
 

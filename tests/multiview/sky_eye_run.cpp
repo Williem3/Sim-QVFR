@@ -17,7 +17,7 @@ namespace mv12test {
 namespace {
 
 constexpr char kGridCs[] = R"(
-cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 dx; float p2; float3 dy; uint n;
+cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 gridDx; float p2; float3 dy; uint n;
                            float4 r4; float4 para; };
 RWTexture2D<float4> map : register(u1);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
@@ -26,13 +26,13 @@ RWTexture2D<float4> map : register(u1);
         const float2 q = float2(id.xy) / para.y - 1;
         ray = float3(q.x, 0.5 - dot(q, q) * 0.5, q.y);
     } else {
-        ray = origin + float(id.x) * dx + float(id.y) * dy;
+        ray = origin + float(id.x) * gridDx + float(id.y) * dy;
     }
     map[id.xy] = float4(normalize(ray) * 0.5 + 0.5, 1);
 })";
 // The grid writing a structured buffer through a root UAV: its map's size is nothing the service follows.
 constexpr char kGridBufferCs[] = R"(
-cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 dx; float p2; float3 dy; uint n;
+cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 gridDx; float p2; float3 dy; uint n;
                            float4 r4; float4 para; };
 RWStructuredBuffer<float4> map : register(u1);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
@@ -40,7 +40,7 @@ RWStructuredBuffer<float4> map : register(u1);
     if (para.x != 0) {
         ray = float3(id.x, 0, 1);
     } else {
-        ray = origin + float(id.x) * dx + float(id.y) * dy;
+        ray = origin + float(id.x) * gridDx + float(id.y) * dy;
     }
     map[id.y * 64 + id.x] = float4(normalize(ray) * 0.5 + 0.5, 1);
 })";
@@ -486,7 +486,7 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
 // (two 3D, two 2D), a set of them per frame in flight; the sky reading one grid's two 2D maps by the indices in its
 // pass row 89 (skyInscatterMapIndex, skyOutscatterMapIndex).
 constexpr char kAceGridCs[] = R"(
-cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 dx; float p2; float3 dy; uint n;
+cbuffer S : register(b1) { float3 origin; float p0; float3 pos; float p1; float3 gridDx; float p2; float3 dy; uint n;
                            float4 r4; float4 para; };
 RWTexture3D<float4> inScatter : register(u0);
 RWTexture2D<float4> inScatterSky : register(u1);
@@ -498,7 +498,7 @@ RWTexture2D<float4> outScatterSky : register(u3);
         const float2 q = float2(id.xy) / para.y - 1;
         ray = float3(q.x, 0.5 - dot(q, q) * 0.5, q.y);
     } else {
-        ray = origin + float(id.x) * dx + float(id.y) * dy;
+        ray = origin + float(id.x) * gridDx + float(id.y) * dy;
     }
     const float3 d = normalize(ray);
     inScatterSky[id.xy] = float4(d * 0.5 + 0.5, 1);

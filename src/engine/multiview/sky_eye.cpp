@@ -1,11 +1,17 @@
+#include "engine/multiview/fog_ticket.h"
+#include "engine/multiview/deferred_capture.h"
+#include "engine/multiview/native_fog.h"
 // The sky's shared ray grid against both eyes (sky_eye.h). A compute pass that writes a grid of view rays and a stereo
 // sky that reads its map at each eye's own screen UV are found by structure (dxil_sky.h) on the workers. Once a frame
 // a dispatch of ours copies the grid's rows (at its dispatch) and both eyes' projection rows (at a sky draw) out of
 // the game's root constant buffers by address into our buffer, then into our readback buffer (never a Map of the
 // game's upload memory: AMD's write-combined rule). Read kSkyLag frames later (a stamp says each copy landed), the
-// grid is measured against each eye (logic_sky_eye.h) and the verdict logged once and on a change. Diagnostic only:
-// the picture is the game's. (recon: ace/four-views-sky-eye)
+// grid is measured against each eye (logic_sky_eye.h). ACE also samples the volume producers and readers to
+// qualify a private right-eye grid. Its index stays disabled until submission proves the writer runs first.
 #include "engine/multiview/sky_eye.h"
+#include "engine/multiview/fog_tail.h"
+
+#include "engine/multiview/resource_guard.h"
 #include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/display_tail.h"
@@ -16,6 +22,7 @@
 #include "engine/multiview/logic_sky_eye.h"
 #include "engine/multiview/view_records.h"
 #include "engine/multiview/pipelines.h"
+#include "engine/multiview/twins.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/dxil_sky.h"
 
@@ -44,6 +51,10 @@ std::atomic<bool> skyOwn{false};
 std::atomic<int> skyOwnAtLaunch{-1};
 std::atomic<const char*> skyOwnFrom{"set in the ini"};  // (where its value came from: the lines')
 std::atomic<bool> ownInRows{false};  // (the rows sky_eye_rows wrote last hold the own map's pairs)
+std::atomic<bool> volumeGame{false};
+bool volume_rule_asked() {
+    return volumeGame.load(std::memory_order_relaxed) && sky_own_rule_asked();
+}
 bool sky_own_rule_asked() {
     return skyOwnAtLaunch.load(std::memory_order_relaxed) == 1;
 }
@@ -492,6 +503,18 @@ void drop_objects() {
     chainOpen.store(true, std::memory_order_relaxed);
 }
 
+// Only the owner queue ever touches the aliased grid. There are no private queue dependencies.
+struct FogFlow {
+    std::mutex submit;
+    ComPtr<ID3D12CommandQueue> owner;
+    std::atomic<bool> stopped{false}, ready{false};
+    const void* writer = nullptr;
+    ID3D12CommandQueue* writerQueue = nullptr;
+    uint64_t writerGeneration = 0, writerFrame = 0;
+    UINT writerIndex = 0;
+};
+FogFlow flow;
+
 bool cap_setup() {
     if (cap.ready.load(std::memory_order_acquire) && cap.device == device.Get()) return true;
     std::lock_guard<std::mutex> lock(cap.setupLock);
@@ -602,7 +625,12 @@ D3D12_GPU_VIRTUAL_ADDRESS root_cbv(List* l, const ListState& s, bool compute, ui
 // Our copy of `n` rows of the buffer at `va` into the slot's bytes at `at`, stamped with frame `f`; the list's
 // compute state (and the pipeline) put back.
 void copy_rows(List* l, ListState& s, D3D12_GPU_VIRTUAL_ADDRESS va, const int* rows, uint32_t n, uint32_t slot,
-               uint32_t at, uint64_t f) {
+               uint32_t at, uint64_t f, ID3D12Resource* buffer = nullptr, ID3D12Resource* readback = nullptr) {
+    const bool privateSample = buffer != nullptr;
+    if (!privateSample) {
+        buffer = cap.buffer.Get();
+        readback = cap.readback.Get();
+    }
     uint32_t k[kSkyConstants] = {};
     for (uint32_t i = 0; i < n && i < 16; ++i) k[i] = static_cast<uint32_t>(rows[i] >= 0 ? rows[i] : 0);
     k[16] = slot * kSkySlotBytes + at, k[17] = n, k[18] = static_cast<uint32_t>(f),
@@ -613,13 +641,13 @@ void copy_rows(List* l, ListState& s, D3D12_GPU_VIRTUAL_ADDRESS va, const int* r
     l->SetComputeRootSignature(cap.root.Get());
     l->SetComputeRootConstantBufferView(0, va);
     l->SetComputeRoot32BitConstants(1, kSkyConstants, k, 0);
-    l->SetComputeRootUnorderedAccessView(2, cap.buffer->GetGPUVirtualAddress());
+    l->SetComputeRootUnorderedAccessView(2, buffer->GetGPUVirtualAddress());
     l->Dispatch(1, 1, 1);
     D3D12_RESOURCE_BARRIER b{};
-    b.Transition = {cap.buffer.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    b.Transition = {buffer, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     l->ResourceBarrier(1, &b);
-    l->CopyBufferRegion(cap.readback.Get(), uint64_t(slot) * kSkySlotBytes, cap.buffer.Get(),
-                        uint64_t(slot) * kSkySlotBytes, kSkySlotBytes);
+    const uint64_t offset = privateSample ? at : uint64_t(slot) * kSkySlotBytes;
+    l->CopyBufferRegion(readback, offset, buffer, offset, privateSample ? (n + 1) * 16 : kSkySlotBytes);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     l->ResourceBarrier(1, &b);
     restore_compute(l, s);
@@ -805,7 +833,7 @@ bool pairs_name(const void* resource);
 void drop_pairs(const void* resource, const char* why, bool late = false, bool say = true);
 // (the own map) the textures of the pairs in the rows (left, right each), lock-free: a release, a barrier or a draw
 // compares
-std::atomic<ID3D12Resource*> pairTex[8] = {};
+std::atomic<ID3D12Resource*> pairTex[10] = {};
 // (the own map) the textures whose release is followed for it (its own set, apart from F1b's `live`)
 SRWLOCK followLock = SRWLOCK_INIT;
 std::unordered_set<const void*> followedSet;
@@ -892,6 +920,37 @@ void watch_writes(List* l, const std::vector<DescRecord>& uavs) {
 }  // namespace
 
 namespace {
+
+// A sampled pair must link both injections to their scatter writes and to actual
+// game reads. Retain identifiers and creation stamps, never live COM references.
+struct FogPair {
+    UINT width = 0, height = 0, output = 0;
+    SourceAt range;
+    fog_native::Candidate eye[2];
+    uint64_t frame = 0;
+};
+static_assert(kFrames == 8);
+constexpr UINT fogTail = 999900, fogBase = 606208, fogUBase = 475136;
+FogPair learned;
+FogPair fogSlots[kFrames];
+fog_ticket::Slot proposed[kFrames];  // template only, never enables the shared constants
+fog_ticket::Proof current_scatter();
+bool fog_current(const FogPair& pair);
+
+void fog_clear(int only = -1) {
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        if (only >= 0 && i != static_cast<uint32_t>(only)) continue;
+        // Clearing a proposal must never change upload bytes used by a submitted list.
+        proposed[i] = {};
+        fogSlots[i] = {};
+    }
+    if (only < 0) {
+        learned = {};
+        pairTex[8].store(nullptr);
+        pairTex[9].store(nullptr);
+    }
+}
+
 void pair_tex_mirror(bool use) {  // (cap's lock held)
     for (int i = 0; i < 4; ++i) {
         const bool have = use && i < cap.ownN;
@@ -902,6 +961,7 @@ void pair_tex_mirror(bool use) {  // (cap's lock held)
 // Rows 11 and 13 of every frame slot's constants back to no pair (0xffffffff), at once: lists recorded with them and
 // not yet run read the game's index. Only while the rows hold the own map's pairs (else they are the stretch's).
 void rows_unpaired(int only = -1) {
+    fog_clear(only);
     if (!constantsMapped || !ownInRows.load(std::memory_order_relaxed)) return;
     const uint32_t none[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
     for (uint32_t slot = 0; slot < kFrames; ++slot) {
@@ -2939,9 +2999,852 @@ bool change_track(const ChangeIn& in, bool& hold, std::string& say, std::string&
 }
 }  // namespace
 
+namespace {
+fog_native::Candidate fog_view(const SourceAt& range, uint32_t ix, DescRecord& v) {
+    if (ix >= 131072 || !view_at(range, ix, v) || !v.resource || v.dim != D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+        v.format != DXGI_FORMAT_R16G16B16A16_FLOAT || !is_followed(v.resource))
+        return {};
+    return {reinterpret_cast<uintptr_t>(v.resource), ix, made_age(v.resource), slot_stamp(range, ix)};
+}
+bool fog_current(const FogPair& pair) {
+    if (!pair.frame || !volume_rule_asked() || !skyOwn.load(std::memory_order_relaxed)) return false;
+    DescRecord resolvedViews[2]{};
+    for (int i = 0; i < 2; ++i) {
+        if (!fog_native::same(pair.eye[i], fog_view(pair.range, pair.eye[i].index, resolvedViews[i]))) return false;
+        if (is_placed(resolvedViews[i].resource) && placedDrops.load(std::memory_order_relaxed) >= 2) return false;
+    }
+    return made_like(resolvedViews[0], resolvedViews[1]);
+}
+// One upload page holds a gate and three full CBVs per recording. Private readback
+// pairs never cross recordings until the prior submit is known to have completed.
+constexpr UINT kLaneCount = 64, kLaneBytes = 4 * kCbvBytes, kCaptureCount = 16;
+constexpr uint64_t kRowBudget = (1 + 2 * kCaptureCount) * 65536ull;
+static_assert(kLaneCount * kLaneBytes == 65536);
+std::mutex recordLock;
+std::atomic<uint64_t> liveToken[kLaneCount]{};
+uint64_t nextToken = 0;
+struct FogRecord {
+    fog_ticket::Lane life;
+    uint64_t token = 0, lastSample = 0, serial = 0;
+    UINT slot = UINT_MAX, capture = UINT_MAX;
+    bool writer = false, replay = false;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<List> before, after;
+    FogPair output;
+    uint64_t completed() const { return fence ? fence->GetCompletedValue() : 0; }
+    bool released(UINT i) {
+        if (liveToken[i].load() != token) life.list = nullptr;
+        return life.reusable(completed());
+    }
+};
+struct FogCapture {
+    ComPtr<ID3D12Resource> buffer, readback;
+    const uint8_t* mapped = nullptr;
+};
+struct FogArena {
+    // cap releases its own references on a device change. A closed capture can outlive it.
+    ComPtr<ID3D12RootSignature> captureRoot;
+    ComPtr<ID3D12PipelineState> capturePso;
+    ComPtr<ID3D12Resource> rows;
+    uint8_t* mapped = nullptr;
+    FogRecord records[kLaneCount];
+    FogCapture captures[kCaptureCount];
+    uint8_t snapshot[kFrames][3 * kCbvBytes]{};
+    uint32_t captured[kFrames]{};
+    bool create(ID3D12Device* d) {
+        D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                 0,
+                                 65536,
+                                 1,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_UNKNOWN,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_NONE};
+        D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD}, local{D3D12_HEAP_TYPE_DEFAULT},
+            down{D3D12_HEAP_TYPE_READBACK};
+        if (FAILED(d->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                              nullptr, IID_PPV_ARGS(&rows))) ||
+            !rows->GetGPUVirtualAddress() || FAILED(rows->Map(0, nullptr, reinterpret_cast<void**>(&mapped))) ||
+            !mapped)
+            return false;
+        for (auto& c : captures) {
+            void* ptr = nullptr;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(d->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &desc,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                  IID_PPV_ARGS(&c.buffer))) ||
+                !c.buffer->GetGPUVirtualAddress())
+                return false;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            if (FAILED(d->CreateCommittedResource(&down, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&c.readback))) ||
+                FAILED(c.readback->Map(0, nullptr, &ptr)) || !ptr)
+                return false;
+            c.mapped = static_cast<const uint8_t*>(ptr);
+        }
+        return true;
+    }
+};
+FogArena arena;
+bool fog_setup() {
+    if (flow.ready.load(std::memory_order_acquire)) return !flow.stopped.load();
+    std::lock_guard<std::mutex> lock(recordLock);
+    if (flow.stopped.load() || !device) return false;
+    if (flow.ready.load()) return true;
+    Own own;
+    auto* d = device.Get();
+    DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+    if (!memory_info(d, mi) || mi.Budget <= mi.CurrentUsage ||
+        mi.Budget - mi.CurrentUsage < kRowBudget + (128ull << 20) || !vram_room_for(d, kRowBudget, kVramProbe))
+        return false;
+    if (!arena.create(d)) {
+        vram_alive(nullptr, kVramProbe, kRowBudget);
+        arena = {};
+        flow.stopped.store(true);
+        log_line("d3d12 multiview: stereo volume declined private capture allocation");
+        return false;
+    }
+    arena.captureRoot = cap.root;
+    arena.capturePso = cap.pso;
+    vram_alive(arena.rows.Get(), kVramProbe, kRowBudget);
+    flow.ready.store(true, std::memory_order_release);
+    return true;
+}
+// recordLock held. The private-data release callback only changes an atomic token.
+// Replacing an older sentinel during Reset cannot retire a newer recording.
+FogRecord* fog_recording(List* l, ListState& s, uint64_t f, bool sample = false) {
+    if (!s.recordGen || !arena.rows || flow.stopped.load()) return nullptr;
+    bool used[kCaptureCount]{};
+    UINT available = UINT_MAX;
+    if (s.fogLane == UINT_MAX || sample) {
+        for (UINT i = 0; i < kLaneCount; ++i) {
+            auto& rec = arena.records[i];
+            if (rec.released(i) && (!rec.lastSample || f > rec.lastSample + kSkyLag)) {
+                rec.capture = UINT_MAX;
+                if (available == UINT_MAX) available = i;
+            }
+            if (rec.capture < kCaptureCount) used[rec.capture] = true;
+        }
+    }
+    if (s.fogLane == UINT_MAX) {
+        if (available == UINT_MAX) return nullptr;
+        auto& rec = arena.records[available];
+        Own own;
+        if (!rec.fence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&rec.fence))))
+            return nullptr;
+        const uint64_t token = (++nextToken) * kLaneCount + available;
+        liveToken[available].store(token);
+        if (!attach_sentinel(l, kKindFogList, token)) return nullptr;
+        rec.token = token;
+        rec.life = {l, s.recordGen, 0, {}};
+        rec.slot = UINT_MAX;
+        rec.lastSample = 0;
+        rec.writer = rec.replay = false;
+        rec.before.Reset();
+        rec.after.Reset();
+        rec.allocator.Reset();
+        std::memset(arena.mapped + available * kLaneBytes, 0, kLaneBytes);
+        s.fogLane = available;
+        s.fogParticipant = true;
+    }
+    if (s.fogLane >= kLaneCount) return nullptr;
+    auto& rec = arena.records[s.fogLane];
+    if (!rec.life.matches(l, s.recordGen) || rec.life.ticket.sealed || liveToken[s.fogLane].load() != rec.token)
+        return nullptr;
+    if (sample) {
+        if (rec.lastSample && rec.lastSample != f) return nullptr;
+        if (rec.capture == UINT_MAX) {
+            for (UINT i = 0; i < kCaptureCount; ++i)
+                if (!used[i]) {
+                    rec.capture = i;
+                    break;
+                }
+            if (rec.capture == UINT_MAX) return nullptr;
+        }
+        rec.lastSample = f;
+    }
+    return &rec;
+}
+// The two quality layouts share one physical allocation.
+// Four descriptors are carved out of the layer's existing tail before the ring is initialized.
+struct FogMirror {
+    std::mutex lock;
+    std::vector<uint8_t> bytes;
+    ComPtr<ID3D12Heap> memory;
+    ComPtr<ID3D12DescriptorHeap> clearHeap;
+    ComPtr<ID3D12Resource> grid[2];
+    struct Twin {
+        ID3D12RootSignature* root;
+        UINT out, depth;
+        ComPtr<ID3D12PipelineState> pso;
+    };
+    std::vector<Twin> twins;
+    uint64_t heapGen = 0, frame = 0, gen = 0;
+    List* writer = nullptr;
+    UINT seen = 0, born = 0;
+    bool wrote = false, disabled = false;
+    unsigned misses = 0;
+};
+FogMirror fm;
+fog_ticket::Proof current_scatter() {
+    std::lock_guard<std::mutex> guard(fm.lock);
+    return {fm.writer,  fm.frame, fm.gen,
+            fm.heapGen, fm.born,  !fm.disabled && fm.wrote && fm.seen == 2 && fm.writer && fm.gen};
+}
+bool fog_layout(UINT width, UINT height, UINT& mode) {
+    if (width == 144 && height == 81) {
+        mode = 0;
+        return true;
+    }
+    if (width == 192 && height == 108) {
+        mode = 1;
+        return true;
+    }
+    return false;
+}
+bool fog_bound(const ListState& s, const HeapRec& heap) {
+    for (UINT i = 0; i < s.heapN && i < 2; ++i)
+        if (s.heaps[i] == heap.heap) return true;
+    return false;
+}
+bool fog_space(const TableShape& t, bool uav, uint32_t space) {
+    for (const auto& r : uav ? t.uavRanges : t.srvRanges)
+        if (r.space == space && !r.base && !r.offset && (r.count == UINT_MAX || r.count == 131072)) return true;
+    return false;
+}
+bool mirror_make(const HeapRec& heap) {
+    if (fm.memory) return fm.heapGen == heap.generation && fm.grid[0] && fm.grid[1];
+    if (heap.count != 999424 || heap.ring.size != 476 || !heap.generation || heap.tail != 576 ||
+        heap.cullAt != 999904 || heap.maskAt != 999936 || !heap.visible)
+        return false;
+    auto d = device.Get();
+    if (!d || !uavOriginal || !srvOriginal) return false;
+    D3D12_RESOURCE_DESC desc[2]{};
+    uint64_t need = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        desc[i] = {D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                   0,
+                   i ? 192ull : 144ull,
+                   i ? 108u : 81u,
+                   UINT16(i ? 160 : 128),
+                   1,
+                   DXGI_FORMAT_R16G16B16A16_FLOAT,
+                   {1, 0},
+                   D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        auto info = d->GetResourceAllocationInfo(0, 1, &desc[i]);
+        if (!info.SizeInBytes || info.SizeInBytes > 30ull * 1024 * 1024 || info.Alignment > 65536) return false;
+        need = std::max(need, uint64_t(info.SizeInBytes));
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+    if (need + kRowBudget > (30ull << 20) || !memory_info(d, mi) || mi.Budget <= mi.CurrentUsage ||
+        mi.Budget - mi.CurrentUsage < need + (128ull << 20))
+        return false;
+    Own own;
+    D3D12_DESCRIPTOR_HEAP_DESC cpuDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    if (FAILED(d->CreateDescriptorHeap(&cpuDesc, IID_PPV_ARGS(&fm.clearHeap)))) return false;
+    if (!vram_room_for(d, need, kVramProbe)) return false;
+    D3D12_HEAP_DESC hd{};
+    hd.SizeInBytes = need;
+    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    ComPtr<ID3D12Heap> storage;
+    ComPtr<ID3D12Resource> r[2];
+    if (FAILED(d->CreateHeap(&hd, IID_PPV_ARGS(&storage)))) {
+        vram_alive(nullptr, kVramProbe, need);
+        return false;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (FAILED(d->CreatePlacedResource(storage.Get(), 0, &desc[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                           nullptr, IID_PPV_ARGS(&r[i])))) {
+            vram_alive(nullptr, kVramProbe, need);
+            return false;
+        }
+    }
+    vram_alive(r[0].Get(), kVramProbe, need);
+    for (unsigned i = 0; i < 2; i++) {
+        auto cpu = [&](unsigned off) {
+            return D3D12_CPU_DESCRIPTOR_HANDLE{heap.cpu + SIZE_T(fogTail + 2 * i + off) * heap.step};
+        };
+        uavOriginal(d, r[i].Get(), nullptr, nullptr, cpu(0));
+        uavOriginal(d, r[i].Get(), nullptr, nullptr,
+                    {fm.clearHeap->GetCPUDescriptorHandleForHeapStart().ptr + i * heap.step});
+        srvOriginal(d, r[i].Get(), nullptr, cpu(1));
+        fm.grid[i] = r[i];
+    }
+    fm.memory = storage;
+    fm.heapGen = heap.generation;
+    logf("d3d12 multiview: stereo volume private heap bytes=%llu heap=%llu tail=%u", need, fm.heapGen, fogTail);
+    return true;
+}
+bool mirror_failure(const char* why) {
+    if (fm.misses++ < 8 || fm.misses % 600 == 0)
+        logf("d3d12 multiview: stereo volume declined %s frame=%llu", why, fm.frame);
+    return false;
+}
+bool mirror_ready(const ListState& s, const FogPair& pair, uint64_t f) {
+    if (!fog_current(pair) || f > pair.frame + 150) return false;
+    auto shape = shape_of(s.gfxRoot);
+    if (!fog_tail::certified(s.gfxRoot, false) || pair.range.param != 8 || !shape || pair.range.param < 0 ||
+        size_t(pair.range.param) >= shape->params.size() || !fog_space(shape->params[pair.range.param], false, 2) ||
+        s.gfxTables[pair.range.param] != pair.range.table)
+        return false;
+    UINT base = 0;
+    auto heap = heap_at_gpu(pair.range.table, base);
+    if (!heap || base != fogBase || !fog_bound(s, *heap)) return false;
+    return true;
+}
+
+}  // namespace
+
+void fog_snapshot(uint32_t slot, unsigned row, const float* data) {
+    if (slot >= kFrames || row >= 3) return;
+    std::lock_guard<std::mutex> guard(cap.lock);
+    if (!proposed[slot].frame) return;
+    std::memcpy(arena.snapshot[slot] + row * kCbvBytes, data, kCbvBytes);
+    arena.captured[slot] |= 1u << row;
+}
+
+void fog_disposed(uint64_t token) {
+    liveToken[token % kLaneCount].compare_exchange_strong(token, 0);
+}
+void fog_reset(List* list, const ListState& s) {
+    if (s.fogLane >= kLaneCount) return;
+    std::lock_guard<std::mutex> lock(recordLock);
+    arena.records[s.fogLane].life.reset(list, s.recordGen);
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS fog_rows(List* l, ListState& s) {
+    const UINT slot = s.focusSlot;
+    if (!volume_rule_asked() || !s.stereo || !s.recordGen || slot >= kFrames ||
+        l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || flow.stopped.load() || !flow.ready.load())
+        return 0;
+    const uint64_t f = frames.load() + 1;
+    std::lock_guard<std::mutex> guard(cap.lock);
+    const auto& ticket = proposed[slot];
+    if (ticket.frame != f || arena.captured[slot] != 7 || !mirror_ready(s, fogSlots[slot], f)) return 0;
+    std::lock_guard<std::mutex> lock(recordLock);
+    auto* rec = fog_recording(l, s, f);
+    if (!rec || rec->writer) return 0;
+    if (rec->slot == UINT_MAX) {
+        rec->slot = slot;
+        rec->life.ticket = ticket;
+        uint8_t* dest = arena.mapped + s.fogLane * kLaneBytes;
+        std::memcpy(dest, arena.snapshot[slot], 3 * kCbvBytes);
+        uint32_t nativeRows[16];
+        fog_ticket::private_sky(nativeRows, fogSlots[slot].eye[0].index);
+        for (UINT row = 0; row < 3; ++row)
+            std::memcpy(dest + row * kCbvBytes + dxil::kSkyRow * 16, nativeRows, sizeof(nativeRows));
+    }
+    if (rec->slot != slot || rec->life.ticket.frame != f) return 0;
+    return arena.rows->GetGPUVirtualAddress() + s.fogLane * kLaneBytes;
+}
+
+static bool writer_current(const FogRecord& rec, const fog_ticket::Proof& proof, uint64_t frame) {
+    const auto& pair = rec.output;
+    UINT mode = 0, base = 0;
+    const auto heap = heap_at_gpu(pair.range.table, base);
+    if (!learned.frame || learned.range.table != pair.range.table || learned.output != pair.output ||
+        !fog_native::same(learned.eye[0], pair.eye[0]) || !fog_native::same(learned.eye[1], pair.eye[1]) || !heap ||
+        base != fogBase || heap->generation != proof.heap || !fog_layout(pair.width, pair.height, mode) ||
+        rec.life.ticket.index != fogTail + 2 * mode + 1 - fogBase || frame > pair.frame + 150 || !fog_current(pair) ||
+        !rec.life.matches(proof.list, proof.gen) || !rec.life.ticket.eligible(proof, frame, true, true, true, true))
+        return false;
+    DescRecord view{};
+    return census_descriptor(heap->gpu + uint64_t(fogUBase + pair.output) * heap->step, view) && view.kind == 2 &&
+           reinterpret_cast<uintptr_t>(view.resource) == pair.eye[1].resource &&
+           made_age(view.resource) == pair.eye[1].born && view.w == pair.width && view.h == pair.height &&
+           view.dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+}
+
+// Direct command lists can be submitted again only after their previous execution has finished.
+// Refresh both gates on every submission, including foreign queues and replays. Only the owner
+// can insert the lists touching the aliased storage, immediately around its one eligible writer.
+void fog_execute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds,
+                 const std::function<void(UINT, ID3D12CommandList* const*, UINT)>& forward) {
+    if (!flow.ready.load(std::memory_order_acquire)) return forward(n, cmds, UINT_MAX);
+    bool participates = false;
+    for (UINT i = 0; i < n; ++i)
+        if (state_of(reinterpret_cast<List*>(cmds[i])).fogParticipant) {
+            participates = true;
+            break;
+        }
+    if (!participates) return forward(n, cmds, UINT_MAX);
+    std::lock_guard<std::mutex> ordered(flow.submit);
+    const uint64_t frame = frames.load() + 1;
+    const bool direct = q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    UINT pos[kLaneCount]{}, count[kLaneCount]{};
+    uint64_t gen[kLaneCount]{};
+    UINT writes = 0, writerAt = UINT_MAX;
+    std::unique_ptr<ID3D12CommandList*[]> batch;
+    bool enabled = false, held = false;
+    {
+        std::lock_guard<std::mutex> guard(cap.lock);
+        const auto proof = current_scatter();
+        std::lock_guard<std::mutex> lock(recordLock);
+        for (UINT i = 0; i < n; ++i) {
+            const auto& st = state_of(reinterpret_cast<List*>(cmds[i]));
+            if (!st.fogParticipant) continue;
+            for (UINT k = 0; k < kLaneCount; ++k) {
+                auto& rec = arena.records[k];
+                if (rec.life.list != cmds[i] || liveToken[k].load() != rec.token) continue;
+                if (rec.writer) ++writes;
+                ++count[k];
+                pos[k] = i;
+                gen[k] = st.fogLane == k ? st.recordGen : 0;
+            }
+        }
+        if (writes) flow.writerFrame = 0;
+        for (UINT k = 0; k < kLaneCount; ++k) {
+            auto& rec = arena.records[k];
+            if (!count[k] || !rec.writer) continue;
+            const UINT at = pos[k];
+            float gate = 0;
+            if (fog_ticket::owner_allows(flow.owner.Get(), q, direct, !rec.life.ticket.sealed, writes == 1,
+                                         !flow.stopped.load() && n <= 4096 && rec.life.matches(cmds[at], gen[k])) &&
+                writer_current(rec, proof, frame)) {
+                batch.reset(new (std::nothrow) ID3D12CommandList*[n + 2]);
+                if (batch) {
+                    std::copy_n(cmds, at, batch.get());
+                    batch[at] = rec.before.Get();
+                    batch[at + 1] = cmds[at];
+                    batch[at + 2] = rec.after.Get();
+                    std::copy_n(cmds + at + 1, n - at - 1, batch.get() + at + 3);
+                    if (!flow.owner) flow.owner = q;
+                    flow.writer = cmds[at];
+                    flow.writerGeneration = gen[k];
+                    flow.writerFrame = frame;
+                    flow.writerIndex = rec.life.ticket.index;
+                    flow.writerQueue = q;
+                    writerAt = at;
+                    gate = 1;
+                }
+            }
+            std::memcpy(arena.mapped + k * kLaneBytes + 3 * kCbvBytes, &gate, sizeof(gate));
+        }
+        for (UINT k = 0; k < kLaneCount; ++k) {
+            if (!count[k]) continue;
+            auto& rec = arena.records[k];
+            auto& life = rec.life;
+            rec.replay = life.ticket.sealed || count[k] > 1 || !life.matches(cmds[pos[k]], gen[k]);
+            life.until = UINT64_MAX;
+            if (rec.slot < kFrames) {
+                const UINT slot = rec.slot;
+                const auto& ticket = life.ticket;
+                UINT base = 0;
+                const auto heap = heap_at_gpu(fogSlots[slot].range.table, base);
+                const bool fresh = !flow.stopped.load() && proposed[slot].frame == frame &&
+                                   flow.writerIndex == ticket.index && proposed[slot].index == ticket.index &&
+                                   proposed[slot].born == ticket.born && heap && heap->generation == ticket.heap &&
+                                   base == fogBase && fog_current(fogSlots[slot]);
+                const bool earlier =
+                    (!writes || writerAt < pos[k]) && proof.precedes(cmds[pos[k]], q, flow.writer, flow.writerQueue,
+                                                                     flow.writerFrame, flow.writerGeneration);
+                const bool ok = ticket.eligible(proof, frame, direct, earlier, !rec.replay, fresh);
+                const uint32_t index =
+                    life.prepare(cmds[pos[k]], gen[k], ok) == fog_ticket::Copy::Enable ? ticket.index : 0;
+                for (UINT row = 0; row < 3; ++row)
+                    std::memcpy(arena.mapped + k * kLaneBytes + row * kCbvBytes + dxil::kSkyRow * 16 + 8, &index, 4);
+                if (index)
+                    enabled = true;
+                else
+                    held = true;
+            }
+            life.ticket.sealed = true;
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    if (batch)
+        forward(n + 2, batch.get(), writerAt);
+    else
+        forward(n, cmds, UINT_MAX);
+    static std::atomic<bool> loggedEnable{false}, loggedHeld{false};
+    if (enabled && !loggedEnable.exchange(true))
+        log_line("d3d12 multiview: stereo volume enabled for ordered private readers");
+    if (held && !loggedHeld.exchange(true))
+        log_line("d3d12 multiview: stereo volume original rows, reader proof incomplete");
+    for (UINT k = 0; k < kLaneCount; ++k)
+        if (count[k]) {
+            auto& rec = arena.records[k];
+            const uint64_t done = ++rec.serial;
+            const bool signalled = SUCCEEDED(q->Signal(rec.fence.Get(), done));
+            std::lock_guard<std::mutex> lock(recordLock);
+            if (signalled && !flow.stopped.load())
+                rec.life.until = done;
+            else if (!flow.stopped.exchange(true))
+                log_line("d3d12 multiview: stereo volume stopped, submission signal failed");
+        }
+}
+
+void mirror_note(const D3D12_SHADER_BYTECODE& cs) {
+    if (!cs.pShaderBytecode || cs.BytecodeLength != 4600 || !volume_rule_asked()) return;
+    const auto* ptr = static_cast<const uint8_t*>(cs.pShaderBytecode);
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < cs.BytecodeLength; i++) hash = (hash ^ ptr[i]) * 1099511628211ull;
+    if (hash != 0x5698b674822de8bdull) return;
+    std::lock_guard<std::mutex> guard(fm.lock);
+    if (fm.bytes.empty()) fm.bytes.assign(ptr, ptr + cs.BytecodeLength);
+}
+bool mirror_scatter(List* l, ListState& s, UINT x, UINT y, UINT z) {
+    if (!volume_rule_asked() || flow.stopped.load() || !flow.ready.load(std::memory_order_acquire) ||
+        !computePsoOriginal || !barrierOriginal || !psoOriginal || z != 1 || (x != 18 && x != 24) ||
+        pso_hashes(s.gamePso).first != 0x5698b674822de8bdull)
+        return false;
+    const auto f = frames.load() + 1;
+    FogPair pair;
+    {
+        std::lock_guard<std::mutex> guard(cap.lock);
+        pair = learned;
+    }
+    if (!fog_current(pair) || f > pair.frame + 150 || s.renderPass || !s.computeRoot || !s.recordGen ||
+        l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return false;
+    UINT base = 0;
+    auto heap = heap_at_gpu(pair.range.table, base);
+    auto shape = shape_of(s.computeRoot);
+    std::lock_guard<std::mutex> guard(fm.lock);
+    if (fm.disabled) return false;
+    if (fm.frame != f) {
+        fm.frame = f;
+        fm.seen = 0;
+        fm.wrote = false;
+        fm.writer = l;
+        fm.gen = s.recordGen;
+        fm.born = pair.eye[1].born;
+    }
+    ++fm.seen;
+    if (fm.seen == 1) return false;
+    if (fm.seen != 2 || fm.writer != l || fm.gen != s.recordGen || fm.born != pair.eye[1].born)
+        return mirror_failure("pair");
+    if (!fog_tail::certified(s.computeRoot, true) || !heap || base != fogBase || !fog_bound(s, *heap) || !shape ||
+        shape->params.size() != 3 || !fog_space(shape->params[2], true, 20) || !fog_space(shape->params[1], false, 2) ||
+        s.computeTables[1] != pair.range.table || s.computeTables[2] != heap->gpu + uint64_t(fogUBase) * heap->step)
+        return mirror_failure("tables");
+    UINT mode = 0;
+    if (!fog_layout(pair.width, pair.height, mode) || x != (mode ? 24u : 18u) || y != (mode ? 14u : 11u) ||
+        pair.output <= 1 || pair.output >= 131072)
+        return mirror_failure("size");
+    DescRecord view{};
+    if (!census_descriptor(s.computeTables[2] + uint64_t(pair.output) * heap->step, view) || view.kind != 2 ||
+        reinterpret_cast<uintptr_t>(view.resource) != pair.eye[1].resource ||
+        made_age(view.resource) != pair.eye[1].born || view.w != pair.width || view.h != pair.height ||
+        view.dim != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        return mirror_failure("UAV");
+    if (fm.bytes.empty()) return mirror_failure("no bytecode");
+    if (!mirror_make(*heap)) {
+        fm.disabled = true;
+        return mirror_failure("allocation");
+    }
+    const UINT depth = mode ? 160 : 128;
+    ID3D12PipelineState* twin = nullptr;
+    for (auto& t : fm.twins)
+        if (t.root == s.computeRoot && t.out == pair.output && t.depth == depth) twin = t.pso.Get();
+    Own own;
+    if (!twin) {
+        if (fm.twins.size() >= 8) {
+            fm.disabled = true;
+            return mirror_failure("PSO cap");
+        }
+        std::string error;
+        auto code = dxil::fog_mirror_cs(fm.bytes.data(), fm.bytes.size(), pair.output, fogTail + 2 * mode - fogUBase,
+                                        depth, opts.reg, opts.space, error);
+        if (code.empty()) {
+            fm.disabled = true;
+            logf("d3d12 multiview: stereo volume assemble %s", error.c_str());
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = s.computeRoot;
+        pd.CS = {code.data(), code.size()};
+        ComPtr<ID3D12PipelineState> made;
+        auto hr = computePsoOriginal(device.Get(), &pd, IID_PPV_ARGS(&made));
+        if (FAILED(hr) || !made) {
+            fm.disabled = true;
+            logf("d3d12 multiview: stereo volume PSO %08x", unsigned(hr));
+            return false;
+        }
+        twin = made.Get();
+        fm.twins.push_back({s.computeRoot, pair.output, depth, made});
+        logf("d3d12 multiview: stereo volume ready PSO output=%u depth=%u born=%u", pair.output, depth, fm.born);
+    }
+    uint32_t param = 0;
+    if (!root_index(s.computeRoot, param) || param != 3) return mirror_failure("missing gate");
+    std::lock_guard<std::mutex> lock(recordLock);
+    auto* rec = fog_recording(l, s, f);
+    if (!rec || rec->slot != UINT_MAX || rec->writer) return mirror_failure("recording");
+    auto* d = device.Get();
+    if (FAILED(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&rec->allocator))) ||
+        FAILED(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, rec->allocator.Get(), nullptr,
+                                    IID_PPV_ARGS(&rec->before))))
+        return mirror_failure("writer setup");
+    auto* before = rec->before.Get();
+    ID3D12DescriptorHeap* bound[] = {heap->heap};
+    before->SetDescriptorHeaps(1, bound);
+    auto r = fm.grid[mode].Get();
+    D3D12_RESOURCE_BARRIER rb[2]{};
+    rb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    rb[0].Aliasing = {nullptr, r};
+    rb[1].Transition = {r, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    before->ResourceBarrier(2, rb);
+    // The reader probes one texel for a successful scatter before redirecting the sample.
+    const FLOAT unwritten[4] = {0, 0, 0, -1};
+    before->ClearUnorderedAccessViewFloat({heap->gpu + uint64_t(fogTail + 2 * mode) * heap->step},
+                                          {fm.clearHeap->GetCPUDescriptorHandleForHeapStart().ptr + mode * heap->step},
+                                          r, unwritten, 0, nullptr);
+    D3D12_RESOURCE_BARRIER uav{};
+    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav.UAV.pResource = r;
+    before->ResourceBarrier(1, &uav);
+    if (FAILED(before->Close()) || FAILED(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, rec->allocator.Get(),
+                                                               nullptr, IID_PPV_ARGS(&rec->after))))
+        return mirror_failure("writer clear");
+    std::swap(rb[1].Transition.StateBefore, rb[1].Transition.StateAfter);
+    rec->after->ResourceBarrier(1, &rb[1]);
+    if (FAILED(rec->after->Close())) return mirror_failure("writer close");
+    rec->life.ticket = {f, heap->generation, pair.eye[1].born, fogTail + 2 * mode + 1 - fogBase};
+    rec->writer = true;
+    rec->output = pair;
+    // The game list only writes the grid when its submission turns on the gate.
+    l->SetComputeRootConstantBufferView(param,
+                                        arena.rows->GetGPUVirtualAddress() + s.fogLane * kLaneBytes + 3 * kCbvBytes);
+    psoOriginal(l, twin);
+    dispatchOriginal(l, x, y, z);
+    psoOriginal(l, s.gamePso);
+    fm.wrote = true;
+    return true;
+}
+
+struct FogSample {
+    uint64_t token = 0;
+    uint32_t epoch = 0;
+    uint64_t f = 0, hash = 0;
+    UINT n = 0, kind = 0;
+    UINT64 tables[16] = {};
+    std::shared_ptr<const RootShape> shape;
+    uint64_t va = 0;
+};
+constexpr UINT fogN = 16, fogStride = 288;
+static_assert(fogN * fogStride <= 65536);
+static FogSample fogSamples[kSkySlots][fogN];
+static std::mutex fogLock;
+void fog_observe(List* l, ListState& s, bool cs) {
+    const auto f = frames.load(std::memory_order_relaxed) + 1;
+    if (!volume_rule_asked() || !skyOwn.load(std::memory_order_relaxed)) return;
+    if (f % 48 >= 3 || flow.stopped.load() || s.renderPass || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        (!cs && !s.stereo && !s.roomTargets))
+        return;
+    const auto hashes = pso_hashes(s.gamePso);
+    const auto h = cs ? hashes.first : hashes.second;
+    const UINT kind = cs ? (h == 0x2411962e4e2588fbULL   ? 1
+                            : h == 0x5698b674822de8bdULL ? 2
+                                                         : 0)
+                         : (s.stereo ? (fog_native::taps(h) ? 3 : 0) : (fog_native::observeEye(h) ? 4 : 0));
+    if (!kind) return;
+    const int inj[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 24, 25, 26};
+    const int sc[] = {0, 1};
+    const int dr[] = {90, 98};
+    const int* which = kind == 1 ? inj : kind == 2 ? sc : dr;
+    const UINT n = kind == 1 ? 15 : 2;
+    const char* why = nullptr;
+    const auto va = root_cbv(l, s, cs, 0, cs ? 0 : 1, which, n, why, D3D12_SHADER_VISIBILITY_PIXEL);
+    if (!va) return;
+    auto root = cs ? s.computeRoot : s.gfxRoot;
+    auto shape = shape_of(root);
+    if (!shape || !cap_setup() || !fog_setup()) return;
+    const UINT slot = static_cast<UINT>(f % kSkySlots);
+    // Surface readers may consume a validated pair but never establish one.
+    if (kind == 3 && fog_native::surface(h)) return;
+    FogCapture* capture = nullptr;
+    UINT pos = (kind - 1) * 4;
+    {
+        std::lock_guard<std::mutex> guard(fogLock);
+        while (pos < kind * 4 && fogSamples[slot][pos].f == f) {
+            if (!cs && fogSamples[slot][pos].va == va && fogSamples[slot][pos].hash == h) return;
+            ++pos;
+        }
+        if (pos >= kind * 4 || (kind == 3 && pos == 11)) return;
+        std::lock_guard<std::mutex> lock(recordLock);
+        auto* rec = fog_recording(l, s, f, true);
+        if (!rec) return;
+        capture = &arena.captures[rec->capture];
+        auto& a = fogSamples[slot][pos];
+        a.token = rec->token;
+        a.epoch = view_age_tick();
+        a.f = f;
+        a.hash = h;
+        a.n = n;
+        a.kind = kind;
+        a.va = va;
+        a.shape = shape;
+        for (UINT i = 0; i < 16; i++) a.tables[i] = cs ? s.computeTables[i] : s.gfxTables[i];
+    }
+    copy_rows(l, s, va, which, n, 0, fogStride * pos, f, capture->buffer.Get(), capture->readback.Get());
+}
+
+namespace {
+ID3D12Resource* fog_resource(const FogSample& a, bool uav, uint32_t ix) {
+    if (!a.shape || ix >= 131072) return nullptr;
+    for (size_t i = 0; i < a.shape->params.size() && i < 16; ++i) {
+        const auto& t = a.shape->params[i];
+        if (!a.tables[i]) continue;
+        for (const auto& r : uav ? t.uavRanges : t.srvRanges) {
+            if (r.space != (uav ? 20u : 2u) || ix < r.base || ix - r.base >= r.count) continue;
+            const auto gpu = a.tables[i] + (uint64_t(r.offset) + ix - r.base) * viewStep.load();
+            DescRecord d{};
+            if (!census_descriptor(gpu, d) || d.kind != (uav ? 2 : 1) || d.dim != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                return nullptr;
+            return d.resource;
+        }
+    }
+    return nullptr;
+}
+void fog_learn(uint64_t now) {
+    if (!volume_rule_asked() || now <= kSkyLag) return;
+    const uint64_t f = now - kSkyLag;
+    if (f % 48 >= 3) return;
+    const UINT slot = static_cast<UINT>(f % kSkySlots);
+    fog_native::Producer p[2]{};
+    uintptr_t inputs[2] = {}, outputs[2] = {};
+    UINT ni = 0, ns = 0;
+    FogPair next{};
+    uint32_t sampled = UINT32_MAX;
+    float width = 0, height = 0;
+    for (UINT k = 0; k < fogN; k++) {
+        FogSample a;
+        {
+            std::lock_guard<std::mutex> guard(fogLock);
+            a = fogSamples[slot][k];
+        }
+        if (a.f != f || !a.shape) continue;
+        sampled = std::min(sampled, a.epoch);
+        uint8_t data[fogStride];
+        {
+            std::lock_guard<std::mutex> lock(recordLock);
+            const auto& rec = arena.records[a.token % kLaneCount];
+            if (!a.token || rec.token != a.token || rec.lastSample != f || rec.capture >= kCaptureCount ||
+                !fog_ticket::readable(rec.life.until, rec.completed(), rec.replay))
+                return;
+            std::memcpy(data, arena.captures[rec.capture].mapped + fogStride * k, (a.n + 1) * 16);
+        }
+        if (!stamped(data + a.n * 16, f)) return;
+        uint32_t v[60] = {};
+        float u[60] = {};
+        std::memcpy(v, data, a.n * 16);
+        std::memcpy(u, v, a.n * 16);
+        if (!stamped(data + a.n * 16, f)) return;
+
+        if (a.kind == 1) {
+            if (ni == 2) return;
+            auto& e = p[ni++];
+            for (int i = 0; i < 3; ++i) e.center += u[i * 4 + 2] * u[16 + i * 4];
+            e.injected = reinterpret_cast<uintptr_t>(fog_resource(a, true, v[55]));
+        } else if (a.kind == 2) {
+            if (ns == 2) return;
+            inputs[ns] = reinterpret_cast<uintptr_t>(fog_resource(a, false, v[5]));
+            if (ns == 1) next.output = v[4];
+            outputs[ns++] = reinterpret_cast<uintptr_t>(fog_resource(a, true, v[4]));
+        } else {
+            if (!(u[6] > 0 && u[7] > 0 && u[5] == 0)) return;
+            if (width != 0 && (u[6] != width || u[7] != height)) return;
+            width = u[6];
+            height = u[7];
+            const int eye = a.kind == 3 ? 0 : 1;
+            if (!eye && u[4] != 0) return;
+            if (eye && u[4] != width) continue;
+            SourceAt range{};
+            for (size_t i = 0; i < a.shape->params.size() && i < 16; ++i) {
+                uint32_t off = 0;
+                if (a.tables[i] && srv_descriptor(a.shape->params[i], 2, 0, off) && off == 0) {
+                    range.bindless = true;
+                    range.shape = a.shape;
+                    range.param = static_cast<int>(i);
+                    range.rangeSpace = 2;
+                    range.table = a.tables[i];
+                    break;
+                }
+            }
+            if (!range.table || (next.range.table && next.range.table != range.table)) return;
+            if (!eye) next.range = range;
+            DescRecord d{};
+            auto c = fog_view(range, v[3], d);
+            if (!c.resource || (next.eye[eye].resource && !fog_native::same(c, next.eye[eye]))) return;
+            next.eye[eye] = c;
+            if (eye) {
+                next.width = d.w;
+                next.height = d.h;
+            }
+        }
+    }
+    if (ni != 2 || ns != 2 || inputs[0] == inputs[1]) return;
+    for (auto& e : p)
+        for (int j = 0; j < 2; ++j)
+            if (inputs[j] == e.injected) {
+                e.integrated = inputs[j];
+                e.output = outputs[j];
+            }
+    if (!fog_native::match(p, next.eye[0], next.eye[1], sampled)) return;
+    if (outputs[1] != next.eye[1].resource) return;
+    next.frame = f;
+    std::lock_guard<std::mutex> guard(cap.lock);
+    if (!fog_current(next)) {
+        return;
+    }
+    const bool changed = !learned.frame || learned.range.table != next.range.table ||
+                         !fog_native::same(learned.eye[0], next.eye[0]) ||
+                         !fog_native::same(learned.eye[1], next.eye[1]);
+    if (changed) {
+        rowsGen.fetch_add(1);
+        fog_clear();
+    }
+    for (int e = 0; e < 2; ++e) {
+        auto* r = reinterpret_cast<ID3D12Resource*>(next.eye[e].resource);
+        pairTex[8 + e].store(r);
+        watch_add(r);
+    }
+    if (!fog_current(next)) {
+        fog_clear();
+        return;
+    }
+    learned = next;
+    if (changed) logf("d3d12 multiview: native fog: learned SPS grid %u -> %u", next.eye[0].index, next.eye[1].index);
+}
+}  // namespace
+
+void fog_publish(uint32_t slot, float (&h)[2][8]) {
+    if (!volume_rule_asked() || flow.stopped.load() || slot >= kFrames) return;
+    std::lock_guard<std::mutex> guard(cap.lock);
+    fogSlots[slot] = {};
+    proposed[slot] = {};
+    arena.captured[slot] = 0;
+    if (!learned.frame) {
+        return;
+    }
+    const bool current = fog_current(learned);
+    if (!current || frames.load() + 1 > learned.frame + 150) {
+        fog_clear();
+        return;
+    }
+    if (h[0][0] != 0 || h[1][0] != 0) {
+        return;
+    }
+    UINT mode = 0;
+    if (!fog_layout(learned.width, learned.height, mode)) return;
+    const uint32_t privateIndex = fogTail + 2 * mode + 1 - fogBase;
+    {
+        std::lock_guard<std::mutex> publishGuard(fm.lock);
+        if (!fm.memory || fm.disabled) return;
+        proposed[slot] = {frames.load(std::memory_order_relaxed) + 1, fm.heapGen, learned.eye[1].born, privateIndex};
+    }
+    fogSlots[slot] = learned;
+}
+
 void sky_eye_frame() {
     if (!cap.ready.load(std::memory_order_acquire) || !cap.mapped) return;
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
+    fog_learn(now);
     std::string say, rows, fog, verdicts, noRead, gridsSay, switchSay, hazeSay, chainSay, readsSay,
         ownSay;  // (after the lock)
     {
@@ -3266,6 +4169,44 @@ void sky_eye_reset_for(ID3D12Device* d) {
     if (cap.device == d) return;
     const bool had = cap.device != nullptr;
     drop_objects();
+    if (had) {
+        std::lock_guard<std::mutex> ordered(flow.submit);
+        {
+            std::lock_guard<std::mutex> guard(cap.lock);
+            fog_clear();
+        }
+        std::lock_guard<std::mutex> guard(fm.lock);
+        std::lock_guard<std::mutex> records(recordLock);
+        bool busy = false;
+        for (UINT i = 0; i < kLaneCount; ++i)
+            if (!arena.records[i].released(i)) busy = true;
+        if (busy) {
+            flow.stopped.store(true);
+            log_line("d3d12 multiview: stereo volume stopped, old recording not retired");
+        } else {
+            flow.ready.store(false, std::memory_order_release);
+            arena = {};
+            flow.owner.Reset();
+            flow.stopped.store(false);
+            flow.writer = nullptr;
+            flow.writerQueue = nullptr;
+            flow.writerGeneration = flow.writerFrame = 0;
+            fm.twins.clear();
+            fm.grid[0].Reset();
+            fm.grid[1].Reset();
+            fm.memory.Reset();
+            fm.clearHeap.Reset();
+            fm.seen = 0;
+            fm.gen = 0;
+            fm.misses = 0;
+            fm.born = 0;
+            fm.heapGen = 0;
+            fm.frame = 0;
+            fm.writer = nullptr;
+            fm.wrote = false;
+            fm.disabled = false;
+        }
+    }
     cap.device = d;
     if (!had) return;  // (the first session's: the pipelines the game made before it stay found)
     AcquireSRWLockExclusive(&skyLock);
@@ -3343,6 +4284,9 @@ void set_sky_eye_fix(bool on) {
 }
 void sky_eye_fix_launch_for_tests(int on) {
     impl::skyFixAtLaunch.store(on, std::memory_order_relaxed);
+}
+void set_volume_game(bool ace) {
+    impl::volumeGame.store(ace, std::memory_order_relaxed);
 }
 void set_sky_own_map_source(const char* from) {
     if (from) impl::skyOwnFrom.store(from, std::memory_order_relaxed);

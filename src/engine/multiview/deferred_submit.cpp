@@ -568,7 +568,10 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
     // slots our redraw's tables use stay ours until it ran).
     const auto run = [&] {
         // ([experiment] ace_multiview_live_patch_ahead: our list of patches before each list that recorded them)
-        if (!live_ahead_submit(q, n, cmds)) executeOriginal(q, n, cmds);
+        const auto forward = [&](UINT count, ID3D12CommandList* const* batch, UINT beforeWriter) {
+            if (!live_ahead_submit(q, count, batch, beforeWriter)) executeOriginal(q, count, batch);
+        };
+        fog_execute(q, n, cmds, forward);
         if (mvv_on()) mvv_submitted(q, n, cmds);  // ([experiment] framegen_msaa_vectors: once the call returned)
         if (vol_wanted()) vol_game_submitted(q, n, cmds);  // ([experiment] ace_object_motion: its lists' proof)
         aa_deferred(q, n, cmds);

@@ -572,6 +572,9 @@ struct ListState {
     // Focus groups: the pass's focus draws recorded, not drawn yet; the split twin's UAV writes (1, 0, -1 not known).
     FocusGroup grp;
     int splitTwinUav = -1;
+    bool splitTwinVolume = false;
+    bool fogParticipant = false;
+    uint32_t fogLane = UINT32_MAX;  // retained until the list is successfully reset
     bool splitTwinSky = false;  // (the sky eye fix) its flag twin remaps sky reads: the eyes drawn by it too
     // Live eyes (live_list): the region latched at the list's first use (one region a list); whether the viewports
     // bound now are scaled; the game's own target handles of a room pass, cleared outside the region at its first draw.

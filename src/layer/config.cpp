@@ -170,6 +170,7 @@ LiveSettings read_live(const wchar_t* ini) {
         const int own = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_own_map", -1, ini));
         const bool aceDefault = live_patch_ahead_default(playing ? playing->id : nullptr);
         l.mvSkyOwnMap = own >= 0 ? own != 0 : aceDefault;
+        mv12::set_volume_game(playing && playing->id && std::strcmp(playing->id, "ace") == 0);
         mv12::set_sky_own_map_source(own >= 0     ? "set in the ini"
                                      : aceDefault ? "ACE's default"
                                                   : "the default for other games");

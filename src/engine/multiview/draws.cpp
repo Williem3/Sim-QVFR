@@ -30,6 +30,13 @@ namespace impl {
 // twin that remaps sky reads per eye (the sky eye fix: all four views get it or none; the game's pipeline would leave
 // the eyes unremapped beside remapped focus views).
 bool eyes_by_twin(const ListState& s) {
+    if (s.splitTwin && s.splitTwinVolume && (s.comp || s.split)) {
+        static std::atomic<bool> reported{false};
+        if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true))
+            logf("d3d12 multiview: stereo volume: split eyes using corrected flag twin (texture detail route %d)",
+                 int(s.splitEyesTwin));
+        return true;
+    }
     if (s.splitEyesTwin) return true;
     // (only while the rows of the slot this list's draws read hold a remap: an eye with the game's read draws by the
     // game's own pipeline, as before; never a widened flags pass, whose key promises the game's pipeline for the eyes)
@@ -96,20 +103,24 @@ void split_eye_masks_note(const ListState& s) {
 template <class Eyes, class Focus>
 bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false: the focus call not made)
     bool ok;
+    D3D12_GPU_VIRTUAL_ADDRESS volume = 0;
     if (eyes_by_twin(s)) {
         ok = focus_pass(l, s, s.splitTwin);  // (the twin, its mask table when it reads one)
-        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, false));
+        if (s.splitTwinVolume) volume = fog_rows(l, s);
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, volume ? volume : cbv_at(s.focusSlot, false));
+        if (volume) s.cbvSlot = UINT32_MAX;
         eyes();
         mipEyeDraws.fetch_add(1, std::memory_order_relaxed);
         if (!eyesTwinMaskSaid.load(std::memory_order_relaxed)) eyes_twin_mask_rows(s);
-        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, ok));
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, volume && ok ? volume + kCbvBytes : cbv_at(s.focusSlot, ok));
     } else {
         game_pipeline(l, s);
         eyes();
         ok = focus_pass(l, s, s.splitTwin);
     }
     if (!ok && s.maskBound == 1 && !splitMasksBlock.load(std::memory_order_relaxed)) {
-        l->SetGraphicsRootConstantBufferView(s.rootIndex, focus_no_masks_cbv(s.focusSlot));
+        l->SetGraphicsRootConstantBufferView(s.rootIndex,
+                                             volume ? volume + 2 * kCbvBytes : focus_no_masks_cbv(s.focusSlot));
         s.cbvSlot = UINT32_MAX;  // (not focus_pass's constants: bound again at the list's next doubled draw)
         split_eye_masks_note(s);
         ok = true;
@@ -173,16 +184,18 @@ void comp_group_draw(List* l, ListState& s, Eyes eyes, GroupDraw d, Prep prep) {
     const bool timed = (++grpRecordN & 63) == 0;  // (one in 64 timed: the clock costs more than a record)
     const int64_t t0 = timed ? ticks() : 0;
     bool ok;
+    D3D12_GPU_VIRTUAL_ADDRESS volume = 0;
     if (eyes_by_twin(s)) {  // (the eyes by the flag twin with the flag-0 constants, as split_draw)
         ok = focus_pass(l, s, s.splitTwin);
-        l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, false));
+        if (s.splitTwinVolume) volume = fog_rows(l, s);
+        l->SetGraphicsRootConstantBufferView(s.rootIndex, volume ? volume : cbv_at(s.focusSlot, false));
         eyes();
         mipEyeDraws.fetch_add(1, std::memory_order_relaxed);
         if (!eyesTwinMaskSaid.load(std::memory_order_relaxed)) eyes_twin_mask_rows(s);
         s.cbvSlot = UINT32_MAX;  // (the flag-0 constants stay bound: the focus ones only in the record)
         d.pso = s.splitTwin;
         d.cbvAt = s.rootIndex;
-        d.cbv = cbv_at(s.focusSlot, ok);
+        d.cbv = volume && ok ? volume + kCbvBytes : cbv_at(s.focusSlot, ok);
         d.maskAt = s.maskIndex;
         d.maskTable = s.maskIndex != UINT32_MAX ? s.maskTable : 0;
     } else {
@@ -191,7 +204,7 @@ void comp_group_draw(List* l, ListState& s, Eyes eyes, GroupDraw d, Prep prep) {
         ok = focus_pass(l, s, s.splitTwin, &d);
     }
     if (!ok && s.maskBound == 1 && !splitMasksBlock.load(std::memory_order_relaxed)) {
-        d.cbv = focus_no_masks_cbv(s.focusSlot);
+        d.cbv = volume ? volume + 2 * kCbvBytes : focus_no_masks_cbv(s.focusSlot);
         split_eye_masks_note(s);
         ok = true;
     }
