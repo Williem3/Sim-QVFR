@@ -77,6 +77,17 @@ bool ensure_view(XrSession session, XrSpace& view) {
     return view != XR_NULL_HANDLE;
 }
 
+// The space of the layer's gaze action, made once. False: none (the runtime refused it). Under gaze.mutex.
+bool ensure_gaze_space(XrSession session) {
+    if (!gaze.space) {
+        XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        spaceInfo.action = gaze.action;
+        spaceInfo.poseInActionSpace.orientation.w = 1;
+        if (XR_FAILED(next.CreateActionSpace(session, &spaceInfo, &gaze.space))) gaze.space = XR_NULL_HANDLE;
+    }
+    return gaze.space != XR_NULL_HANDLE;
+}
+
 // One of the filter's decisions: the log (the first kFilterLogLines) and the trace's E row `what`.
 void filter_note(const char* what, const char* line) {
     if (filterLogLines.fetch_add(1) < kFilterLogLines)
@@ -175,34 +186,32 @@ const GazeNowInfo& gaze_now_info() { return lastGazeNow; }
 // Gaze direction in `base` at `time`; false while gaze is not tracked (then the last tracked
 // direction is used for a short while, then straight ahead).
 bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& direction) {
-    std::lock_guard guard(gaze.mutex);
-    if (!gaze.attached)
-        return false;
-    if (layer_syncs_actions(qpc_now()))
-        sync_actions(session);
-    if (!gaze.space) {
-        XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
-        spaceInfo.action = gaze.action;
-        spaceInfo.poseInActionSpace.orientation.w = 1;
-        if (XR_FAILED(next.CreateActionSpace(session, &spaceInfo, &gaze.space)))
-            return false;
+    XrSpace space = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+    {
+        std::lock_guard guard(gaze.mutex);
+        if (!gaze.attached || !ensure_gaze_space(session)) return false;
+        space = gaze.space;
+        ensure_view(session, directView);
+        view = directView;
     }
+    const LookupSync sync = sync_before_lookup(session, space, view, time, SyncBy::GameThread);
+    std::lock_guard guard(gaze.mutex);
     XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
     ++gaze.queries;
     if (experiment.gaze)
         ++gaze.wantedQueries;
-    const XrResult located = next.LocateSpace(gaze.space, base, time, &location);
+    const XrResult located = next.LocateSpace(space, base, time, &location);
     const bool ok = XR_SUCCEEDED(located) && (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
                     (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT);
     if (experiment.gazeTrace)
         gaze_trace_lookup('D', base, time, located, location.locationFlags, location.pose.orientation, 0);
     GazeFilter::Verdict verdict = GazeFilter::Verdict::Live;
-    if (ok && (filter_on() || experiment.gazeTrace)) {
-        XrVector3f head{0, 0, -1};
-        bool haveHead = false;
-        if (ensure_view(session, directView)) {
+    XrVector3f head{0, 0, -1};
+    bool haveHead = false;
+    if (ok && (filter_on() || experiment.gazeTrace || sync.wantsHead)) {
+        if (view) {
             XrSpaceLocation inView{XR_TYPE_SPACE_LOCATION};
-            const XrResult rv = next.LocateSpace(gaze.space, directView, time, &inView);
+            const XrResult rv = next.LocateSpace(space, view, time, &inView);
             haveHead = XR_SUCCEEDED(rv) && (inView.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
             head = rotate(inView.pose.orientation, {0, 0, -1});
             if (experiment.gazeTrace)
@@ -211,6 +220,7 @@ bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& di
         if (filter_on())
             verdict = filter_sample(directFilter, haveHead, head, rotate(location.pose.orientation, {0, 0, -1}));
     }
+    sync_after_lookup(sync, ok, haveHead ? &head : nullptr);
     const bool liveSample = ok && live_verdict(verdict);
     if (ok)
         ++gaze.tracked;
@@ -268,12 +278,13 @@ void gaze_untracked_check(XrSession session, bool ok, XrResult located, XrSpaceL
                                      : gaze.sessionState == XR_SESSION_STATE_VISIBLE ? "VISIBLE, not focused"
                                      : gaze.everFocused                              ? "not focused now"
                                                                                      : "not yet focused";
-    logf("gaze: no tracked sample in %llu lookups%s (xrLocateSpace %d, flags 0x%llx; the layer's gaze action %s, the "
-         "game's %s; %llu game syncs, %llu by the layer since; /user/eyes_ext profile %s; session %s)",
-         static_cast<unsigned long long>(kGazeUntrackedLookups), afterFocus && !early ? " since FOCUSED" : "", located,
-         static_cast<unsigned long long>(flags), active(gaze.action).c_str(), active(gaze.gameAction).c_str(),
-         static_cast<unsigned long long>(gaze.appSyncs), static_cast<unsigned long long>(gaze.lapseSyncs),
-         eyesProfile.c_str(), sessionState);
+    logf(
+        "gaze: no tracked sample in %llu lookups%s (xrLocateSpace %d, flags 0x%llx; the layer's gaze action %s, the "
+        "game's %s; %llu game syncs, %llu by the layer since; /user/eyes_ext profile %s; session %s)",
+        static_cast<unsigned long long>(kGazeUntrackedLookups), afterFocus && !early ? " since FOCUSED" : "", located,
+        static_cast<unsigned long long>(flags), active(gaze.action).c_str(), active(gaze.gameAction).c_str(),
+        static_cast<unsigned long long>(gaze.appSyncs), static_cast<unsigned long long>(gaze.layerSyncs),
+        eyesProfile.c_str(), sessionState);
     if (gaze.gameAction && !gaze.gameSpace) {
         XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
         spaceInfo.action = gaze.gameAction;
@@ -305,19 +316,16 @@ void gaze_thread_run() {
         XrSpace space = XR_NULL_HANDLE;
         {
             std::lock_guard guard(gaze.mutex);
-            // Attached alone (the game syncs nothing), or the game stopped syncing: synced here, off the game's
-            // thread (under the mutex, as the settings menu's own sync).
-            if (gaze.attached && (gaze.syncsOwn || gaze.appSyncs > 0) && session && layer_syncs_actions(qpc_now())) {
-                sync_actions(session);
-                gaze.threadSyncQpc = qpc_now();
+            if (gaze.attached) {
+                ensure_gaze_space(session);
+                space = gaze.gameSpace ? gaze.gameSpace : gaze.space;
             }
-            if (gaze.attached && !gaze.space) {
-                XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
-                spaceInfo.action = gaze.action;
-                spaceInfo.poseInActionSpace.orientation.w = 1;
-                next.CreateActionSpace(session, &spaceInfo, &gaze.space);
-            }
-            space = gaze.attached ? (gaze.gameSpace ? gaze.gameSpace : gaze.space) : XR_NULL_HANDLE;
+        }
+        // While the game syncs nothing: synced here, off the game's threads, when the gaze or the menu needs it.
+        LookupSync sync;
+        if (session) {
+            ensure_view(session, threadView);
+            sync = sync_before_lookup(session, space, threadView, base ? time : 0, SyncBy::GazeThread);
         }
         if (space && base && time) {
             XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
@@ -331,7 +339,7 @@ void gaze_thread_run() {
             // input, and the trace's).
             XrVector3f head{0, 0, -1};
             bool haveHead = false;
-            if ((filter_on() || experiment.gazeTrace) && ensure_view(session, threadView)) {
+            if ((filter_on() || experiment.gazeTrace || sync.wantsHead) && ensure_view(session, threadView)) {
                 XrSpaceLocation inView{XR_TYPE_SPACE_LOCATION};
                 const XrResult rv = next.LocateSpace(space, threadView, time, &inView);
                 haveHead = XR_SUCCEEDED(rv) && (inView.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
@@ -352,6 +360,7 @@ void gaze_thread_run() {
             bool first = false;
             {
                 std::lock_guard guard(gaze.mutex);  // the counts the overlay and the log read
+                sync_after_lookup(sync, ok, haveHead ? &head : nullptr);
                 ++gaze.queries;
                 if (experiment.gaze)
                     ++gaze.wantedQueries;
@@ -383,6 +392,10 @@ void gaze_thread_run() {
             gazeThread.lookupMaxMs = std::max(gazeThread.lookupMaxMs, ms);
         } else {
             locating.unlock();
+            if (sync.synced) {
+                std::lock_guard guard(gaze.mutex);
+                sync_after_lookup(sync, false, nullptr);
+            }
             lock.lock();
         }
         gazeThread.wake.wait_until(lock, due, [] { return gazeThread.stop; });
@@ -430,8 +443,9 @@ bool gaze_now(XrSession session, XrSpace base, XrTime time, XrVector3f& directio
     bool syncsOwn = false;
     if (threaded) {
         std::lock_guard guard(gaze.mutex);
-        // The game syncs its actions (and ours with them), or nobody does and the thread syncs ours itself.
-        syncsOwn = gaze.syncsOwn && gaze.appSyncs == 0;
+        // The game syncs its actions (and ours with them), or nobody does and the thread syncs ours itself (attached
+        // alone, or OpenComposite only looks for controllers).
+        syncsOwn = (gaze.syncsOwn || gaze.querySyncs > 0) && gaze.appSyncs == 0;
         threaded = gaze.attached && (gaze.appSyncs > 0 || syncsOwn);
     }
     if (!threaded) {
@@ -526,6 +540,7 @@ void gaze_hold_report() {
 
 // For the log, every report: the gaze thread's lookups since the last one.
 void gaze_thread_report(double seconds) {
+    gaze_sync_report(seconds);
     using ull = unsigned long long;
     const ull f = freezes.exchange(0), fl = freezesStuck.exchange(0), c = candidates.exchange(0),
               cc = confirmed.exchange(0), cm = confirmedMoves.exchange(0), dr = dropped.exchange(0),

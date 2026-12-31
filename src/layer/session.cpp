@@ -675,12 +675,10 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     log_async(false);  // the session's last lines written before it goes
     pad_watch_stop();
     {
-        std::lock_guard guard(gaze.mutex);  // the session's spaces and attachment go with it
+        std::scoped_lock guard(gaze.syncMutex, gaze.mutex);  // the session's spaces and attachment go with it
         gaze.space = gaze.gameSpace = XR_NULL_HANDLE;
         gaze.attached = false;
-        gaze.appSyncs = gaze.lapseSyncs = 0;
-        gaze.appSyncQpc = 0;
-        gaze.appSets.clear();
+        gaze_sync_reset();
     }
     profile_events_session_destroyed(session);  // a change still queued for it is not the next session's
     log_line("xrDestroySession");

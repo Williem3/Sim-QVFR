@@ -41,12 +41,28 @@ XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event
 void profile_events_session_created(XrSession session);
 void profile_events_session_destroyed(XrSession session);
 void profile_events_attached(XrSession session);
+
+// gaze_sync.cpp
 XrResult XRAPI_CALL layerSyncActions(XrSession session, const XrActionsSyncInfo* info);
+XrResult XRAPI_CALL layerCreateActionSet(XrInstance instance, const XrActionSetCreateInfo* info, XrActionSet* set);
 XrResult XRAPI_CALL layerDestroyActionSet(XrActionSet set);
 // Whether the layer has to sync actions itself at `now` (qpc_now): the game never did this session, or it stopped.
-// sync_actions: that sync. Both under gaze.mutex.
+// Under gaze.mutex.
 bool layer_syncs_actions(int64_t now);
-void sync_actions(XrSession session);
+// The layer's sync before a lookup of the gaze action's `space` at `time`, when one is due. Takes gaze.syncMutex and
+// gaze.mutex itself, the runtime's calls outside gaze.mutex. `view`: a VIEW space, for the lookup before the sync.
+struct LookupSync {
+    bool synced = false, focused = false, compared = false;
+    bool wantsHead = false;  // sync_after_lookup needs the gaze eye-in-head
+    double atMs = 0;
+    GazeLook before;
+};
+LookupSync sync_before_lookup(XrSession session, XrSpace space, XrSpace view, XrTime time, SyncBy by);
+// What that lookup gave: tracked or not, and eye-in-head (`head` null: not looked up). Under gaze.mutex.
+void sync_after_lookup(const LookupSync& sync, bool tracked, const XrVector3f* head);
+void sync_for_menu(XrSession session);  // the settings menu's, unless the gaze lookups see to it
+void gaze_sync_reset();                 // a new session or instance. Under gaze.syncMutex and gaze.mutex
+void gaze_sync_report(double seconds);
 
 // gaze.cpp
 bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& direction);

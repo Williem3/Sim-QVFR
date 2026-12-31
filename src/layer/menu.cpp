@@ -511,6 +511,10 @@ void menu_controllers(XrSession session, int64_t now) {
     bool toggle = false;
     XrVector2f stick{};
     {
+        {
+            FramePartTimer part(FramePart::actionSync);
+            sync_for_menu(session);
+        }
         std::unique_lock guard(gaze.mutex, std::defer_lock);
         {
             FramePartTimer part(FramePart::gazeLock);
@@ -518,28 +522,22 @@ void menu_controllers(XrSession session, int64_t now) {
         }
         if (!gaze.attached || !gaze.menuToggle)
             return;
-        // The game syncs no actions (ACE, LMU) or stopped: the layer's set needs syncing for its states to change. The
-        // gaze thread does that 250 times a second while it runs: its last sync is fresh enough for a menu button.
-        // Otherwise the menu syncs it itself, at most every kMenuSyncMs (a press or a push lasts far longer), not every
-        // frame.
-        constexpr int64_t kMenuSyncMs = 25;
-        const int64_t fresh = qpc_ms(kMenuSyncMs);
-        const bool threadSynced = gaze.threadSyncQpc && now - gaze.threadSyncQpc < fresh;
-        if (layer_syncs_actions(now) && !threadSynced && (!gaze.menuSyncQpc || now - gaze.menuSyncQpc >= fresh)) {
-            FramePartTimer part(FramePart::actionSync);
-            sync_actions(session);
-            gaze.menuSyncQpc = now;
-        }
         FramePartTimer readPart(FramePart::actionRead);
         XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
         get.action = gaze.menuToggle;
         XrActionStateBoolean pressed{XR_TYPE_ACTION_STATE_BOOLEAN};
-        if (XR_SUCCEEDED(next.GetActionStateBoolean(session, &get, &pressed)) && pressed.isActive)
+        bool on = false;  // a controller that has the menu's actions
+        if (XR_SUCCEEDED(next.GetActionStateBoolean(session, &get, &pressed)) && pressed.isActive) {
+            on = true;
             toggle = pressed.currentState;
+        }
         get.action = gaze.menuNavigate;
         XrActionStateVector2f axes{XR_TYPE_ACTION_STATE_VECTOR2F};
-        if (XR_SUCCEEDED(next.GetActionStateVector2f(session, &get, &axes)) && axes.isActive)
+        if (XR_SUCCEEDED(next.GetActionStateVector2f(session, &get, &axes)) && axes.isActive) {
+            on = true;
             stick = axes.currentState;
+        }
+        if (on) gaze.menuReadsQpc = now;
         if (!menu.profileLogged && (toggle || stick.x != 0 || stick.y != 0)) {
             menu.profileLogged = true;
             XrPath hand = XR_NULL_PATH;

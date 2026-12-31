@@ -361,7 +361,7 @@ set_source_files_properties(src/probe/d3d12_vtable_index.c src/engine/d3d11_vtab
 # quad_flow_test and others). An OBJECT library, not a static one: every object is linked in, including xr_layer.cpp's
 # exported xrNegotiateLoaderApiLayerInterface, which nothing in the DLL references.
 add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/layer/config.cpp
-  src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/gaze_trace.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
+  src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/gaze_sync.cpp src/layer/gaze_trace.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
@@ -1209,6 +1209,12 @@ target_include_directories(profile_event_test PRIVATE src ${THIRD_PARTY}/openxr/
 target_compile_definitions(profile_event_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(profile_event_test PRIVATE sim_qvfr_layer)
 
+# The layer's xrSyncActions for the gaze against a fake runtime (layer/gaze_sync.cpp; tests/gaze_layer_sync_test.cpp).
+sim_qvfr_test(gaze_layer_sync_test tests/gaze_layer_sync_test.cpp)
+target_include_directories(gaze_layer_sync_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(gaze_layer_sync_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(gaze_layer_sync_test PRIVATE sim_qvfr_layer winmm)
+
 # Offline check of turbo mode's frame loop (layer/turbo.h) against fake runtimes, alone and through the layer's
 # xrWaitFrame and xrBeginFrame (tests/turbo_test.cpp).
 sim_qvfr_test(turbo_test tests/turbo_test.cpp)
@@ -1855,6 +1861,10 @@ target_compile_definitions(focus_converge_test PRIVATE UNICODE _UNICODE WIN32_LE
 sim_qvfr_test(gaze_filter_test tests/gaze_filter_test.cpp)
 target_include_directories(gaze_filter_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(gaze_filter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# Offline check of when the layer syncs for the gaze: fresh and latched runtimes on a clock (tests/gaze_sync_test.cpp).
+sim_qvfr_test(gaze_sync_test tests/gaze_sync_test.cpp)
+target_include_directories(gaze_sync_test PRIVATE src)
+target_compile_definitions(gaze_sync_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 # Offline check of the noise-adaptive gaze dead-zone (tests/gaze_steady_test.cpp).
 sim_qvfr_test(gaze_steady_test tests/gaze_steady_test.cpp)
 target_include_directories(gaze_steady_test PRIVATE src ${THIRD_PARTY}/openxr/include)

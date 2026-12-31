@@ -16,7 +16,7 @@ enum class FramePart : int {
     overlay,    // of menu: the performance overlay's card (osd_frame) and the clock's (clock_frame)
     keyboard,   // of menu: the hotkeys and wheel buttons read (menu_keyboard)
     controllers,  // of menu: the controllers' menu actions read from the runtime (menu_controllers), the lock included
-    gazeLock,   // of controllers: waiting for the gaze's lock (the gaze thread holds it around its own runtime calls)
+    gazeLock,   // of controllers: waiting for the gaze's lock
     actionSync, // of controllers: the layer's action set synced (only when the game syncs none)
     actionRead, // of controllers: the two action states read
     optimizer,  // of menu: the QVFR optimizer's tick

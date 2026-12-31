@@ -85,6 +85,7 @@ XrResult XRAPI_CALL layerGetInstanceProcAddr(XrInstance instance, const char* na
         SIMQVFR_INTERCEPT(AcquireSwapchainImage)
         SIMQVFR_INTERCEPT(ReleaseSwapchainImage)
         SIMQVFR_INTERCEPT(SuggestInteractionProfileBindings)
+        SIMQVFR_INTERCEPT(CreateActionSet)
         SIMQVFR_INTERCEPT(AttachSessionActionSets)
         SIMQVFR_INTERCEPT(SyncActions)
         if (next.DestroyActionSet)
