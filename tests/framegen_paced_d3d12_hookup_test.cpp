@@ -345,7 +345,7 @@ struct Run {
     std::function<bool(int, int&)> each;  // before each frame: false ends the run; sets the game's CPU work (ms)
     int holdQueueAt = 0,
         holdQueueMs = 0;         // our queue held so long from this frame (a GPU busy past every wait's limit)
-    bool harnessResets = false;  // the fake runtime's planted defect: its allocator reset after a timed-out wait
+    bool harnessResets = false;  // plant a premature reset attempt after a timed-out wait
     bool noReadBack = false;     // the fake runtime reads nothing back (the presenter never held by it)
     bool splitWait = false;      // xrWaitFrame on a thread of its own (as AC EVO's game thread), the rest on this one
     int switchWaitAt = 0;        // ... from this wait on another waiting thread (the game's waiting thread changes)
@@ -389,7 +389,55 @@ struct Seen {
     uint64_t destroyedCopying = 0;  // runtime swapchains destroyed while our copy into them was pending
     uint64_t putOff = 0;            // ... their destroy put off for it
 };
-bool removalExpected = false;  // (the harness control's run: its device removed, the program ends there)
+int scenesRan = 0;
+std::chrono::steady_clock::time_point controlStart;
+
+// The planted defect tries to reuse a busy allocator. Intercept the attempt at the normal boundary
+// while the queue release is locked out. Even a broken guard can call only the spy in this control.
+[[noreturn]] void reset_control(FakeXr12& xr) {
+    ComPtr<ID3D12InfoQueue> q;
+    const uint64_t read = xr.lastRead, done = xr.fence->GetCompletedValue();
+    const uint64_t stallDone = xr.stall->GetCompletedValue();
+    const unsigned prior = xr.readGuard.succeeded;
+    const bool pending = xr.controlArmed && xr.readTimeouts == 1 && read && done < read && stallDone == 0;
+    const auto& order = xr.controlOrder;
+    const bool ordered = order.matches(xr.readSubmissions, read, done);
+    const bool ready = pending && ordered && prior > 1 && xr.readGuard.blocked == 0 && xr.listResets == prior &&
+                       xr.readSubmissions == prior && xr.submittedAllocator == xr.alloc.Get() && !xr.chainErrors &&
+                       !xr.frames.violation_count() && SUCCEEDED(xr.dev.As(&q)) &&
+                       SUCCEEDED(xr.dev->GetDeviceRemovedReason()) && debug_errors() == 0;
+    unsigned calls = 0;
+    const auto spy = [&](ID3D12CommandAllocator*) {
+        ++calls;
+        return E_FAIL;
+    };
+    const auto attempt = ready ? xr.reset_read(spy) : ReadReset::Failed;
+    const bool caught = ready && xr.readGuard.intercepted(attempt, calls) && xr.readGuard.done == done &&
+                        xr.readGuard.target == read && xr.lastRead == read &&
+                        xr.stall->GetCompletedValue() == stallDone && xr.fence->GetCompletedValue() == done &&
+                        xr.readGuard.succeeded == prior && xr.listResets == prior && xr.readSubmissions == prior &&
+                        SUCCEEDED(xr.dev->GetDeviceRemovedReason()) && debug_errors() == 0;
+    std::printf(
+        "  held_queue_control: hold_ms=%d timeout_ms=5000 armed=%d wait_hr=0x%08lX stall=%llu/%llu "
+        "read=%llu/%llu timeouts=%d ready=%d prior=%u blocked=%u reset_calls=%u lists=%u submits=%u\n",
+        xr.controlMs, xr.controlArmed, (unsigned long)xr.controlWait, (unsigned long long)stallDone,
+        (unsigned long long)xr.controlTarget, (unsigned long long)done, (unsigned long long)read, xr.readTimeouts,
+        ready, prior, xr.readGuard.blocked, calls, xr.listResets, xr.readSubmissions);
+    std::printf("  held_queue_control order: before=%u previous=%llu boundary=%llu first=%u binding=%llu "
+                "target=%llu ordered=%d\n",
+                order.before, (unsigned long long)order.previous, (unsigned long long)order.boundary, order.first,
+                (unsigned long long)order.binding, (unsigned long long)order.target, ordered);
+    control("held_queue", caught, "premature allocator reuse intercepted after the real texel timeout");
+    char part[32] = {};
+    GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part));
+    std::printf("framegen_paced_d3d12_hookup scene held_queue_control: %.1f s\n",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - controlStart).count());
+    std::printf("framegen_paced_d3d12_hookup: %d scenes ran (part %s)\n", scenesRan, part[0] ? part : "all");
+    check(scenesRan > 0, "framegen_paced_d3d12_hookup: at least one scene ran");
+    const int result = test_result();
+    std::fflush(stdout);
+    ExitProcess(result);
+}
 
 // A game that waits for its frames on a thread of its own (AC EVO's game thread) and begins, draws and ends them on
 // another: the wait for frame N+1 once frame N is begun. `switchAt`: from that wait on another waiting thread.
@@ -704,6 +752,16 @@ class Game {
 
     void end(Seen& seen) {
         const auto from = std::chrono::steady_clock::now();
+        // Only the planted defect has a fresh budget per wait. Release it once it has had a chance to
+        // exceed the 10 s negative gate. A fast return still fails that gate: join *after* recording it.
+        std::thread release;
+        HRESULT released = S_OK;
+        if (run_.stuckAt && run_.faults.oldEndWaits) {
+            release = std::thread([from, f = fakeXr->stall, v = fakeXr->stallValue, &released] {
+                std::this_thread::sleep_until(from + std::chrono::milliseconds(12500));
+                released = f->Signal(v);
+            });
+        }
         runtime.EndSession(session_);
         wait_value(fence_.Get(), value_, 5000, ": the test game's queue at its session's end");
         runtime.DestroySwapchain(chain_);
@@ -711,6 +769,10 @@ class Game {
         for (XrSwapchain h : extras_) runtime.DestroySwapchain(h);
         runtime.DestroySession(session_);
         seen.endMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+        if (release.joinable()) {
+            release.join();
+            check(SUCCEEDED(released), "end_deadline control: queue released at 12.5 s");
+        }
     }
 
   private:
@@ -781,7 +843,7 @@ Seen play(const Run& r) {
     fakeXr->readRowW = r.stuckAt || r.noReadBack ? 0 : kEyeW;  // (a read-back waits for our queue: stuck then)
     fakeXr->readBack = !r.stuckAt && !r.noReadBack;
     fakeXr->readRowY = kH / 2;
-    fakeXr->resetOnTimeout = r.harnessResets;
+    if (r.harnessResets) fakeXr->timeoutControl = reset_control;
     const uint64_t copyingBefore = fg::destroyed_while_copying_for_tests(),
                    putOffBefore = fg::destroys_put_off_for_tests();
     fg::set_faults(r.faults);
@@ -916,7 +978,7 @@ Seen play(const Run& r) {
         }
         if (r.stuckAt && k == r.stuckAt) {
             fakeXr->stallMs = 60000;
-            fakeXr->stall_ours();
+            fakeXr->stall_ours(r.faults.oldEndWaits);
             seen.stalls = fakeXr->stallValue;
             uint64_t done = 0, sent = 0;
             fg::our_queue_for_tests(done, sent);
@@ -937,6 +999,9 @@ Seen play(const Run& r) {
             seen.restartNs = steady_ns();
         }
         if (r.holdQueueAt && k == r.holdQueueAt) {  // our queue held past every wait's limit (5 s and 3 s)
+            // Do not arm in the middle of end()'s read. The periodic hold inside end() already owns m.
+            std::unique_lock lock(fakeXr->m, std::defer_lock);
+            if (r.harnessResets) lock.lock();
             fakeXr->stallMs = r.holdQueueMs;
             fakeXr->stall_ours();
             seen.holdQueueNs = steady_ns();
@@ -999,14 +1064,6 @@ Seen play(const Run& r) {
     seen.putOff = fg::destroys_put_off_for_tests() - putOffBefore;
     // A removed device makes every later scene a dead one's: the run stops here, with the reason.
     if (const HRESULT removed = device->GetDeviceRemovedReason(); FAILED(removed)) {
-        if (removalExpected) {  // (the harness control: the old harness's reset takes the device, as it must)
-            std::printf(
-                "framegen_paced_d3d12_hookup gate held_queue control: the fake runtime resets its allocator after "
-                "a timed-out wait: device removed (0x%08lX) -> FAIL as it must\n",
-                (unsigned long)removed);
-            std::fflush(stdout);
-            ExitProcess(test_result());
-        }
         std::printf("framegen_paced_d3d12_hookup gate device: removed in this run (0x%08lX), the debug layer's lines "
                     "above -> CHECK\n",
                     (unsigned long)removed);
@@ -2124,24 +2181,21 @@ void held_queue() {
         (unsigned long long)m.destroyedCopying, (unsigned long long)m.putOff, m.debug);
 }
 
-// The harness before: its read-back allocator reset after a timed-out wait. Takes the device (the program ends here):
-// only last, or alone.
+// The old harness would reset after a timed-out wait. A real timeout now exits at the guard in reset_control.
 void held_queue_control() {
+    controlStart = std::chrono::steady_clock::now();
     Run r;
+    r.warps = false;  // A slow first warp can time out the texel read before the planted hold at frame 20.
     r.frames = 40;
     r.holdQueueAt = 20;
     r.holdQueueMs = 6000;
     r.harnessResets = true;
-    removalExpected = true;
-    const Seen s = play(r);
-    removalExpected = false;
-    control("held_queue", s.debug > 0,
-            "the fake runtime resets its allocator after a timed-out wait: debug layer " + n(s.debug));
+    play(r);
+    control("held_queue", false, "the expected timed-out texel read was not observed");
 }
 
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 // SQVFR_HOOKUP_PART (ctest sets it, one entry a part): the scenes of that part (kScenes), unset all; the warm-up always.
-int scenesRan = 0;
 void within(const char* scene, int seconds, void (*run)(), const char* scenePart = "") {
     const bool warm = std::strcmp(scene, "warm_up") == 0;
     char part[32] = {};
@@ -2249,7 +2303,7 @@ const Scene kScenes[] = {
     {"live_sizes", 90, live_sizes, "rest_d"},
     {"fault_in_the_mod", 120, fault_in_the_mod, "rest_d"},
     {"held_queue", 240, held_queue, "rest_d"},
-    {"held_queue_control", 120, held_queue_control, "rest_d"},  // (last of its part: its device is removed)
+    {"held_queue_control", 120, held_queue_control, "held_control"},  // (last: exits at the reset guard)
 };
 
 // SQVFR_HOOKUP_CHECK_PARTS=<part>,<part>...: ctest's entries cover every scene once (no device): each scene's part is
@@ -2291,6 +2345,54 @@ bool parts_cover(const std::string& list, std::string& why) {
     return true;
 }
 int check_parts(const std::string& list) {
+    ReadOrder order{4, 0, 8, 8, 0, 0};
+    ReadOrder early{4, 0, 8, 9, 0, 0};
+    early.submitted(5, 9, 10);  // The binding signal was already queued when the hold began.
+    order.submitted(5, 9, 10);
+    const bool ordered = order.matches(5, 10, 8);
+    const bool stale = !early.matches(5, 10, 8) && !order.matches(4, 8, 7) && !order.matches(5, 10, 9);
+    order.submitted(6, 11, 12);
+    const bool unrelated = !order.matches(6, 12, 10) && order.matches(5, 10, 8);
+    std::printf("framegen_paced_d3d12_hookup gate read_order: first post-arm read -> %s\n",
+                ordered ? "PASS" : "CHECK");
+    std::printf("framegen_paced_d3d12_hookup gate read_order control: pre-arm, signalled, later read -> %s\n",
+                stale && unrelated ? "FAIL as it must" : "CHECK");
+    ReadGuard guard;
+    unsigned resets = 0;
+    const auto reset = [&] {
+        ++resets;
+        return S_OK;
+    };
+    const bool complete = guard.attempt(9, 9, reset) == ReadReset::Done &&
+                          guard.attempt(10, 9, reset) == ReadReset::Done && resets == 2 && guard.succeeded == 2;
+    unsigned calls = 0;
+    const auto spy = [&] {
+        ++calls;
+        return E_FAIL;
+    };
+    const auto blocked = guard.attempt(8, 9, spy);
+    const bool intercepted = guard.intercepted(blocked, calls);
+    // A defect calls through despite reporting a block. The same evidence check must reject it.
+    spy();
+    const bool bypass = calls == 1 && !guard.intercepted(blocked, calls);
+    const bool failed = guard.attempt(UINT64_MAX, 9, spy) == ReadReset::Failed && calls == 1 &&
+                        guard.attempt(9, 9, spy) == ReadReset::Failed && calls == 2 && guard.succeeded == 2 &&
+                        guard.blocked == 1;
+    std::printf("framegen_paced_d3d12_hookup gate reset_guard: complete, past, pending -> %s\n",
+                complete && intercepted ? "PASS" : "CHECK");
+    std::printf("framegen_paced_d3d12_hookup gate reset_guard control: removal, failed reset, bypass -> %s\n",
+                failed && bypass ? "FAIL as it must" : "CHECK");
+    const bool waits = fence_wait_result(S_OK, WAIT_TIMEOUT, 8, 9) == FenceWait::TimedOut &&
+                       fence_wait_result(S_OK, WAIT_TIMEOUT, 9, 9) == FenceWait::Complete &&
+                       fence_wait_result(S_OK, WAIT_OBJECT_0, 9, 9) == FenceWait::Complete;
+    const bool rejected = fence_wait_result(E_FAIL, WAIT_TIMEOUT, 8, 9) == FenceWait::Failed &&
+                          fence_wait_result(S_OK, WAIT_FAILED, 9, 9) == FenceWait::Failed &&
+                          fence_wait_result(S_OK, WAIT_OBJECT_0, 8, 9) == FenceWait::Failed &&
+                          fence_wait_result(S_OK, WAIT_TIMEOUT, UINT64_MAX, 9) == FenceWait::Failed;
+    std::printf("framegen_paced_d3d12_hookup gate read_wait: only an outstanding timeout counts -> %s\n",
+                waits ? "PASS" : "CHECK");
+    std::printf("framegen_paced_d3d12_hookup gate read_wait control: failed setup, wait, stale wake, removal -> %s\n",
+                rejected ? "FAIL as it must" : "CHECK");
     std::string why;
     const bool ok = parts_cover(list, why);
     std::printf("framegen_paced_d3d12_hookup gate parts: %zu scenes, entries %s -> %s\n", std::size(kScenes),
@@ -2301,7 +2403,8 @@ int check_parts(const std::string& list) {
     const bool caught = !parts_cover(cut, cutWhy);
     std::printf("framegen_paced_d3d12_hookup gate parts control: the last entry left out: %s -> %s\n", cutWhy.c_str(),
                 caught ? "FAIL as it must" : "CHECK (the control didn't fail)");
-    return ok && caught ? 0 : 1;
+    const bool ordering = ordered && stale && unrelated;
+    return ok && caught && waits && rejected && complete && intercepted && failed && bypass && ordering ? 0 : 1;
 }
 
 }  // namespace

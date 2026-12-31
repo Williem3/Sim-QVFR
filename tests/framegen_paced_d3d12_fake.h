@@ -43,6 +43,10 @@ class FakeFrames12 {
     FakeFrames12(int64_t period, Blocks blocks) : period_(period), blocks_(blocks) {}
 
     int violations = 0, discarded = 0;
+    int violation_count() {
+        std::lock_guard lock(m_);
+        return violations;
+    }
     std::atomic<bool> hang{false};              // xrWaitFrame does not return
     std::atomic<bool> hangBegin{false};         // xrBeginFrame does not return
     std::atomic<bool> hangEnd{false};           // xrEndFrame does not return
@@ -139,19 +143,72 @@ class FakeFrames12 {
     bool waited_ = false, begun_ = false;
 };
 
+enum class FenceWait { Complete, TimedOut, Failed };
+constexpr FenceWait fence_wait_result(HRESULT armed, DWORD waited, uint64_t done, uint64_t target) {
+    if (FAILED(armed) || (waited != WAIT_OBJECT_0 && waited != WAIT_TIMEOUT) || done == UINT64_MAX)
+        return FenceWait::Failed;
+    if (done >= target) return FenceWait::Complete;
+    return waited == WAIT_TIMEOUT ? FenceWait::TimedOut : FenceWait::Failed;
+}
+
 // Waits on the CPU for a fence value.
 // (a wait that ran out of time is said: whatever the caller does next with that fence's allocator is then unsafe)
-inline bool wait_value(ID3D12Fence* f, uint64_t v, DWORD ms = 5000, const char* what = "") {
-    if (f->GetCompletedValue() >= v) return true;
+inline bool wait_value(ID3D12Fence* f, uint64_t v, DWORD ms = 5000, const char* what = "", bool* timedOut = nullptr) {
+    if (timedOut) *timedOut = false;
+    const uint64_t before = f->GetCompletedValue();
+    if (before >= v) return before != UINT64_MAX;
     HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    f->SetEventOnCompletion(v, e);
-    const bool ok = WaitForSingleObject(e, ms) == WAIT_OBJECT_0 || f->GetCompletedValue() >= v;
+    if (!e) return false;
+    const HRESULT armed = f->SetEventOnCompletion(v, e);
+    const DWORD waited = SUCCEEDED(armed) ? WaitForSingleObject(e, ms) : WAIT_FAILED;
+    const uint64_t done = f->GetCompletedValue();
+    const auto result = fence_wait_result(armed, waited, done, v);
+    if (timedOut) *timedOut = result == FenceWait::TimedOut;
     CloseHandle(e);
-    if (!ok)
+    if (result == FenceWait::TimedOut)
         std::printf("  wait_value: fence %p not at %llu after %lu ms (at %llu)%s\n", (void*)f, (unsigned long long)v,
-                    (unsigned long)ms, (unsigned long long)f->GetCompletedValue(), what);
-    return ok;
+                    (unsigned long)ms, (unsigned long long)done, what);
+    return result == FenceWait::Complete;
 }
+
+// The sole path to Reset on the read-back allocator. A removed device reports UINT64_MAX.
+enum class ReadReset { Done, Blocked, Failed };
+struct ReadGuard {
+    unsigned succeeded = 0, blocked = 0;
+    uint64_t done = 0, target = 0;
+    bool intercepted(ReadReset result, unsigned calls) const {
+        return result == ReadReset::Blocked && blocked == 1 && calls == 0 && done < target;
+    }
+    template <class Reset>
+    ReadReset attempt(uint64_t completed, uint64_t required, Reset reset) {
+        done = completed;
+        target = required;
+        if (done == UINT64_MAX) return ReadReset::Failed;
+        if (done < target) {
+            ++blocked;
+            return ReadReset::Blocked;
+        }
+        if (FAILED(reset())) return ReadReset::Failed;
+        ++succeeded;
+        return ReadReset::Done;
+    }
+};
+
+// The wait and the reads are serialized by FakeXr12::m. Only the very next submission can prove the hold.
+struct ReadOrder {
+    unsigned before = 0, first = 0;
+    uint64_t previous = 0, boundary = 0, binding = 0, target = 0;
+    void submitted(unsigned index, uint64_t signal, uint64_t read) {
+        if (first) return;
+        first = index;
+        binding = signal;
+        target = read;
+    }
+    bool matches(unsigned index, uint64_t read, uint64_t done) const {
+        return before && first == before + 1 && index == first && previous && previous <= boundary &&
+               boundary < binding && binding < target && read == target && previous <= done && done < binding;
+    }
+};
 
 struct FakeXr12 {
     struct Chain {
@@ -198,15 +255,57 @@ struct FakeXr12 {
         if (markedNow) ++(markedNow() ? markedCalls : unmarkedCalls);
     }
     // A read-back's allocator is reset only once its last read is done: a read that waited too long is counted and
-    // given up, never its allocator reset under it. resetOnTimeout: the planted defect (the harness before: it went on).
+    // given up, never its allocator reset under it. The control attempts the same guard with a spy.
     uint64_t lastRead = 0;
+    ID3D12CommandAllocator* submittedAllocator = nullptr;
+    ReadGuard readGuard;
+    unsigned listResets = 0, readSubmissions = 0;
     int readTimeouts = 0, destroyedBusy = 0;
-    bool resetOnTimeout = false;
-    bool read_free() {
-        if (resetOnTimeout || fence->GetCompletedValue() >= lastRead) return true;
-        if (wait_value(fence.Get(), lastRead, 5000, ": the fake runtime's read-back")) return true;
+    void (*timeoutControl)(FakeXr12&) = nullptr;
+    std::mutex releaseGuard;
+    bool controlArmed = false;
+    ReadOrder controlOrder;
+    uint64_t controlBinding = 0;
+    HRESULT controlWait = E_PENDING;
+    uint64_t controlTarget = 0;
+    int controlMs = 0;
+    // A setup or device failure invalidates the run, even if another read really did time out.
+    [[noreturn]] static void read_failure(const char* what) {
+        std::printf("  fake runtime read-back: infrastructure failure%s -> CHECK\n", what);
+        std::fflush(stdout);
+        ExitProcess(1);
+    }
+    bool read_done(const char* what) {
+        bool timedOut = false;
+        if (wait_value(fence.Get(), lastRead, 5000, what, &timedOut)) return true;
+        if (!timedOut) read_failure(what);
         ++readTimeouts;
         return false;
+    }
+    template <class Reset>
+    ReadReset reset_read(Reset reset) {
+        if (!alloc || !fence || (lastRead && submittedAllocator != alloc.Get())) return ReadReset::Failed;
+        return readGuard.attempt(fence->GetCompletedValue(), lastRead, [&] { return reset(alloc.Get()); });
+    }
+    bool read_free() {
+        if (!read_done(": the fake runtime's read-back")) return false;
+        if (FAILED(binding->Signal(fence.Get(), ++fenceValue)) || FAILED(own->Wait(fence.Get(), fenceValue)) ||
+            reset_read([](ID3D12CommandAllocator* a) { return a->Reset(); }) != ReadReset::Done ||
+            FAILED(list->Reset(alloc.Get(), nullptr)))
+            read_failure(": queue ordering or allocator/list reset");
+        if (timeoutControl) controlBinding = fenceValue;
+        ++listResets;
+        return true;
+    }
+    void submit_read() {
+        if (FAILED(list->Close())) read_failure(": list close");
+        ID3D12CommandList* lists[] = {list.Get()};
+        own->ExecuteCommandLists(1, lists);
+        if (FAILED(own->Signal(fence.Get(), ++fenceValue))) read_failure(": queue signal");
+        lastRead = fenceValue;
+        submittedAllocator = alloc.Get();
+        ++readSubmissions;
+        if (controlArmed) controlOrder.submitted(readSubmissions, controlBinding, lastRead);
     }
     int stallEvery = 0;  // every so many frames our queue is held up for `stallMs` (a Wait of the runtime's on it)
     int stallMs = 0;
@@ -251,6 +350,14 @@ struct FakeXr12 {
             FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
             FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stall))))
             return XR_ERROR_RUNTIME_FAILURE;
+        // A replacement allocator and fence have no previous submission on this session.
+        lastRead = 0;
+        submittedAllocator = nullptr;
+        readGuard = {};
+        listResets = readSubmissions = 0;
+        controlArmed = false;
+        controlOrder = {};
+        controlBinding = 0;
         alloc->SetName(L"the fake runtime's read-back allocator");
         list->SetName(L"the fake runtime's read-back list");
         list->Close();
@@ -414,10 +521,6 @@ struct FakeXr12 {
     // the texel on a queue of the runtime's own.
     int read_red(ID3D12Resource* t, UINT x) {
         if (!read_free()) return -1;
-        binding->Signal(fence.Get(), ++fenceValue);
-        own->Wait(fence.Get(), fenceValue);
-        alloc->Reset();
-        list->Reset(alloc.Get(), nullptr);
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = t;
@@ -435,18 +538,17 @@ struct FakeXr12 {
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list->ResourceBarrier(1, &b);
-        list->Close();
-        ID3D12CommandList* lists[] = {list.Get()};
-        own->ExecuteCommandLists(1, lists);
-        own->Signal(fence.Get(), ++fenceValue);
-        lastRead = fenceValue;
-        if (!wait_value(fence.Get(), fenceValue, 5000, ": the fake runtime's texel read")) {
-            ++readTimeouts;
+        submit_read();
+        if (!read_done(": the fake runtime's texel read")) {
+            if (timeoutControl) {
+                std::lock_guard lock(releaseGuard);
+                timeoutControl(*this);
+            }
             return -1;
         }
         void* p = nullptr;
         const D3D12_RANGE range{0, 4};
-        if (FAILED(readback->Map(0, &range, &p))) return -1;
+        if (FAILED(readback->Map(0, &range, &p))) read_failure(": texel map");
         const int red = static_cast<const uint8_t*>(p)[0];
         readback->Unmap(0, nullptr);
         return red;
@@ -455,10 +557,6 @@ struct FakeXr12 {
     std::vector<uint8_t> read_row(ID3D12Resource* t, UINT x, UINT y, UINT w) {
         std::vector<uint8_t> out;
         if (!w || w > 1024 || !read_free()) return out;
-        binding->Signal(fence.Get(), ++fenceValue);
-        own->Wait(fence.Get(), fenceValue);
-        alloc->Reset();
-        list->Reset(alloc.Get(), nullptr);
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = t;
@@ -476,32 +574,39 @@ struct FakeXr12 {
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list->ResourceBarrier(1, &b);
-        list->Close();
-        ID3D12CommandList* lists[] = {list.Get()};
-        own->ExecuteCommandLists(1, lists);
-        own->Signal(fence.Get(), ++fenceValue);
-        lastRead = fenceValue;
-        if (!wait_value(fence.Get(), fenceValue, 5000, ": the fake runtime's row read")) {
-            ++readTimeouts;
-            return out;
-        }
+        submit_read();
+        if (!read_done(": the fake runtime's row read")) return out;
         void* p = nullptr;
         const D3D12_RANGE range{0, (SIZE_T)w * 4};
-        if (FAILED(readback->Map(0, &range, &p))) return out;
+        if (FAILED(readback->Map(0, &range, &p))) read_failure(": row map");
         for (UINT i = 0; i < w; ++i) out.push_back(static_cast<const uint8_t*>(p)[4 * i]);
         readback->Unmap(0, nullptr);
         return out;
     }
   public:
     // Our queue held up for a while, as a long pass of the game would: copies on it are late.
-    void stall_ours() {
-        binding->Wait(stall.Get(), ++stallValue);
+    void stall_ours(bool releaseAtEnd = false) {
+        const HRESULT queued = binding->Wait(stall.Get(), ++stallValue);
+        if (timeoutControl) {
+            std::lock_guard lock(releaseGuard);
+            controlWait = queued;
+            controlTarget = stallValue;
+            controlMs = stallMs;
+            controlOrder = {readSubmissions, 0, lastRead, fenceValue, 0, 0};
+            controlArmed = SUCCEEDED(queued) && stallMs == 6000 && stallValue == 1;
+        }
+        if (releaseAtEnd) return;
         ComPtr<ID3D12Fence> f = stall;
         const uint64_t v = stallValue;
         const int ms = stallMs;
-        stallers.emplace_back([f, v, ms] {
+        stallers.emplace_back([guard = timeoutControl ? &releaseGuard : nullptr, f, v, ms] {
             Sleep((DWORD)ms);
-            f->Signal(v);
+            if (guard) {
+                std::lock_guard lock(*guard);
+                f->Signal(v);
+            } else {
+                f->Signal(v);
+            }
         });
     }
 };

@@ -2688,7 +2688,8 @@ set_tests_properties(framegen_paced_d3d12_presenter_refresh_test PROPERTIES
 # names), each under 200 s of the 300 (measured 56-164 s): a scene takes 2-80 s, an automatic one 50-150 s, each session's
 # first warp about 7 s on WARP.
 # framegen_paced_d3d12_hookup_test itself makes no device: it checks these entries cover every scene once.
-set(SIM_QVFR_HOOKUP_PARTS rest_a rest_b rest_c rest_d automatic_a automatic_b automatic_c trace)
+# The premature allocator reuse check has its own disposable WARP device and exit status.
+set(SIM_QVFR_HOOKUP_PARTS rest_a rest_b rest_c rest_d automatic_a automatic_b automatic_c trace held_control)
 string(REPLACE ";" "," _hookup_parts "${SIM_QVFR_HOOKUP_PARTS}")
 set_property(TEST framegen_paced_d3d12_hookup_test APPEND PROPERTY ENVIRONMENT "SQVFR_HOOKUP_CHECK_PARTS=${_hookup_parts}")
 set(_hookup_tests)
