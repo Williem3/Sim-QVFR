@@ -170,10 +170,25 @@ def missing_inputs(chosen):
         folder = Path(os.getenv("SQVFR_PACED_DUMP_DIR", ""))
         if not folder.is_absolute() or not folder.is_dir():
             return ["Set SQVFR_PACED_DUMP_DIR to an absolute directory of trusted offline replay data"]
-        # The replay accepts one frame or its parent. No capture files are opened here.
-        direct = folder.name.startswith("framegen-paced-dump-") and (folder / "inputs.txt").is_file()
-        if not direct and not any(p.is_file() for p in folder.glob("framegen-paced-dump-*/inputs.txt")):
-            return ["SQVFR_PACED_DUMP_DIR contains no framegen-paced-dump-* frame with inputs.txt"]
+        # The replay examines the root itself and its immediate children. Check only
+        # names and file presence here. C++ verifies timestamps and actual images.
+        seen = set()
+        for frame in (folder, *folder.glob("framegen-paced-dump-*")):
+            match = re.match(r"framegen-paced-dump-([0-9]+)", frame.name)
+            if match and (frame / "inputs.txt").is_file():
+                number = int(match[1])
+                if number - 1 in seen or number + 1 in seen:
+                    break
+                seen.add(number)
+        else:
+            return ["SQVFR_PACED_DUMP_DIR needs consecutive framegen-paced-dump-<frame> folders with inputs.txt"]
+        coords = os.getenv("SQVFR_PACED_DUMP_BOX", "").split()
+        if (len(coords) == 4 and all(re.fullmatch(r"[+-]?[0-9]{1,10}", c) for c in coords)
+                and all(-2147483648 <= int(c) <= 2147483647 for c in coords)):
+            x0, y0, x1, y1 = map(int, coords)
+            if x1 > x0 and y1 > y0:
+                return []
+        return ["Set SQVFR_PACED_DUMP_BOX to four integers 'x0 y0 x1 y1' enclosing the replay measurement area"]
     return []
 
 

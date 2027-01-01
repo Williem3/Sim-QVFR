@@ -38,7 +38,12 @@ During a long run, use `--status` from a second shell. It reads the current batc
 
 A retry runs only failed entries and their fixture, one at a time, on unchanged inputs. A successful diagnostic leaves the first failure in history. A skip, disabled entry, incomplete run, changed source, generated test definitions, binaries or failed scan blocks managed packaging. Resolve failures and run a new integration verification before packaging.
 
-If a selected test needs D3D12 replay data, set `SQVFR_PACED_DUMP_DIR` to an absolute directory of trusted offline captures. The plan reports a missing setting or directory. The driver stops before starting other tests if that preflight fails. The replay test checks the data. Keep the directory unchanged for the whole run and any diagnostic retry. External captures are outside the source and binary hashes.
+If a selected test needs D3D12 replay data, set these in the verification shell before planning or running.
+
+- `SQVFR_PACED_DUMP_DIR` names an absolute directory of trusted offline captures. The root and its immediate children must include consecutive `framegen-paced-dump-<frame>` directories with `inputs.txt`.
+- `SQVFR_PACED_DUMP_BOX` contains four space-separated integers `x0 y0 x1 y1` for a nonempty rectangle over the dark feature in those captures. Use the recorded region for the selected eye. `SQVFR_PACED_DUMP_EYE` defaults to 0. Set it to 1 for the other eye.
+
+The plan reports missing prerequisites. The driver stops before starting tests if this preflight fails. The replay test itself checks frame timestamps, images and the dark-region control. Keep the directory unchanged for the whole run and any diagnostic retry. External captures are outside the source and binary hashes.
 
 On branches with split D3D12 scenarios, use `-Case` with one exact CTest name and `-Scene` with one scene name. The scene must belong to that case. Never set global scene filters. The driver rejects inherited selectors.
 

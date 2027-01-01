@@ -171,9 +171,35 @@ class Selection(unittest.TestCase):
             frame.mkdir()
             self.assertTrue(verify.missing_inputs(replay))
             (frame / "inputs.txt").write_text("synthetic")
-            for valid in (name, str(frame)):
-                os.environ["SQVFR_PACED_DUMP_DIR"] = valid
-                self.assertFalse(verify.missing_inputs(replay))
+            os.environ["SQVFR_PACED_DUMP_BOX"] = "2 3 9 10"
+            self.assertTrue(verify.missing_inputs(replay))  # One dump can never make a pair.
+            other = Path(name) / "framegen-paced-dump-3"
+            other.mkdir()
+            (other / "inputs.txt").write_text("synthetic")
+            self.assertTrue(verify.missing_inputs(replay))  # Frame 2 is absent.
+            other.rename(Path(name) / "framegen-paced-dump-0002")
+            self.assertFalse(verify.missing_inputs(replay))
+            os.environ["SQVFR_PACED_DUMP_DIR"] = str(frame)
+            self.assertTrue(verify.missing_inputs(replay))  # Siblings are outside this root.
+            nested = frame / "framegen-paced-dump-2"
+            nested.mkdir()
+            (nested / "inputs.txt").write_text("synthetic")
+            self.assertFalse(verify.missing_inputs(replay))
+
+    def test_replay_needs_a_usable_box(self):
+        replay = {"framegen_paced_d3d12_dump_replay_test"}
+        with tempfile.TemporaryDirectory() as name, patch.dict(os.environ, clear=True):
+            os.environ["SQVFR_PACED_DUMP_DIR"] = name
+            for i in (4, 5):
+                frame = Path(name) / f"framegen-paced-dump-{i}"
+                frame.mkdir()
+                (frame / "inputs.txt").write_text("synthetic")
+            self.assertIn("SQVFR_PACED_DUMP_BOX", verify.missing_inputs(replay)[0])
+            for invalid in ("", "1 2 3", "a b c d", "1 1 1 2", "1 5 2 4", "1 1 2 3 4", "0 0 2147483648 1"):
+                os.environ["SQVFR_PACED_DUMP_BOX"] = invalid
+                self.assertIn("SQVFR_PACED_DUMP_BOX", verify.missing_inputs(replay)[0])
+            os.environ["SQVFR_PACED_DUMP_BOX"] = "  10 20   30 40 "
+            self.assertFalse(verify.missing_inputs(replay))
 
 
 class Evidence(unittest.TestCase):
@@ -413,9 +439,9 @@ class Orchestration(unittest.TestCase):
         self.chosen = plan.expected(self.inv, names)
         return verify.json.dumps(dict(tests=[entry(n) for n in self.chosen]))
 
-    def attempt(self, source="tree"):
+    def attempt(self, source="tree", env=None):
         with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.dict(os.environ, clear=True))
+            stack.enter_context(patch.dict(os.environ, env or {}, clear=True))
             stack.enter_context(patch.object(verify, "changes", return_value=("base", ["tests/ac.cpp"])))
             stack.enter_context(patch.object(verify, "source", return_value=source))
             stack.enter_context(patch.object(verify, "git", return_value="head"))
@@ -487,6 +513,17 @@ class Orchestration(unittest.TestCase):
         self.inv["framegen_paced_d3d12_dump_replay_test"] = self.inv["ac_test"]
         with self.assertRaisesRegex(ValueError, "SQVFR_PACED_DUMP_DIR"):
             self.attempt()
+        self.assertEqual(self.calls, ["build"])
+        self.assertEqual(self.latest()["state"], "incomplete")
+
+    def test_no_box_stops_before_scan_and_ctest(self):
+        self.inv["framegen_paced_d3d12_dump_replay_test"] = self.inv["ac_test"]
+        for i in (7, 8):
+            frame = self.build / f"framegen-paced-dump-{i}"
+            frame.mkdir()
+            (frame / "inputs.txt").write_text("synthetic")
+        with self.assertRaisesRegex(ValueError, "SQVFR_PACED_DUMP_BOX"):
+            self.attempt(env={"SQVFR_PACED_DUMP_DIR": str(self.build)})
         self.assertEqual(self.calls, ["build"])
         self.assertEqual(self.latest()["state"], "incomplete")
 
