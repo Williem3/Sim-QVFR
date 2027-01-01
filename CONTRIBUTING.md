@@ -116,7 +116,8 @@ and `LIB`), which an ordinary shell doesn't have, so `build.ps1` loads it itself
 Options:
 - `-Filter lmu` runs only the tests whose names match.
 - `-Target sim_qvfr_launcher` builds one target.
-- `-Jobs 8` caps the parallel jobs.
+- `-Jobs 8` caps compiler jobs. `-TestJobs 8` independently caps CTest slots.
+- [Managed offline verification](docs/VERIFICATION.md) selects related tests and records timings and failures.
 
 A `build\` folder made by the Visual Studio generator is switched to Ninja: only CMake's cache
 (`CMakeCache.txt`, `CMakeFiles\`) is removed, so `build\Release` keeps the development launcher's settings,
@@ -151,7 +152,7 @@ The offline tests (`tests/*_test.cpp`: hook stub, code patch, compositor, focus 
 launcher settings and plan, layer hooks and quad flow, and others) are linked into one program,
 `build/Release/sim_qvfr_tests.exe`, which runs one by name: `sim_qvfr_tests osd_test`
 (`sim_qvfr_tests --list` names them all). Each test exits non-zero on failure. ctest runs them all side
-by side, each as its own process, in about 14 seconds. The hardware checks (`tests/*_check.cpp`) are in
+by side, each as its own process, except for isolated timing tests. The hardware checks (`tests/*_check.cpp`) are in
 the same program and not in the suite: `sim_qvfr_tests nvapi_stereo_check --timing`.
 
 A new test is a `tests/<name>_test.cpp` whose entry point is `int SIM_QVFR_TEST_MAIN()` (or with
@@ -177,7 +178,9 @@ The whole release process, step by step (stable, nightly, mods, signing, the mod
 A test package for a headset run doesn't need that second build: `package.ps1 -FromBuild build -Version <name>`
 (with the same `-NgxSdk` / `-FfxSdk` the folder was configured with) packages what `build.ps1` built and tested in
 `build\`, in seconds. It refuses a folder whose binaries are newer than its last test run or whose last run failed,
-writes the folder and that run into `VERSION.txt`, makes no SDK zip, and is never used for a release.
+writes a verification summary into `VERSION.txt`, makes no SDK zip, and is never used for a release.
+For a build managed by `tools/verify.ps1`, run `tools/verify.ps1 -Stage integration` before packaging.
+The package checks all batches and the staged copies. A targeted run cannot supply full coverage.
 
 Every package says whether it has DLSS: `-NgxSdk <folder>` (the SDK folder above) builds with it and ships
 `nvngx_dlss.dll` beside the layer, with NVIDIA's licence in `licenses\`; `-NoDlss` builds without it. The package

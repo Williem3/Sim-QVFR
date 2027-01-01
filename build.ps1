@@ -9,6 +9,7 @@ param([switch]$Test,
       [string]$Filter = '',
       [string]$Target = '',
       [int]$Jobs = 0,
+      [ValidateRange(1,1024)][int]$TestJobs = [Environment]::ProcessorCount,
       [string]$BuildDirectory = '',
       [switch]$NoScan)
 $ErrorActionPreference = 'Stop'
@@ -48,10 +49,13 @@ try {
     cmake @arguments
     if ($LASTEXITCODE -ne 0) { throw "the build failed (exit $LASTEXITCODE)" }
     if ($Test) {
-        $arguments = @('--test-dir', $BuildDirectory, '-C', 'Release', '-j', $env:NUMBER_OF_PROCESSORS, '--output-on-failure')
+        $arguments = @('--test-dir', $BuildDirectory, '-C', 'Release', '-j', $TestJobs, '--output-on-failure', '--no-tests=error')
         if ($Filter) { $arguments += @('-R', $Filter) }
-        ctest @arguments
-        if ($LASTEXITCODE -ne 0) { throw "tests failed (exit $LASTEXITCODE)" }
+        . (Join-Path $repo 'tools\gpu_test_lock.ps1')
+        Invoke-WithGpuTestLock {
+            ctest @arguments
+            if ($LASTEXITCODE -ne 0) { throw "tests failed (exit $LASTEXITCODE)" }
+        } -What "offline tests in $BuildDirectory"
     }
     # Windows Defender's verdict on what was built (tools\defender_scan.ps1): a flagged binary fails the build, false
     # positive or not. -NoScan skips it (then run the script before committing).

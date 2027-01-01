@@ -6,13 +6,77 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include <windows.h>
 
+#include <mmsystem.h>
 #include <shellapi.h>
 
 @SIM_QVFR_TEST_DECLARATIONS@
+namespace test_scratch {
+
+bool use_short_timer(const char* name, bool child, bool disabled) {
+    return !child && !disabled && std::strcmp(name, "ac_w0_warp_test") == 0;
+}
+
+// CTest reuses the directory. Reserve a new file even if Windows has recycled this process ID.
+// A child inherits the resolved name. A child with its own CTest scratch directory gets its own log.
+std::wstring reserve(const std::wstring& dir, DWORD pid) {
+    const std::wstring stem = dir + L"sqvfr-run-" + std::to_wstring(pid) + L"-";
+    for (unsigned i = 0; i < 1024; ++i) {
+        const std::wstring path = stem + std::to_wstring(i) + L".log";
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            return path;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS) return {};
+    }
+    return {};
+}
+
+bool prepare() {
+    wchar_t path[32768], temp[32768];
+    const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_LOG", path, 32768);
+    if (!n || n >= 32768) return true;
+    const DWORD m = GetTempPathW(32768, temp);
+    if (!m || m >= 32768) return true;
+    const std::wstring dir(temp);
+    if (dir.find(L"\\sim-qvfr-tests\\") == std::wstring::npos || _wcsicmp(path, (dir + L"test.log").c_str()) != 0)
+        return true;
+    const std::wstring fresh = reserve(dir, GetCurrentProcessId());
+    if (fresh.empty() || !SetEnvironmentVariableW(L"SIM_QVFR_LOG", fresh.c_str())) {
+        std::fprintf(stderr, "test scratch: could not reserve a fresh log (error %lu)\n", GetLastError());
+        return false;
+    }
+    std::printf("test scratch: fresh log %ls\n", fresh.c_str());
+    return true;
+}
+
+}  // namespace test_scratch
+
 namespace {
+
+// The W0 WARP worker sleeps in millisecond steps. Leave every other test's timer and priority alone.
+class ScopedTimer {
+  public:
+    ScopedTimer(const char* name, bool child) {
+        const bool disabled = GetEnvironmentVariableW(L"SQVFR_VERIFY_NO_TIMER", nullptr, 0) != 0;
+        if (!test_scratch::use_short_timer(name, child, disabled)) return;
+        active_ = timeBeginPeriod(1) == TIMERR_NOERROR;
+        std::printf("test timer: ac_w0_warp_test %s\n", active_ ? "requested 1 ms" : "request refused, using default");
+    }
+    ~ScopedTimer() {
+        if (active_ && timeEndPeriod(1) != TIMERR_NOERROR)
+            std::fprintf(stderr, "test timer: ac_w0_warp_test 1 ms release failed\n");
+    }
+    ScopedTimer(const ScopedTimer&) = delete;
+    ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+  private:
+    bool active_ = false;
+};
 
 struct Test {
     const char* name;
@@ -51,6 +115,8 @@ int main(int argc, char** argv) {
             std::fprintf(list ? stdout : stderr, list ? "%s\n" : "  %s\n", t.name);
         return list ? 0 : 2;
     }
+    if (!test_scratch::prepare()) return 1;
+    const ScopedTimer timer(test->name, !skip || GetEnvironmentVariableA("SIM_QVFR_TEST", nullptr, 0) != 0);
     SetEnvironmentVariableA("SIM_QVFR_TEST", test->name);
     if (test->plain)
         return test->plain();

@@ -166,7 +166,12 @@ size_t native_release_slot_refs(NativeD3D12& n);
 constexpr size_t kNativeKeptMax = 4;
 size_t native_kept_collect();
 void native_shutdown(NativeD3D12& n, bool keepOnTimeout = true);
-bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQueue);
+// The WARP tests may supply the six fixed shader blobs from an earlier successful initialization.
+struct SelftestShaders {
+    ComPtr<ID3DBlob> vs, ps, push, luma, dist, interp;
+};
+bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQueue,
+                 const SelftestShaders* shaders = nullptr);
 void write_srv_2d(ID3D12Device* device, ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 void write_counts_uav(ID3D12Device* device, ID3D12Resource* buf, D3D12_CPU_DESCRIPTOR_HANDLE dst);
 

@@ -5,12 +5,14 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
 
 // kernel32's GetTempPathW, as fileapi.h declares it (without pulling in <windows.h>).
 extern "C" __declspec(dllimport) unsigned long __stdcall GetTempPathW(unsigned long nBufferLength, wchar_t* lpBuffer);
+extern "C" __declspec(dllimport) void __stdcall Sleep(unsigned long milliseconds);
 
 // A test made of several files (SIM_QVFR_TEST_SHARED_COUNT, set for its target): one count for all of them, defined
 // in the file with its main.
@@ -41,8 +43,41 @@ inline int test_result() {
 // a within eps of b (eps included). Not `near`: <windows.h> defines that as nothing.
 inline bool close_to(double a, double b, double eps) { return std::fabs(a - b) <= eps; }
 
-// A file's bytes as they are (binary: no newline translation); empty when it can't be read.
+// The writer appends. Read exactly the length seen on open. A short or inaccessible file must never
+// become an empty string under a previously saved .substr(offset).
+inline bool log_snapshot(const std::wstring& path, size_t minimum, std::string& bytes, unsigned retries) {
+    for (unsigned i = 0;; ++i) {
+        if (i) Sleep(10);
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        const std::streamoff end = in.tellg();
+        if (end >= 0 && static_cast<size_t>(end) >= minimum && in.seekg(0)) {
+            bytes.resize(static_cast<size_t>(end));
+            if (in.read(bytes.data(), end)) return true;
+        }
+        if (i == retries) return false;
+    }
+}
+
+// Ordinary files may be absent. A reserved test log must exist, even before the first line.
 inline std::string read_text(const std::wstring& path) {
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && path.compare(slash + 1, 10, L"sqvfr-run-") == 0 && path.ends_with(L".log")) {
+        static thread_local std::wstring last;
+        static thread_local size_t minimum = 0;
+        if (last != path) {
+            last = path;
+            minimum = 0;
+        }
+        std::string bytes;
+        if (!log_snapshot(path, minimum, bytes, 200)) {
+            std::fprintf(stderr, "test scratch: log missing or short after 200 retries (expected >= %zu bytes): %ls\n",
+                         minimum, path.c_str());
+            std::fflush(nullptr);
+            std::_Exit(EXIT_FAILURE);
+        }
+        minimum = bytes.size();
+        return bytes;
+    }
     std::ifstream in(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
