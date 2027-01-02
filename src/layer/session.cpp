@@ -62,14 +62,14 @@ FocusImagesStart focus_images_start(ID3D12Device* device, ID3D12CommandQueue* qu
         // The API path takes [quad]'s sizes: the box a share of the (cropped) view the game renders, the focus views
         // focus_percent x focus_density of the native eye wide, against the game's eye at periphery_scale.
         const double box = std::clamp(experiment.box_x(), 0.05, 0.6);
-        const double eye = experiment.eyeScale * experiment.crop().kept_width();
+        const double eye = experiment.eyeScale * experiment.eyeShapeW * experiment.crop().kept_width();
         const double k = eye > 0 ? experiment.views4Layout.focus / eye : box * 2;
         s.boxFraction = box;
         s.pixelScale = std::clamp(k / box, 0.5, 12.0);
         // The same vertically: a crop keeps different shares of the eye's width and height, and the focus height may be
         // set on its own.
         const double boxY = std::clamp(experiment.box_y(), 0.05, 0.6);
-        const double eyeY = experiment.eyeScale * experiment.crop().kept_height();
+        const double eyeY = experiment.eyeScale * experiment.eyeShapeH * experiment.crop().kept_height();
         const double kY = eyeY > 0 ? experiment.views4Layout.focusHeight / eyeY : boxY * 2;
         s.boxFractionY = boxY;
         s.pixelScaleY = std::clamp(kY / boxY, 0.5, 12.0);
@@ -187,7 +187,8 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
                              : columns             ? layout.column_eye_width()
                                                    : layout.eye_width())
         : offNative       ? offCrop.kept_width()
-                          : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_width() : 1.0);
+                          : experiment.eyeScale * experiment.eyeShapeW *
+                                (experiment.replayCompose ? experiment.crop().kept_width() : 1.0);
     const double heightScale =
         experiment.views4 ? (ownFocus   ? layout.outer_height() * offerScale
                              : separate ? viewHeight
@@ -195,7 +196,8 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
                              : columns  ? layout.column_eye_height()
                                         : layout.eye_height())
         : offNative       ? offCrop.kept_height()
-                          : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_height() : 1.0);
+                          : experiment.eyeScale * experiment.eyeShapeH *
+                                (experiment.replayCompose ? experiment.crop().kept_height() : 1.0);
     if (ownFocus && stereo && offerScale != 1.0)
         logf("views4: the game offered %.0f%% of the periphery's size: room in its targets beside its eyes, which it draws at "
              "the periphery's size in their corner", offerScale * 100);

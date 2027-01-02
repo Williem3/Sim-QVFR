@@ -24,6 +24,7 @@
 #include "log.h"
 #include "module_path.h"
 #include "quad/focus_offset.h"
+#include "quad/focus_room.h"
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
 #include "quad/focus_layer_pick.h"
@@ -870,6 +871,23 @@ void load_experiment() {
     helmetSettings =experiment.composing() ? settings.helmet : HelmetSettings{};  // before any session (either compositor)
     experiment.views4Layout = views4_layout(sizes.outer, sizes.focus, sizes.focusHeight, launchCrop.kept_width(),
                                             launchCrop.kept_height());
+    experiment.eyeShapeW = experiment.eyeShapeH = 1;
+    if (experiment.replayCompose && experiment.apiPath && std::strcmp(game->info()->id, "ace") == 0 &&
+        GetPrivateProfileIntW(L"experiment", L"ace_multiview", 1, ini.c_str()) != 0 &&
+        GetPrivateProfileIntW(L"experiment", L"ace_focus_room", 1, ini.c_str()) != 0) {
+        const double eyeW = experiment.eyeScale * launchCrop.kept_width(),
+                     eyeH = experiment.eyeScale * launchCrop.kept_height();
+        const EyeShape shape =
+            eye_shape_for_focus(eyeW, eyeH, experiment.views4Layout.focus, experiment.views4Layout.focusHeight);
+        experiment.eyeShapeW = shape.w;
+        experiment.eyeShapeH = shape.h;
+        logf(
+            "experiment: focus room (ace_focus_room=1): the eyes %.3f x %.3f of the native eye, the focus views %.3f x "
+            "%.3f: %s (width x %.3f, height x %.3f, the same number of pixels)%s",
+            eyeW, eyeH, experiment.views4Layout.focus, experiment.views4Layout.focusHeight,
+            shape.h == 1 ? "they fit as they are" : "the eyes' shape changed to hold them", shape.w, shape.h,
+            shape.fits ? "" : "; still too large at this density: a little lower than asked");
+    }
     // A game's copies gate (GameAdapter::qvfr_copies_layout): views 2-3 at the outer views' size, so each can be compared
     // with its eye pixel for pixel (the game gives them the eyes' cameras).
     if (experiment.views4 && game->qvfr_copies_layout(ini.c_str())) {

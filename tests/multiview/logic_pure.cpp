@@ -246,6 +246,22 @@ void logic_checks() {
         "remap rows: clip remap and pixel map agree with the projection (both eyes, off-centre boxes, row 6 the flag)");
     mv::remap_rows(g, false, rows);
     check(rows[24] == 0.0f, "remap rows: the eye pass's flag 0");
+    {  // the eyes made taller and narrower for the focus views' room (quad/focus_room.h): a density of its own each way
+        mv::Geometry tall = g;
+        tall.eyeW = 1322;
+        tall.eyeH = 958;
+        tall.box = 0.22;
+        tall.boxY = 0.38;
+        mv::focus_size(tall, 3.9, 2.55);
+        float map[mv::kRows * 4];
+        mv::remap_rows(tall, true, map);
+        const double right = map[10] + tall.focusW * map[12], bottom = map[11] + tall.focusH * map[13];
+        check(!tall.capped && tall.focusW <= tall.eyeW && tall.focusH > 900,
+              "focus size: a taller, narrower eye holds the focus view uncut");
+        check(close_to(right - map[10], tall.eyeW * tall.box, 1e-2) &&
+                  close_to(bottom - map[11], tall.eyeH * tall.boxY, 1e-2),
+              "remap rows: its pixel map spans the box each way at that way's own density");
+    }
 
     D3D12_VIEWPORT eyes[2] = {{0, 0, 2000, 1600, 0, 1}, {2000, 0, 2000, 1600, 0, 1}};
     check(mv::stereo_viewports(2, eyes), "viewports: two side by side from the left are a stereo pass");

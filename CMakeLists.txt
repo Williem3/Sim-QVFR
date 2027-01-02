@@ -1519,6 +1519,12 @@ target_compile_definitions(output_density_test PRIVATE UNICODE _UNICODE WIN32_LE
 target_compile_options(output_density_test PRIVATE /utf-8)
 target_link_libraries(output_density_test PRIVATE sim_qvfr_core)
 
+# The eyes' shape that makes room for the focus views (quad/focus_room.h).
+sim_qvfr_test(focus_room_test tests/focus_room_test.cpp)
+target_include_directories(focus_room_test PRIVATE src)
+target_compile_definitions(focus_room_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(focus_room_test PRIVATE /W4 /permissive- /utf-8)
+
 # One eye off: the frame's layers as the runtime gets them, and the headset menu's line (tests/eye_off_test.cpp).
 sim_qvfr_test(eye_off_test tests/eye_off_test.cpp)
 target_include_directories(eye_off_test PRIVATE src ${THIRD_PARTY}/openxr/include)

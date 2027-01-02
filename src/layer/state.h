@@ -290,6 +290,9 @@ struct Experiment {
     // [quad] output_density_max (quad/output_density.h): the most the composed output grows past the native eye for
     // the focus density, percent; 100 composes at native size (as before). Live.
     std::atomic<int> outputDensityMax = 400;
+    // [experiment] ace_focus_room (AC EVO's multi-view; at launch): the eye's shape changed to hold the focus views at
+    // the density asked for (quad/focus_room.h); 1 x 1: as offered before.
+    double eyeShapeW = 1, eyeShapeH = 1;
     std::atomic<bool> border = false;      // quad: debug outline (borderColor) on the focus box (views4: on the outer views)
     bool borderAtLaunch = false;           // views4 without composition tracks the outline's chains only if on at launch
     float borderColor[4] = {0, 1, 0, 1};   // debug outline colour (linear RGBA): debug_border_color green|magenta|teal
