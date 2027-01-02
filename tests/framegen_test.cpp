@@ -31,6 +31,10 @@
 #include "log.h"
 #include "test_util.h"
 
+namespace simqvfr::layer {
+void framegen_d3d12_selftest_cache(bool enable, unsigned& hits, unsigned& misses);
+}
+
 using namespace simqvfr::layer;
 
 namespace {
@@ -1755,6 +1759,8 @@ int SIM_QVFR_TEST_MAIN() {
         check(framegen_d3d12_native_selftest(),
               "framegen_d3d12_native_selftest: compiles vs, ps, push_ps, luma_ps, dist_ps, and interp_ps");
         std::fflush(stdout);
+        unsigned hits = 0, misses = 0;
+        framegen_d3d12_selftest_cache(!GetEnvironmentVariableW(L"SQVFR_VERIFY_NO_CACHE", nullptr, 0), hits, misses);
         check(framegen_d3d12_native_interp_warp_selftest(),
               "framegen_d3d12_native_interp_warp_selftest: pixel-level WARP gate (13 VR driving scenarios)");
         std::fflush(stdout);
@@ -1830,5 +1836,12 @@ int SIM_QVFR_TEST_MAIN() {
               "native end held control: the old rule freed the queue under its work");
         std::fflush(stdout);
     }
+    unsigned hits = 0, misses = 0;
+    framegen_d3d12_selftest_cache(false, hits, misses);
+    const bool cold = GetEnvironmentVariableW(L"SQVFR_VERIFY_NO_CACHE", nullptr, 0) != 0;
+    const bool reused = cold ? hits == 0 && misses >= 4 : hits >= 3 && misses == 1;
+    std::printf("framegen gate WARP bytecode: mode=%s hits=%u misses=%u -> %s\n", cold ? "cold" : "reuse", hits,
+                misses, reused ? "PASS" : "CHECK");
+    check(reused, "WARP bytecode: all six shaders reused only in an enabled self-test run");
     return test_result();
 }

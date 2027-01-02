@@ -7140,6 +7140,54 @@ RWStructuredBuffer<IndirectObjectDrawIndexed> outputCommands : register(u0);
                 static_cast<unsigned long long>(ident.c.skipped), ident.errors,
                 identOk ? "PASS" : "CHECK (with the game's frustums our commands differ, or the debug layer)");
             check(identOk, "focus cull: with the game's frustums our culled commands equal the game's byte for byte");
+            // Seed a distinct focus snapshot before each batch so updating only the counters cannot pass.
+            // In one frame, miss both the template and car-proximity count, then just the template, then
+            // restore both. Only the first batch wraps.
+            {
+                const int pad = (6 - int(ident.c.samples % 8) + 8) % 8;
+                const Seen aligned = run(1, plain, pad, "focus cull: align the proof ring");
+                check(aligned.c.samples == ident.c.samples + pad && !aligned.errors, "focus cull: reach slot 6");
+                for (unsigned phase : {7u, 3u}) {
+                    const auto prior = mv::focus_cull_counts();
+                    const Seen seed = run(2, plain, 1, "focus cull: proof order seed");
+                    const auto& before = seed.c;
+                    const bool seeded =
+                        !seed.errors && !before.off && before.samples == prior.samples + 1 &&
+                        before.proofPass == prior.proofPass + 1 && before.proofCheck == prior.proofCheck &&
+                        before.guardTrips == prior.guardTrips && before.guardRefused == prior.guardRefused &&
+                        before.commands == 8 && before.equal < 8 && !before.greater &&
+                        before.gameCounts == ident.c.gameCounts && before.ourCounts.size() == 8 &&
+                        before.gameCounts.size() == 8 && before.gameCounts[2] == 2 && before.ourCounts[2] == 0;
+                    mv::set_focus_cull(1, 1, {-1, true, 52, 0, true});
+                    visibility(false);
+                    mv::set_focus_cull(1, 1, {-1, true, 0, 0, true});
+                    visibility(false);
+                    mv::set_focus_cull(1, 1, plain);
+                    visibility();
+                    const auto after = mv::focus_cull_counts(true);
+                    const int errs = errors("focus cull: proof order");
+                    const bool proofOrderCounted =
+                        before.samples % 8 == phase && after.samples == before.samples + 3 &&
+                        after.proofCheck == before.proofCheck + 2 && after.proofPass == before.proofPass + 1 &&
+                        after.guardTrips == before.guardTrips && after.guardRefused == before.guardRefused;
+                    const bool newest = after.commands == 8 && after.equal == 8 && !after.greater && !after.culled &&
+                                        after.gameInstances == ident.c.gameInstances &&
+                                        after.ourInstances == ident.c.ourInstances &&
+                                        after.gameCounts == ident.c.gameCounts && after.ourCounts == ident.c.ourCounts;
+                    const bool proofChanged = after.equal != before.equal && after.ourCounts != before.ourCounts;
+                    const bool proofOrderOk =
+                        seeded && proofChanged && proofOrderCounted && newest && !errs && !after.off;
+                    std::printf(
+                        "d3d12 multiview gate FC1 proof order: slot=%u pass=%llu check=%llu equal=%u/%u "
+                        "seeded=%d changed=%d errors=%d -> %s\n",
+                        phase, static_cast<unsigned long long>(after.proofPass - before.proofPass),
+                        static_cast<unsigned long long>(after.proofCheck - before.proofCheck), after.equal,
+                        after.commands, seeded, proofChanged, seed.errors + errs,
+                        proofOrderOk ? "PASS" : "CHECK (proof seed, totals, guard or latest commands)");
+                    check(proofOrderOk,
+                          "focus cull: count both stale proofs and report the newest commands after a batch");
+                }
+            }
             // The focus boxes (margin 1.15): A and B as the game's, C 0, D (car proximity) as the game's, 4-7 too.
             const Seen focusRun = run(2, plain, 2, "focus cull: proof 2");
             auto counts_text = [](const mv::FocusCullCounts& c) {

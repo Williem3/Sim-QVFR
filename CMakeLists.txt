@@ -1232,6 +1232,12 @@ foreach(_paced framegen_paced_test framegen_paced_warp_test framegen_paced_prese
   target_link_libraries(${_paced} PRIVATE sim_qvfr_layer)
 endforeach()
 target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${CMAKE_CURRENT_SOURCE_DIR}/manifest/sim-qvfr.ini")
+foreach(_check verification_clock_test verification_harness_test verification_batch_test)
+  sim_qvfr_test(${_check} tests/${_check}.cpp)
+  target_include_directories(${_check} PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(${_check} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(${_check} PRIVATE /W4 /permissive- /utf-8)
+endforeach()
 # Offline check of frame generation's vectors with DLSS off (engine/dlss_views.h, "vectors only") on a WARP device: the
 # eyes' slots made once, the vectors not zero and the right way round (tests/framegen_vectors_test.cpp).
 sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
@@ -2306,8 +2312,14 @@ target_link_options(mod_api_shim_test PRIVATE /Brepro)
 get_property(_tests GLOBAL PROPERTY SIM_QVFR_TESTS)
 set(SIM_QVFR_TEST_DECLARATIONS "")
 set(SIM_QVFR_TEST_ROWS "")
+set(_test_sources "")
 foreach(_test IN LISTS _tests)
   get_target_property(_sources ${_test} SOURCES)
+  foreach(_file IN LISTS _sources)
+    if(_file MATCHES "^tests/")
+      string(APPEND _test_sources "${_test}\t${_file}\n")
+    endif()
+  endforeach()
   list(GET _sources 0 _source)
   file(STRINGS ${_source} _entry REGEX "^int SIM_QVFR_TEST_MAIN\\(" LIMIT_COUNT 1)
   if(_entry MATCHES "wchar_t")
@@ -2332,9 +2344,14 @@ foreach(_test IN LISTS _tests)
   endforeach()
 endforeach()
 add_executable(sim_qvfr_tests ${CMAKE_CURRENT_BINARY_DIR}/generated/tests_main.cpp)
+# The offline WARP probe can batch context setup. Only the test executable gets this object.
+# The layer and mods still use the normal implementation from sim_qvfr_core.
+target_sources(sim_qvfr_tests PRIVATE src/engine/context_hooks.cpp)
+target_include_directories(sim_qvfr_tests PRIVATE src ${THIRD_PARTY}/minhook/include)
+target_compile_definitions(sim_qvfr_tests PRIVATE SIM_QVFR_VERIFY_BATCH=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_tests PRIVATE /W4 /permissive- /utf-8)
 # The layer and launcher objects by name: an object library reaches only the target that links it directly.
-target_link_libraries(sim_qvfr_tests PRIVATE ${_tests} sim_qvfr_layer sim_qvfr_launcher_shared shell32)
+target_link_libraries(sim_qvfr_tests PRIVATE ${_tests} sim_qvfr_layer sim_qvfr_launcher_shared shell32 winmm)
 if(SIM_QVFR_SCS_AS_MOD)
   target_link_libraries(sim_qvfr_tests PRIVATE sim_qvfr_scs_inproc)
 endif()
@@ -2349,6 +2366,8 @@ if(SIM_QVFR_ACC_AS_MOD)
 endif()
 # What the tests load or start from beside the program: the layer, the launcher (the dump helper).
 add_dependencies(sim_qvfr_tests sim_qvfr sim_qvfr_launcher)
+# One source can supply several CTest entries, e.g. the AC WARP variants.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/verification-sources.tsv" CONTENT "${_test_sources}")
 # A deterministic link (no time stamp in the exe): a build that changed nothing the tests use relinks to the same
 # bytes, which Windows Defender has already checked.
 target_link_options(sim_qvfr_tests PRIVATE /Brepro)

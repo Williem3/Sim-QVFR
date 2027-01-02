@@ -283,7 +283,7 @@ void native_shutdown(NativeD3D12& n, bool keepOnTimeout) {
     native_free(n);
 }
 
-bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQueue) {
+bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQueue, const SelftestShaders* shaders) {
     if (const size_t kept = native_kept_collect(); kept >= kNativeKeptMax) {
         logf(
             "framegen: D3D12 native: %zu earlier sessions' warp work still not done on the GPU (kept, at most %zu): "
@@ -322,10 +322,18 @@ bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQ
         return false;
     }
     n.cmdList->Close();
-    if (!native_compile("vs", "vs_5_0", n.vsBlob) || !native_compile("ps", "ps_5_0", n.psBlob) ||
-        !native_compile("push_ps", "ps_5_0", n.pushPsBlob) || !native_compile("luma_ps", "ps_5_0", n.lumaPsBlob) ||
-        !native_compile_interp("dist_ps", "ps_5_0", n.distPsBlob) ||
-        !native_compile_interp("interp_ps", "ps_5_0", n.interpPsBlob))
+    if (shaders) {
+        n.vsBlob = shaders->vs;
+        n.psBlob = shaders->ps;
+        n.pushPsBlob = shaders->push;
+        n.lumaPsBlob = shaders->luma;
+        n.distPsBlob = shaders->dist;
+        n.interpPsBlob = shaders->interp;
+    } else if (!native_compile("vs", "vs_5_0", n.vsBlob) || !native_compile("ps", "ps_5_0", n.psBlob) ||
+               !native_compile("push_ps", "ps_5_0", n.pushPsBlob) ||
+               !native_compile("luma_ps", "ps_5_0", n.lumaPsBlob) ||
+               !native_compile_interp("dist_ps", "ps_5_0", n.distPsBlob) ||
+               !native_compile_interp("interp_ps", "ps_5_0", n.interpPsBlob))
         return false;
 
     D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 15, 0, 0, 0};

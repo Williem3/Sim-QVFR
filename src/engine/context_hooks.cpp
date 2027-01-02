@@ -14,6 +14,13 @@
 #include "../log.h"
 #include "code_patch.h"
 
+#if defined(SIM_QVFR_VERIFY_BATCH)
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include "../../tests/verification_batch.h"
+#endif
+
 namespace simqvfr::context_hooks {
 namespace {
 
@@ -510,7 +517,60 @@ void hook_entry(int e) {
     ++f.count;  // last: the detours read real[] up to it
 }
 
+#if defined(SIM_QVFR_VERIFY_BATCH)
+// The queue is process-wide. Only the isolated probe installs these observers alone, on its own WARP context.
+// Keep the individual path for every other test, all rescans, and any shared or already owned target.
+bool batch_probe() {
+    char test[64] = {};
+    char enabled[2] = {};
+    if (GetEnvironmentVariableA("SQVFR_VERIFY_BATCH", enabled, sizeof(enabled)) != 1 || enabled[0] != '1' ||
+        !GetEnvironmentVariableA("SIM_QVFR_TEST", test, sizeof(test)) ||
+        std::strcmp(test, "scs_pass_probe_test") != 0 || GetEnvironmentVariableA("SQVFR_VERIFY_NO_BATCH", nullptr, 0))
+        return false;
+    using verification_batch::Result;
+    verification_batch::Entry entriesToInstall[kEntries] = {};
+    int indices[kEntries] = {};
+    int count = 0;
+    for (int e = 0; e < kEntries; ++e) {
+        if (g.functions[e].count) return false;
+        if (!(g.wanted & (1u << e))) continue;
+        indices[count] = e;
+        void* fn = (*reinterpret_cast<void** const*>(g.context.load()))[kSlot[e]];
+        entriesToInstall[count++] = {fn, detour_for(e, 0), &g.functions[e].real[0]};
+    }
+    struct Operations {
+        bool create(const verification_batch::Entry& e) {
+            return MH_CreateHook(e.target, e.observer, e.original) == MH_OK;
+        }
+        bool queue(void* target) { return MH_QueueEnableHook(target) == MH_OK; }
+        bool apply() { return MH_ApplyQueued() == MH_OK; }
+        bool remove(void* target) { return MH_RemoveHook(target) == MH_OK; }
+    } ops;
+    const auto result = verification_batch::install(entriesToInstall, count, ops);
+    if (result == Result::Individual) {
+        std::printf("context hooks test: first pass refused, using individual enables\n");
+        return false;
+    }
+    if (result == Result::Stop) {
+        std::fprintf(stderr, "context hooks test: incomplete batch, stopping the probe\n");
+        std::fflush(nullptr);
+        std::_Exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < count; ++i) {
+        Functions& f = g.functions[indices[i]];
+        f.target[0] = entriesToInstall[i].target;
+        f.count = 1;
+    }
+    g.stats.functions += count;
+    std::printf("context hooks test: first pass applied %d entries in one batch\n", count);
+    return true;
+}
+#endif
+
 void hook_entries() {
+#if defined(SIM_QVFR_VERIFY_BATCH)
+    if (batch_probe()) return;
+#endif
     for (int e = 0; e < kEntries; ++e)
         hook_entry(e);
 }
