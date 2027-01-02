@@ -38,6 +38,7 @@
 #include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/refresh_watch.h"
+#include "layer/framegen_paced_d3d12/state.h"
 #include "layer/layer.h"
 #include "log.h"
 #include "test_util.h"
@@ -194,6 +195,7 @@ struct Seen {
 class Game {
   public:
     int drawsSkipped = 0;  // draws given up: the allocator's last list ran past the wait's limit (counted as errors)
+    XrResult lastEnd = XR_SUCCESS;
     explicit Game(const Plan& p) : plan_(p) {}
 
     bool start(Seen& seen) {
@@ -252,7 +254,14 @@ class Game {
                 if (!c.early && !acquire(c, seen)) return;
                 c.early = false;
                 draw(c);
-                runtime.ReleaseSwapchainImage(c.h, nullptr);
+                // The deliberate redrawn control copies the wrong generation before xrEndFrame's signal.
+                // Complete that draw first so its visible error is a content defect, never a GPU race.
+                if (plan_.faults.copyRedrawn && !wait_value(fence_.Get(), value_)) {
+                    check(false, "the redrawn control's game draw did not complete");
+                    ++seen.errors;
+                    return;
+                }
+                if (runtime.ReleaseSwapchainImage(c.h, nullptr) != XR_SUCCESS) ++seen.errors;
             }
             ++number;
         }
@@ -267,7 +276,8 @@ class Game {
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         ei.layerCount = render ? (plan_.quadOnUnreleased ? 2 : 1) : 0;
         ei.layers = layers;
-        if (XR_FAILED(runtime.EndFrame(session_, &ei))) ++seen.errors;
+        lastEnd = runtime.EndFrame(session_, &ei);
+        if (XR_FAILED(lastEnd)) ++seen.errors;
         ++seen.frames;
         if (plan_.acquireEarly && render)  // the next frame's images, before its wait and begin
             for (Chain& c : chains_) c.early = acquire(c, seen);
@@ -353,10 +363,28 @@ class Game {
         }
         const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, plan_.imageTimeout};
         const auto from = std::chrono::steady_clock::now();
-        if (runtime.WaitSwapchainImage(c.h, &wi) != XR_SUCCESS) ++seen.errors;
+        XrResult result = runtime.WaitSwapchainImage(c.h, &wi);
+        if (plan_.faults.holdCopied && result == XR_TIMEOUT_EXPIRED) {
+            // The finite probe saw the planted hold. Finish this same acquisition under the one-second guard.
+            const XrSwapchainImageWaitInfo drain{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+            result = runtime.WaitSwapchainImage(c.h, &drain);
+        }
         const int64_t waited = (std::chrono::steady_clock::now() - from).count();
         if (!plan_.acquireEarly) seen.imageWaitMaxNs = std::max<int64_t>(seen.imageWaitMaxNs, waited);
-        seen.readBeforeDone += !fg::stand_in_read_done(c.h, c.index);
+        if (result != XR_SUCCESS) {
+            ++seen.errors;
+            return false;
+        }
+        if (!fg::stand_in_read_done(c.h, c.index)) {
+            ++seen.readBeforeDone;
+            const auto until = steady_ns() + 5'000'000'000;
+            while (plan_.faults.noReadCheck && steady_ns() < until && !fg::stand_in_read_done(c.h, c.index)) Sleep(1);
+            if (!plan_.faults.noReadCheck || !fg::stand_in_read_done(c.h, c.index)) {
+                check(false, "unsafe stand-in handout blocked before the test draw");
+                ++seen.errors;
+                return false;
+            }
+        }
         seen.inFrame += fg::stand_in_in_frame(c.h, c.index);
         return true;
     }
@@ -622,6 +650,454 @@ void alternating() {
     control("alternating_waits", c.mismatches > 0, "the record shared, unqueued: not matching " + n(c.mismatches));
 }
 
+#include "framegen_paced_d3d12_images.h"
+
+void read_publication() {
+    auto session = std::make_shared<fg::Session>();
+    auto chain = std::make_shared<fg::Chain>();
+    chain->images.resize(2);
+    auto& left = chain->images[0];
+    auto& right = chain->images[1];
+    left.read = 5;
+    right.read = 7;
+    fg::ReadBatch batch;
+    batch.sources = {{chain, 0, 0}, {chain, 1, 0}};
+    // Runtime and allocator waits completed late, after the second image went to a writer.
+    right.writing = true;
+    const bool blocked = !batch.reserve() && !left.reserved;
+    right.writing = false;
+    ++right.content;
+    const bool stale = !batch.reserve() && !left.reserved;
+    batch.sources[1].content = right.content;
+    const bool recording = batch.reserve() && !left.retired(5) && !right.retired(7);
+    batch.publish(8);  // a wait that woke at the old value must still miss this submission
+    const bool late = !left.retired(5) && !right.retired(7) && left.retired(8) && right.retired(8);
+    const bool next = batch.reserve();
+    batch.publish(0);  // recording failed before Execute: the prior read still matters
+    gate("read_publication", recording && late && next && left.read == 8 && right.read == 8,
+         "recording=" + n(recording) + " late read=" + n(late) + " retained=" + n(left.read));
+    control("read_publication", blocked && stale && !right.retired(UINT64_MAX),
+            "writer blocked=" + n(blocked) + " stale pair rejected=" + n(stale) + " lost device rejected");
+
+    session->chains.push_back(chain);
+    session->current = std::make_shared<fg::Frame>();
+    session->pending.push_back(std::make_shared<fg::Frame>());
+    const char* why = nullptr;
+    auto& queue = session->ours;
+    const bool opened = queue.open(device.Get(), why);
+    // Exercise the exact transition for a failed Signal without executing an untrackable GPU list.
+    queue.abandon();
+    const bool failed = queue.failed() && !queue.begin() && !queue.wait(0, 0) && !queue.close_within(0);
+    std::deque<fg::FramePtr> frames;
+    std::vector<fg::ChainPtr> images;
+    const bool retained = !session->retire_frames(!failed, true, frames, images) &&
+                          !session->retire_frames(true, false, frames, images) && session->chains.size() == 1 &&
+                          session->current && session->pending.size() == 1 && frames.empty() && images.empty();
+    const bool retired = session->retire_frames(true, true, frames, images) && frames.size() == 2 && images.size() == 1;
+    gate("retire_images", opened && retained && retired,
+         "implicit images retained=" + n(retained) + " retired after both queues=" + n(retired));
+    control("retire_images",
+            failed && fg::fence_status(UINT64_MAX, 8) == fg::FenceStatus::Failed &&
+                fg::fence_status(7, 8) == fg::FenceStatus::Pending,
+            "no reset or idle after failed signal=" + n(failed) + " device removal rejected");
+
+    auto unsafe = std::make_shared<fg::Frame>();
+    auto& game = session->gameFence;
+    const bool signalFailed = game.open(device.Get()) && !game.signal(nullptr);
+    session->fail_session(XR_ERROR_RUNTIME_FAILURE, unsafe);
+    gate("untracked_game_frame",
+         signalFailed && session->untracked == unsafe && session->pending.empty() && !session->current &&
+             session->quit && session->lost && !session->retire_frames(true, true, frames, images),
+         "signal failed=" + n(signalFailed) + " retained outside picker=" + n(session->untracked == unsafe));
+    control("untracked_game_frame",
+            session->done && !game.event(UINT64_MAX, session->done) && !game.event(1, session->done) &&
+                !game.wait(game.last(), 0),
+            "no impossible fence event, no idle claim after a failed Signal");
+}
+
+// Inject only at boundaries with no GPU work in flight from this list. An uncertain submission must not
+// replay it, while a discarded unsent recording must leave both eyes available for the plain copy.
+void picture_exception() {
+    using Fault = fg::Session::CopyFault;
+    for (Fault fault : {Fault::Planning, Fault::Recording, Fault::Submission}) {
+        Plan p;
+        fg::set_faults({});
+        fakeXr = new FakeXr12(p.period, p.blocks);
+        Game player(p);
+        Seen seen;
+        if (!player.start(seen) || !seen.owned) {
+            check(false, "picture exception needs the paced presenter");
+            ExitProcess(1);
+        }
+        const auto s = fg::own(player.session());
+        s->copyFaultForTests = fault;
+        XrFrameState frame{XR_TYPE_FRAME_STATE};
+        if (runtime.WaitFrame(player.session(), nullptr, &frame) == XR_SUCCESS) player.frame(frame, seen);
+        bool drawn = false, observed = false;
+        {
+            std::unique_lock lock(fg::g.m);
+            int64_t filledAt = -1;
+            observed = s->changed.wait_for(lock, std::chrono::seconds(3), [&] {
+                if (s->lost) return true;
+                if (!s->pictureBroken || !s->chains.front()->filled) return false;
+                const auto slot = s->pace.now().index;
+                if (filledAt < 0) filledAt = slot;
+                return slot > filledAt;  // the previous runtime end has returned with the pixels
+            });
+        }
+        player.end(seen);
+        for (const auto& shown : fakeXr->shown)
+            if (shown.red == 1 && shown.redRight == 1 && shown.poseX == 1) drawn = true;
+        const bool clean = observed && s->copyFaultForTests == Fault::None && seen.frames == 1 && !seen.errors &&
+                           !player.drawsSkipped && !fakeXr->chainErrors && !fakeXr->frames.violation_count() &&
+                           !debug_errors() && s->pictureBroken;
+        const std::string text = "fault=" + n((int)fault) + " drawn=" + n(drawn) + " sent=" + n(s->ours.sent()) +
+                                 " releases=" + n(fakeXr->releaseCalls) + " lost=" + n(s->lost);
+        if (fault == Fault::Submission)
+            control("picture_exception",
+                    clean && s->lost && s->ours.failed() && s->endKeep && !drawn && !s->ours.sent() &&
+                        !fakeXr->releaseCalls,
+                    text);
+        else
+            gate("picture_exception",
+                 clean && drawn && !s->lost && !s->ours.failed() && s->ours.sent() == 1 && fakeXr->releaseCalls == 1,
+                 text);
+    }
+}
+
+// One end in progress, a later begin waiting for a free image. Fail the actual signal path with an
+// empty frame, or stop just before a valid Signal and require the completed frame to stay unpublished.
+void terminal_frames() {
+    for (bool failSignal : {true, false}) {
+        Plan p;
+        fg::set_faults({});
+        fakeXr = new FakeXr12(p.period, p.blocks);
+        Game player(p);
+        Seen seen;
+        XrFrameState frame{XR_TYPE_FRAME_STATE};
+        if (!player.start(seen) || !seen.owned || seen.standIns < 2 ||
+            fg::wait_frame(player.session(), &frame) != XR_SUCCESS || fg::begin_frame(player.session()) != XR_SUCCESS) {
+            check(false, "terminal frame needs the paced presenter and two stand-ins");
+            ExitProcess(1);
+        }
+        const auto s = fg::own(player.session());
+        fg::ReadBatch reads;
+        {
+            std::lock_guard lock(fg::g.m);
+            const auto chain = s->chains.front();
+            for (int i = 0; i < (int)chain->images.size(); ++i)
+                reads.sources.push_back({chain, i, chain->images[i].content});
+            if (!reads.reserve()) {
+                check(false, "could not hold the unused stand-ins");
+                ExitProcess(1);
+            }
+        }
+        std::thread next;
+        std::atomic<XrResult> began{XR_TIMEOUT_EXPIRED};
+        bool blocked = false;
+        s->signalFaultForTests = failSignal;
+        fg::set_end_frame_hold_for_tests([&] {
+            next = std::thread([&] {
+                XrFrameState state{XR_TYPE_FRAME_STATE};
+                if (fg::wait_frame(player.session(), &state) == XR_SUCCESS) began = fg::begin_frame(player.session());
+            });
+            std::unique_lock lock(fg::g.m);
+            blocked = s->changed.wait_for(lock, std::chrono::seconds(1), [&] { return s->inOpen; }) &&
+                      began == XR_TIMEOUT_EXPIRED;
+            if (!failSignal) s->fail_session(XR_ERROR_RUNTIME_FAILURE);
+        });
+        XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+        info.displayTime = frame.predictedDisplayTime;
+        info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        const XrResult ended = fg::end_frame(player.session(), &info);
+        fg::set_end_frame_hold_for_tests(nullptr);
+        if (next.joinable()) next.join();
+        bool unpublished, kept;
+        {
+            std::lock_guard lock(fg::g.m);
+            reads.publish(0);
+            unpublished = s->lost && s->quit && s->pending.empty() && !s->current && !s->ending;
+            kept = failSignal ? s->untracked && !s->untracked->done && s->withheld.empty()
+                              : !s->untracked && s->withheld.size() == 1 && s->withheld.front()->done != 0;
+        }
+        player.end(seen);
+        const bool clean = blocked && began == XR_ERROR_SESSION_LOST && unpublished && kept &&
+                           !s->signalFaultForTests && !fakeXr->chainErrors && !debug_errors();
+        const std::string text = "signal fault=" + n(failSignal) + " blocked=" + n(blocked) + " begin=" + n(began) +
+                                 " end=" + n(ended) + " unpublished=" + n(unpublished) + " kept=" + n(kept);
+        if (failSignal)
+            control("terminal_frames", clean && ended == XR_ERROR_RUNTIME_FAILURE && s->endKeep, text);
+        else
+            gate("terminal_frames", clean && ended == XR_ERROR_SESSION_LOST && s->withheld.empty(), text);
+    }
+}
+
+// A is in use. Acquire the left while B ends and the right after the new session starts or B succeeds.
+void ending_acquire() {
+    for (bool cancel : {false, true}) {
+        Plan p;
+        p.twoChains = true;
+        fg::set_faults({});
+        fakeXr = new FakeXr12(p.period, p.blocks);
+        Game player(p);
+        Seen seen;
+        XrFrameState frame{XR_TYPE_FRAME_STATE};
+        const auto draw = [&] {
+            if (runtime.WaitFrame(player.session(), nullptr, &frame) == XR_SUCCESS) player.frame(frame, seen);
+        };
+        if (!player.start(seen) || !seen.owned || seen.standIns != 2) {
+            check(false, "acquisition during end needs two stand-ins");
+            ExitProcess(1);
+        }
+        draw();
+        const auto s = fg::own(player.session());
+        const auto left = s->chains.at(0), right = s->chains.at(1);
+        const int a = left->published, b = 1 - a;
+        if (seen.errors || seen.frames != 1 || a < 0 || right->published != a) {
+            check(false, "first frame did not publish both eyes");
+            ExitProcess(1);
+        }
+        const XrSwapchainImageWaitInfo poll{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, 0};
+        const XrSwapchainImageWaitInfo finite{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, 500'000'000};
+        uint32_t early = UINT32_MAX, late = UINT32_MAX;
+        bool blocked = false, restarted = false;
+        int64_t started = 0;
+        bool unwind = false;
+        const auto content = left->images[a].content;
+        fg::set_end_frame_hold_for_tests([&] {
+            started = steady_ns();
+            blocked = left->published == a && left->released == b &&
+                      runtime.AcquireSwapchainImage(left->h, nullptr, &early) == XR_SUCCESS && early == (uint32_t)a &&
+                      runtime.WaitSwapchainImage(left->h, &poll) == XR_TIMEOUT_EXPIRED && !left->images[a].writing;
+            if (cancel) {
+                const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+                restarted = runtime.EndSession(player.session()) == XR_SUCCESS &&
+                            runtime.BeginSession(player.session(), &bi) == XR_SUCCESS;
+                // The old end is still live. Its B must be preferred again, but cannot yet be overwritten.
+                unwind = restarted && right->published == a &&
+                         runtime.AcquireSwapchainImage(right->h, nullptr, &late) == XR_SUCCESS && late == (uint32_t)b &&
+                         runtime.WaitSwapchainImage(right->h, &poll) == XR_TIMEOUT_EXPIRED && !right->images[b].writing;
+            }
+        });
+        draw();
+        fg::set_end_frame_hold_for_tests(nullptr);
+        const int committed = cancel ? a : b;
+        const bool kept =
+            left->published == committed && right->published == committed && left->images[a].content == content;
+        auto grant = runtime.WaitSwapchainImage(left->h, cancel ? &poll : &finite);
+        bool preserved = true;
+        int expired = 0;
+        if (cancel) {
+            const XrSwapchainImageWaitInfo shortWait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, 100'000'000};
+            preserved = grant == XR_TIMEOUT_EXPIRED;
+            for (int i = 0; i < 20 && grant == XR_TIMEOUT_EXPIRED; ++i) {
+                preserved &= left->acquired == a && !left->images[a].writing && left->images[a].content == content;
+                const auto from = steady_ns();
+                grant = runtime.WaitSwapchainImage(left->h, &shortWait);
+                const auto duration = steady_ns() - from;
+                if (grant == XR_TIMEOUT_EXPIRED) {
+                    ++expired;
+                    preserved &= duration >= shortWait.timeout && duration < 250'000'000;
+                }
+            }
+        }
+        const auto elapsed = steady_ns() - started;
+        const bool progressed = !cancel || (preserved && expired >= 2 && elapsed >= 1'000'000'000 &&
+                                            elapsed < 2'500'000'000 && left->images[a].content != content);
+        const bool safe = progressed && grant == XR_SUCCESS && left->acquired == a &&
+                          fg::stand_in_read_done(left->h, early) &&
+                          runtime.ReleaseSwapchainImage(left->h, nullptr) == XR_SUCCESS;
+        const bool next =
+            (cancel ? unwind : runtime.AcquireSwapchainImage(right->h, nullptr, &late) == XR_SUCCESS) &&
+            late == (uint32_t)(1 - committed) && runtime.WaitSwapchainImage(right->h, &finite) == XR_SUCCESS &&
+            fg::stand_in_read_done(right->h, late) && runtime.ReleaseSwapchainImage(right->h, nullptr) == XR_SUCCESS;
+        uint32_t fresh = UINT32_MAX;
+        const bool reset =
+            !cancel ||
+            (safe && runtime.AcquireSwapchainImage(left->h, nullptr, &fresh) == XR_SUCCESS && fresh == (uint32_t)b &&
+             !left->inFrameSinceNs && runtime.WaitSwapchainImage(left->h, &finite) == XR_SUCCESS &&
+             fg::stand_in_read_done(left->h, fresh) && runtime.ReleaseSwapchainImage(left->h, nullptr) == XR_SUCCESS);
+        player.end(seen);
+        gate("ending_acquire",
+             blocked && kept && safe && next && reset && seen.frames == 2 && seen.errors == (int)cancel &&
+                 player.lastEnd == (cancel ? XR_ERROR_SESSION_NOT_RUNNING : XR_SUCCESS) && !seen.readBeforeDone &&
+                 !seen.inFrame && !fakeXr->chainErrors && !fakeXr->frames.violation_count() && !debug_errors(),
+             "cancel=" + n(cancel) + " early=" + n(early) + " blocked=" + n(blocked) + " kept=" + n(kept) + " grant=" +
+                 n(grant) + " late=" + n(late) + " safe=" + n(safe) + " next=" + n(next) + " unwind=" + n(unwind) +
+                 " short timeouts=" + n(expired) + " age_ms=" + n(elapsed / 1'000'000) + " reset=" + n(reset));
+    }
+}
+
+// End and begin the same session inside the old frame's EndFrame. The newly begun record must survive,
+// and only an end that already consumed its own record can have a Signal to retire.
+void cancelled_frames() {
+    Plan p;
+    fg::set_faults({});
+    fakeXr = new FakeXr12(p.period, p.blocks);
+    Game player(p);
+    Seen seen;
+    XrFrameState frame{XR_TYPE_FRAME_STATE};
+    const auto begin = [&] {
+        return fg::wait_frame(player.session(), &frame) == XR_SUCCESS &&
+               fg::begin_frame(player.session()) == XR_SUCCESS;
+    };
+    if (!player.start(seen) || !seen.owned || !begin()) {
+        check(false, "cancelled frame needs the paced presenter");
+        ExitProcess(1);
+    }
+    const auto s = fg::own(player.session());
+    XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+    info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    constexpr int rounds = fg::kCopySlots + 2;
+    int before = 0, after = 0;
+    for (int i = 0; i < 2 * rounds; ++i) {
+        const bool early = i % 2 == 0;
+        s->holdBeforeCopyForTests = early;
+        const auto previous = s->gameFence.last();
+        bool restarted = false;
+        fg::set_end_frame_hold_for_tests([&] {
+            const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+            restarted = runtime.EndSession(player.session()) == XR_SUCCESS &&
+                        runtime.BeginSession(player.session(), &bi) == XR_SUCCESS && begin();
+        });
+        info.displayTime = frame.predictedDisplayTime;
+        const auto cancelled = fg::end_frame(player.session(), &info);
+        fg::set_end_frame_hold_for_tests(nullptr);
+        const auto value = s->gameFence.last();
+        bool intact;
+        {
+            std::lock_guard lock(fg::g.m);
+            intact = restarted && fg::g.s == s && s->inOpen && s->in.at.time == frame.predictedDisplayTime &&
+                     !s->current && s->pending.empty() && !s->ending && !s->untracked &&
+                     (early ? s->withheld.empty() && value == previous
+                            : s->withheld.size() == 1 && value == previous + 1 && s->withheld.front()->done == value);
+        }
+        if (!intact || cancelled != XR_ERROR_SESSION_NOT_RUNNING || (!early && !s->gameFence.wait(value, 2000))) break;
+        ++(early ? before : after);
+    }
+    info.displayTime = frame.predictedDisplayTime;
+    const bool accepted = before == rounds && after == rounds && fg::end_frame(player.session(), &info) == XR_SUCCESS;
+    bool retired;
+    {
+        std::lock_guard lock(fg::g.m);
+        retired = s->withheld.empty();
+    }
+    // Re-enter the end before copying, then with another begin open while the previous end owns its inputs.
+    // The old pre-copy call must not consume the new record. A consumed end still owes exactly one Signal.
+    int guarded = 0;
+    for (bool early : {true, false}) {
+        if (!accepted || !begin()) break;
+        const auto previous = s->gameFence.last();
+        info.displayTime = frame.predictedDisplayTime;
+        int calls = 0;
+        bool opened = false;
+        XrResult competing = XR_SUCCESS;
+        s->holdBeforeCopyForTests = early;
+        fg::set_end_frame_hold_for_tests([&] {
+            if (++calls != 1) return;
+            if (early) competing = fg::end_frame(player.session(), &info);
+            opened = begin();
+            if (!early && opened) {
+                auto fresh = info;
+                fresh.displayTime = frame.predictedDisplayTime;
+                competing = fg::end_frame(player.session(), &fresh);
+            }
+        });
+        const auto original = fg::end_frame(player.session(), &info);
+        fg::set_end_frame_hold_for_tests(nullptr);
+        if (!opened || calls != 1 || competing != XR_ERROR_CALL_ORDER_INVALID ||
+            original != (early ? XR_ERROR_CALL_ORDER_INVALID : XR_SUCCESS) ||
+            s->gameFence.last() != previous + (early ? 0 : 1))
+            break;
+        info.displayTime = frame.predictedDisplayTime;
+        if (fg::end_frame(player.session(), &info) != XR_SUCCESS ||
+            fg::end_frame(player.session(), &info) != XR_ERROR_CALL_ORDER_INVALID ||
+            s->gameFence.last() != previous + (early ? 1 : 2))
+            break;
+        ++guarded;
+    }
+    control("competing_ends", guarded == 2,
+            "rejected before and after consumption, next begin preserved=" + n(guarded));
+    player.end(seen);
+    const std::string text = "before copy=" + n(before) + " after copy=" + n(after) + " retired=" + n(retired) +
+                             " fresh accepted=" + n(accepted);
+    gate("cancelled_frames", accepted && retired && !fakeXr->frames.violation_count() && !debug_errors(), text);
+    control("cancelled_frames", before == rounds && after == rounds, "old generation refused " + text);
+}
+
+// A real presenter reading one stand-in. The fake release control returns an error after it gives the
+// index back, so another write with the previous ownership would be invalid.
+void presenter_ownership() {
+    for (bool refuse : {false, true}) {
+        Plan p;
+        p.chainW = 2048;
+        p.chainH = 1024;
+        fg::set_memory_for_tests(25, 6);  // memory_short's single-stand-in fixture
+        fakeXr = new FakeXr12(p.period, p.blocks);
+        fakeXr->readBack = false;
+        if (refuse) fakeXr->releaseResult = XR_ERROR_CALL_ORDER_INVALID;
+        Game player(p);
+        Seen seen;
+        if (!player.start(seen) || !seen.owned || seen.standIns != 1) {
+            check(false, "presenter ownership needs the real engine and one stand-in");
+            ExitProcess(1);
+        }
+        const auto s = fg::own(player.session());
+        fg::ChainPtr chain;
+        {
+            std::lock_guard lock(fg::g.m);
+            chain = s->chains.front();
+        }
+        if (!refuse) {
+            std::lock_guard lock(fakeXr->m);
+            fakeXr->stall_ours(true, true);  // released explicitly after observing the infinite guard
+        }
+        XrFrameState state{XR_TYPE_FRAME_STATE};
+        if (runtime.WaitFrame(player.session(), nullptr, &state) == XR_SUCCESS) player.frame(state, seen);
+        uint64_t read = 0;
+        bool stopped = false;
+        {
+            std::unique_lock lock(fg::g.m);
+            s->changed.wait_for(lock, std::chrono::seconds(3),
+                                [&] { return refuse ? s->lost.load() : chain->images[0].read != 0; });
+            read = chain->images[0].read;
+            stopped = s->lost && s->quit && s->error == XR_ERROR_CALL_ORDER_INVALID && chain->heldIndex < 0 &&
+                      !chain->heldWaited && !chain->filled;
+        }
+        uint32_t index = UINT32_MAX;
+        const XrResult acquired = runtime.AcquireSwapchainImage(chain->h, nullptr, &index);
+        bool pending = false, resumed = false;
+        int64_t ms = 0;
+        if (!refuse) {
+            const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+            const int64_t at = steady_ns();
+            const auto result = runtime.WaitSwapchainImage(chain->h, &wi);
+            ms = (steady_ns() - at) / 1'000'000;
+            {
+                std::lock_guard lock(fg::g.m);
+                pending = acquired == XR_SUCCESS && index == 0 && chain->acquired == 0 && !chain->images[0].writing &&
+                          read && chain->guardRead == read && s->ours.done() < read && !s->ours.failed() &&
+                          result == XR_ERROR_RUNTIME_FAILURE;
+            }
+            if (FAILED(fakeXr->stall->Signal(1))) FakeXr12::read_failure(": release the ownership hold");
+            resumed = pending && runtime.WaitSwapchainImage(chain->h, &wi) == XR_SUCCESS &&
+                      fg::stand_in_read_done(chain->h, index) &&
+                      runtime.ReleaseSwapchainImage(chain->h, nullptr) == XR_SUCCESS;
+        }
+        player.end(seen);
+        fg::set_memory_for_tests(0, 0);
+        const bool clean = seen.frames == 1 && !seen.errors && !player.drawsSkipped && !fakeXr->chainErrors &&
+                           !debug_errors() && read && s->ours.sent() == read && fakeXr->releaseCalls == 1;
+        if (refuse)
+            control("presenter_ownership", clean && stopped && acquired == XR_ERROR_SESSION_LOST,
+                    "runtime release refused, stopped=" + n(stopped) + " submissions=" + n(s->ours.sent()) +
+                        " release calls=" + n(fakeXr->releaseCalls));
+        else
+            gate("presenter_ownership", clean && pending && ms >= 2000 && ms < 2500 && resumed,
+                 "real pending read=" + n(read) + " guard_ms=" + n(ms) + " retry same index=" + n(resumed));
+    }
+}
+
 void read_fence() {
     Plan p;
     p.frames = 80;
@@ -634,7 +1110,8 @@ void read_fence() {
              n(s.readBeforeDone) + "; " + summary(s));
     p.faults.noReadCheck = true;
     const Seen c = play(p);
-    control("read_fence", c.readBeforeDone > 0, "the read check removed: handed out early " + n(c.readBeforeDone));
+    control("read_fence", c.readBeforeDone > 0 && !c.errors && !c.debugErrors && c.frames == p.frames,
+            "the read check removed: handed out early and blocked before draw " + n(c.readBeforeDone));
 }
 
 void image_wait() {
@@ -849,27 +1326,39 @@ void restarted() {
 struct Stuck {
     int64_t endMs = 0;
     bool lostInTime = false;
+    bool blocked = false, exited = false;
+    int lateCalls = 0;
     int violations = 0;
 };
 Stuck stuck_in(int which, const fg::Faults& faults) {
     fg::forget_abandoned_for_tests();
     fakeXr = new FakeXr12(kPeriod, Blocks::InWait);
+    fakeXr->markedNow = [] { return true; };  // count all frame and image calls through the delayed return
     fg::set_faults(faults);
     Plan p;
     Game player(p);
     Seen seen;
     Stuck out;
-    if (!player.start(seen)) return out;
+    if (!player.start(seen) || !seen.owned) return out;
+    const auto s = fg::own(player.session());
+    HANDLE exited = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)s->thread.native_handle(), GetCurrentProcess(), &exited,
+                         SYNCHRONIZE, FALSE, 0)) {
+        check(false, "could not observe the presenter exit");
+        ExitProcess(1);
+    }
     for (int i = 0; i < 6; ++i) {  // a few frames, so the presenter is in its loop
         XrFrameState st{XR_TYPE_FRAME_STATE};
         if (XR_SUCCEEDED(runtime.WaitFrame(player.session(), nullptr, &st))) player.frame(st, seen);
     }
     (which == 0 ? fakeXr->frames.hang : which == 1 ? fakeXr->frames.hangBegin : fakeXr->frames.hangEnd) = true;
     Sleep(200);
+    out.blocked = fakeXr->frames.blockedCall == which;
     const auto from = std::chrono::steady_clock::now();
     runtime.EndSession(player.session());
     out.endMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
-    const int violationsBefore = fakeXr->frames.violations;
+    const int violationsBefore = fakeXr->frames.violation_count();
+    const int callsBefore = fakeXr->markedCalls;
     const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
     runtime.BeginSession(player.session(), &bi);
     std::atomic<int> result{1};
@@ -879,9 +1368,24 @@ Stuck stuck_in(int which, const fg::Faults& faults) {
     });
     for (int i = 0; i < 100 && result == 1; ++i) Sleep(10);
     out.lostInTime = result == XR_ERROR_SESSION_LOST;
-    out.violations = fakeXr->frames.violations - violationsBefore;
     fakeXr->frames.release();
     t.join();
+    out.exited = WaitForSingleObject(exited, 3000) == WAIT_OBJECT_0;
+    CloseHandle(exited);
+    if (!faults.restartAbandoned) {
+        if (out.exited && which == 0 && s->stuck) {
+            XrFrameState state{XR_TYPE_FRAME_STATE};
+            XrResult r = XR_ERROR_RUNTIME_FAILURE;
+            out.exited = s->early.join(state, r, 3000) && XR_SUCCEEDED(r);
+        }
+        if (!out.exited) {
+            check(false, "delayed presenter did not exit after release");
+            ExitProcess(1);  // do not replace the fake while the old call can still return
+        }
+        s->early.stop();
+    }
+    out.lateCalls = fakeXr->markedCalls - callsBefore;
+    out.violations = fakeXr->frames.violation_count() - violationsBefore;
     runtime.EndSession(player.session());
     runtime.DestroySession(player.session());
     fg::set_faults({});
@@ -961,7 +1465,7 @@ void memory_short() {
     p.faults.holdCopied = true;
     p.imageTimeout = 100'000'000;  // so the planted defect, which never frees the image, can't hold the test forever
     const Seen c = play(p);
-    control("memory_short", c.beginMaxNs >= 1'000'000'000,
+    control("memory_short", c.frames == p.frames && !c.errors && c.beginMaxNs >= 1'000'000'000,
             "the one stand-in held while its frame is shown: the longest xrBeginFrame " + n(c.beginMaxNs / 1'000'000) +
                 " ms");
 }
@@ -998,10 +1502,11 @@ void stuck_runtime() {
         gate(which == 0   ? "stuck_in_wait"
              : which == 1 ? "stuck_in_begin"
                           : "stuck_in_end",
-             s.endMs < 3500 && s.lostInTime && !s.violations,
+             s.endMs < 3500 && s.lostInTime && !s.violations && s.blocked && s.exited && !s.lateCalls,
              std::string("the runtime stuck in ") + names[which] + ": xrEndSession returned after " + n(s.endMs) +
                  " ms; begun again, xrWaitFrame answered SESSION_LOST at once " + n(s.lostInTime) +
-                 ", runtime calls out of order " + n(s.violations));
+                 ", runtime calls out of order " + n(s.violations) + ", blocked " + n(s.blocked) + ", exited " +
+                 n(s.exited) + ", late calls " + n(s.lateCalls));
     }
     fg::Faults restart;
     restart.restartAbandoned = true;
@@ -1253,6 +1758,13 @@ int SIM_QVFR_TEST_MAIN() {
     scene("runs", false, runs);
     scene("slow_game", false, slow_game);
     scene("read_fence", false, read_fence);
+    scene("image_ownership", false, image_ownership);
+    scene("read_publication", false, read_publication);
+    scene("presenter_ownership", false, presenter_ownership);
+    scene("picture_exception", false, picture_exception);
+    scene("terminal_frames", false, terminal_frames);
+    scene("cancelled_frames", false, cancelled_frames);
+    scene("ending_acquire", false, ending_acquire);
     scene("image_wait", false, image_wait);
     scene("game_queue", false, game_queue);
     scene("barriers", false, barriers);

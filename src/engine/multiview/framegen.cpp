@@ -90,10 +90,11 @@ void fg_refuse(int eye, bool byState, const char* why) {  // (under fg.lock)
 struct FgLease {
     ComPtr<ID3D12Resource> resource;
     ComPtr<ID3D12Fence> fence;
-    uint64_t value = 0;
-    bool done() const { return !fence || fence->GetCompletedValue() >= value; }
+    uint64_t held = 0, value = 0;
+    bool done() const { return !held && fg_lease_retired(held, value, fence->GetCompletedValue()); }
 };
-std::vector<FgLease> fgLeases;
+// An abandoned reader may outlive static teardown. Completed entries are collected under fg.lock.
+auto& fgLeases = *new std::vector<FgLease>;
 FgLeaseCounts fgLeaseCounts;
 // The copy (its tag.seq) each entry held when framegen_view last handed it: a lease taken after the entry was written
 // again would pair one frame's poses with the next frame's vectors.
@@ -1168,8 +1169,20 @@ void framegen_session_for_tests(ID3D12Device* d) {
 }
 
 FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value, uint64_t* frame) {
-    if (!resource) return FgLeaseResult::NotRing;
+    if (!resource || !fence) return FgLeaseResult::NotRing;
     std::lock_guard<std::mutex> lock(fg.lock);
+    std::erase_if(fgLeases, [](const FgLease& l) { return l.done(); });
+    const auto reader = std::find_if(fgLeases.begin(), fgLeases.end(), [&](const FgLease& l) {
+        return l.resource.Get() == resource && l.fence.Get() == fence;
+    });
+    // The old texture may no longer be in the ring. Its outstanding readers still own it.
+    if (value != kFgLeaseHeld && reader != fgLeases.end()) {
+        if (reader->held) --reader->held;
+        reader->value = std::max(value, reader->value);
+        if (reader->done()) fgLeases.erase(reader);
+        ++fgLeaseCounts.leases;
+        return FgLeaseResult::Leased;
+    }
     int view = -1, entry = -1;
     for (int i = 0; i < 4 && view < 0; ++i)
         for (int k = 0; k < kFgRing; ++k) {
@@ -1177,7 +1190,6 @@ FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint6
             if (resource == e.motion.Get() || resource == e.depth.Get() || (e.reactive && resource == e.reactive.Get()))
                 view = i, entry = k;
         }
-    std::erase_if(fgLeases, [&](const FgLease& l) { return l.resource.Get() == resource || l.done(); });
     if (view < 0) return FgLeaseResult::NotRing;
     const FgEntry& e = fg.views[view].ring[entry];
     if (value == kFgLeaseHeld && fgLeaseSeqCheck && (!e.tag.made || fgHandedSeq[view][entry] != e.tag.seq)) {
@@ -1186,13 +1198,20 @@ FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint6
     }
     ++fgLeaseCounts.leases;
     if (frame) *frame = e.tag.frame;
-    if (fence && value) fgLeases.push_back({resource, fence, value});
+    if (value == kFgLeaseHeld) {
+        if (reader == fgLeases.end())
+            fgLeases.push_back({resource, fence, 1, 0});
+        else
+            ++reader->held;
+    } else if (value) {
+        fgLeases.push_back({resource, fence, 0, value});
+    }
     return FgLeaseResult::Leased;
 }
 
 void framegen_leases_end() {
     std::lock_guard<std::mutex> lock(fg.lock);
-    fgLeases.clear();
+    std::erase_if(fgLeases, [](const FgLease& l) { return l.done(); });
 }
 
 FgLeaseCounts framegen_lease_counts() {

@@ -106,6 +106,7 @@ bool pick(Session& s, int64_t slot, int64_t limitNs) {
     bool first = true;
     for (;;) {
         std::unique_lock lock(g.m);
+        if (s.stopping()) return false;
         const uint64_t done = s.gameFence.done();
         std::vector<Waiting> waiting;
         uint64_t unfinished = 0;
@@ -194,6 +195,13 @@ bool layer_shows(const Kept::Layer& l, XrSwapchain h) {
     return std::any_of(l.views.begin(), l.views.end(), [&](const auto& v) { return v.subImage.swapchain == h; });
 }
 
+// Only picture planning and a still-unsent recording can fall back. Keep reservations outside the SEH region.
+struct CopyAttempt {
+    ReadBatch reads;
+    bool recording = false;
+    Session::CopyFault fault = Session::CopyFault::None;
+};
+
 // The stand-ins that changed since the runtime's images last got them, into those images on our queue, all of the
 // frame's at once: an image whose wait times out stays acquired (OpenXR: wait for it again, never acquire twice), the
 // others wait with it, and nothing is copied that refresh, so the runtime keeps showing the frame before whole, never one
@@ -201,12 +209,12 @@ bool layer_shows(const Kept::Layer& l, XrSwapchain h) {
 // looked at from then on (no wait), and the frame's layers that don't show it are copied without it: those that do keep
 // the picture before whole. All waits of a refresh share half a refresh. With `m.fraction` the eyes' swapchain is drawn moved on instead
 // (record_moved); one whose warp fails is copied whole as drawn in the same list. False: not copied this refresh.
-bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, int64_t periodNs, int64_t& cpuNs,
-                  Move& m) {
+bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, int64_t periodNs, int64_t& cpuNs, Move& m,
+                  CopyAttempt& attempt) {
     const int64_t from = clock_ns();
     std::vector<Copy> copies;
     bool ready = true;
-    if (s.gameFence.done() < f.done) {  // (pick takes only finished frames: never reached)
+    if (s.stopping() || s.gameFence.done() < f.done) {
         cpuNs = 0;
         return false;
     }
@@ -233,11 +241,13 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
                     "copied, the picture before stays");
             std::lock_guard lock(g.m);
             ++g.stats.wentBack;
+            ready = allGivenUp = false;
             continue;
         }
         if (c.heldIndex < 0) {
             const XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             uint32_t index = 0;
+            if (s.stopping()) return false;
             if (XR_FAILED(api.acquire(c.h, &ai, &index)) || index >= c.real.size()) {
                 ready = false;
                 allGivenUp = false;
@@ -252,8 +262,10 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             // What is left of half a refresh; one given up on is only looked at. Tried again in the next refresh.
             wi.timeout = c.givenUp && !faults.neverGiveUp ? 0 : std::max<int64_t>(0, waitUntil - clock_ns());
             if (faults.neverGiveUp) wi.timeout = std::max<int64_t>(1'000'000, periodNs / 2);
+            if (s.stopping()) return false;
             const XrResult w = api.waitImage(c.h, &wi);
             c.heldWaited = w == XR_SUCCESS;
+            if (s.stopping()) return false;
             if (c.heldWaited && std::exchange(c.givenUp, false))
                 logf("framegen paced d3d12: swapchain %p's runtime image is ready again: its layers are shown new again",
                      (void*)c.h);
@@ -272,6 +284,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
         }
         if (c.heldWaited) {
             copies.push_back({u, (uint32_t)c.heldIndex, i});
+            copies.back().use.content = content;  // even the redrawn control must reserve this exact generation
         } else {
             ready = false;
             notReady.push_back(c.h);
@@ -313,9 +326,39 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
     }
     uint64_t value = 0;
     std::vector<bool> moved(copies.size());
+    // The tone pass may read both stand-ins even when the runtime already has one of their copies.
+    auto& reads = attempt.reads;
+    for (const Copy& k : copies) reads.sources.push_back(k.use);
+    if (m.prepare || m.fraction) {
+        for (int eye : m.p->eyeUse) {
+            if (eye < 0) continue;
+            const auto& u = f.uses[eye];
+            if (std::none_of(copies.begin(), copies.end(), [&](const Copy& k) { return k.i == eye; })) {
+                if (m.fraction) {  // a held runtime eye cannot be paired with one moved eye
+                    cpuNs = clock_ns() - from;
+                    return false;
+                }
+                reads.sources.push_back(u);
+            }
+        }
+    }
     bool recorded = false;
+    if (s.stopping()) return false;
     if (ID3D12GraphicsCommandList* list = s.ours.begin()) {
-        recorded = true;
+        // Revalidate after both the runtime and allocator waits. Reserve all or none. Keep already-waited
+        // runtime indices for the next plan as on a peer timeout: releasing one unwritten would display it.
+        bool valid;
+        {
+            std::lock_guard lock(g.m);
+            valid = g.s.get() == &s && !s.stopping() && !s.ours.failed() && reads.reserve();
+        }
+        if (!valid) {
+            s.ours.discard();
+            cpuNs = clock_ns() - from;
+            return false;
+        }
+        recorded = attempt.recording = true;
+        if (attempt.fault == Session::CopyFault::Recording) RaiseException(0xE0000001, 0, 0, nullptr);
         if (m.prepare) m.prepared = prepare_picture(s.picture, list, s.device.Get(), *m.p, f.pictureUses);
         std::vector<D3D12_RESOURCE_BARRIER> to, back;
         for (const Copy& k : copies) {
@@ -365,37 +408,62 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             if (!moved[i]) copy_one(list, c, c.images[k.use.image].res.Get(), c.real[k.index]);
         }
         if (m.failed) {
+            for (size_t i = 0; i < copies.size(); ++i)
+                if (moved[i]) {
+                    const Copy& k = copies[i];
+                    const Chain& c = *k.use.chain;
+                    copy_one(list, c, c.images[k.use.image].res.Get(), c.real[k.index]);
+                }
             m.moved = 0;
             std::fill(moved.begin(), moved.end(), false);
         }
-        value = s.ours.submit();
+        attempt.recording = false;
+        if (attempt.fault == Session::CopyFault::Submission) RaiseException(0xE0000001, 0, 0, nullptr);
+        if (s.stopping())
+            s.ours.discard();
+        else
+            value = s.ours.submit(&s.quit);
+        {
+            std::lock_guard lock(g.m);
+            // A failed Signal after Execute has no provable retirement. Pin the reads even if release fails.
+            const uint64_t read = s.ours.failed() ? UINT64_MAX : value;
+            reads.publish(read);
+        }
+        s.changed.notify_all();
+    }
+    if (!value) {
+        if (recorded && m.p && !s.ours.failed())
+            picture_submitted(s.picture, *m.p, s.ours.fence(), 0, m.moved, m.failed, m.fraction, m.slot);
+        m.prepared = false;
+        cpuNs = clock_ns() - from;
+        return false;
     }
     // Released after the copy is submitted: OpenXR wants the work on the binding's queue (ours) by then.
     const XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    bool ok = value != 0;
-    std::vector<bool> released(copies.size());
-    for (size_t i = 0; i < copies.size(); ++i) released[i] = XR_SUCCEEDED(api.release(copies[i].use.chain->h, &ri));
+    XrResult release = XR_SUCCESS;
+    size_t released = 0;
+    for (const Copy& copy : copies) {
+        if (s.stopping()) break;
+        release = api.release(copy.use.chain->h, &ri);
+        if (XR_FAILED(release)) break;
+        ++released;
+    }
+    if (XR_FAILED(release))
+        logf("framegen paced d3d12: runtime release failed (%d), ownership uncertain: session stopped", (int)release);
     {
         std::lock_guard lock(g.m);  // the game's side reads these (stand_ins)
+        if (XR_FAILED(release)) s.fail_session(release);
         for (size_t i = 0; i < copies.size(); ++i) {
             Chain& c = *copies[i].use.chain;
-            c.heldIndex = -1;
-            c.heldWaited = false;
-            if (!released[i] || !value) {
-                ok = false;
-                continue;
+            if (i < released || XR_FAILED(release)) {
+                c.heldIndex = -1;
+                c.heldWaited = false;
             }
-            c.images[copies[i].use.image].read = value;
-            c.filled = true;
-            c.shown = faults.copyRedrawn ? c.images[copies[i].use.image].content : copies[i].use.content;
+            c.filled = released == copies.size();  // no partial pair
+            if (!c.filled) continue;
+            c.shown = copies[i].use.content;
             c.moved = moved[i];
         }
-        if (m.prepared && value)  // the tone read the eyes' stand-ins too
-            for (int e = 0; e < 2; ++e)
-                if (m.p->eyeUse[e] >= 0) {
-                    const Frame::Use& u = f.uses[m.p->eyeUse[e]];
-                    u.chain->images[u.image].read = std::max(u.chain->images[u.image].read, value);
-                }
     }
     if (m.p && recorded) {  // once per list, with its value (0: not sent)
         picture_submitted(s.picture, *m.p, s.ours.fence(), value, m.moved, m.failed, m.fraction, m.slot);
@@ -405,7 +473,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
     }
     s.changed.notify_all();  // a stand-in may be free again (memory short)
     cpuNs = clock_ns() - from;
-    return ok && ready;
+    return released == copies.size() && ready;
 }
 
 // The frame's layers as the runtime's images now hold them: a layer whose swapchains all hold this frame's content
@@ -451,7 +519,7 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
         std::lock_guard lock(g.m);
         memory = g.memory;
         ownContent = std::all_of(f.uses.begin(), f.uses.end(),
-                          [](const Frame::Use& u) { return u.chain->images[u.image].content == u.content; });
+                                 [](const Frame::Use& u) { return u.chain->images[u.image].readable(u.content); });
     }
     // Memory short: no frame is moved on (its stand-in may be the game's again once copied).
     Faults faults;
@@ -463,7 +531,9 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
         (!memory && !faults.moveWhenShort))
         return true;  // as drawn, what changed
     const XrSpace space = f.kept.layers[p->layer].projection.space;
+    if (s.stopping()) return false;
     locate_eyes(s.picture, api.locateViews, s.h, space, slot, time);
+    if (s.stopping()) return false;
     // The warp is made on a thread of its own the first time a picture is wanted; until it is, frames as drawn.
     if (s.warpBuilt.load() != 2) {
         int none = 0;
@@ -562,7 +632,9 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
         m.prepare = false;
         return !shown_already(f);
     }
+    if (s.stopping()) return false;
     if (past < 0) locate_eyes(s.picture, api.locateViews, s.h, space, f.at.due, time - past * period);  // ahead
+    if (s.stopping()) return false;
     drift_eyes(s.picture, *p, f.at.due, slot);
     m.fraction = faults.fractionTwice ? std::clamp(2 * fraction, -1.0f, 1.0f) : fraction;
     m.asDrawn = false;
@@ -610,6 +682,7 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     Faults faults;
     {
         std::lock_guard lock(g.m);
+        if (s.stopping()) return;
         const Pace::Slot& now = s.pace.tick(state.predictedDisplayTime, state.predictedDisplayPeriod);
         // A lasting change of the headset's refresh (refresh_watch.h): pace.h would keep the shorter period before it.
         const int64_t step = s.lastDisplayTime > 0 ? state.predictedDisplayTime - s.lastDisplayTime : 0;
@@ -648,7 +721,9 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         if (rate) {  // (marked as the presenter's call into the runtime, as its copy's calls are)
             const mv12::OwnScope own;
             const mv12::PresenterRuntimeCall mark;
+            if (s.stopping()) return;
             if (XR_FAILED(rate(s.h, &hz))) hz = 0;
+            if (s.stopping()) return;
         }
         std::lock_guard lock(g.m);
         const int64_t before = s.watch.steady() ? s.watch.steady() : s.pace.period();
@@ -679,28 +754,62 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     const int64_t pickFrom = clock_ns();
     const bool taken = pick(s, slot, s.delay.pick_limit(begunNs, period, kPickShare));
     const int64_t picked = clock_ns() - pickFrom;
+    if (s.stopping()) return;
     if (const int ms = stallForTestsMs.exchange(0)) Sleep((DWORD)ms);  // (the tests: as a long compile here once was)
     FramePtr f;
     {
         std::lock_guard lock(g.m);
+        if (s.stopping()) return;
         f = s.current;
     }
     int64_t copyCpu = 0;
     bool copied = true, generated = false;
     if (f && render) {
         Move m;
-        const bool fine = protect("copy", [&] {
-            // Planned to keep the picture before: nothing copied, the poses as they were.
-            const bool copies = plan_slot(s, api, *f, slot, period, state.predictedDisplayTime, begunNs, m);
-            if (copies) copied = copy_changed(s, api, *f, faults, period, copyCpu, m);
-            generated = after_slot(*f, m, copies && copied);
+        CopyAttempt attempt;
+        attempt.fault = s.copyFaultForTests.exchange(Session::CopyFault::None);
+        bool copies = false;
+        const bool planned = protect("picture plan", [&] {
+            if (attempt.fault == Session::CopyFault::Planning) RaiseException(0xE0000001, 0, 0, nullptr);
+            copies = plan_slot(s, api, *f, slot, period, state.predictedDisplayTime, begunNs, m);
         });
-        if (!fine && !s.pictureBroken.exchange(true))  // (its lock or mv12's may be held now)
-            log_line(
-                "framegen paced d3d12: ERROR: an exception in the presenter's copy or warp: a lock may be held; no "
-                "generated pictures for this session, every frame shown as drawn");
-        copied = fine && copied;
+        const bool fine = planned && protect("copy", [&] {
+                              if (copies) copied = copy_changed(s, api, *f, faults, period, copyCpu, m, attempt);
+                              if (!s.stopping()) {
+                                  generated = after_slot(*f, m, copies && copied);
+                                  if (s.pictureBroken && copies && copied && f->picture)
+                                      place_eyes(*f->picture, f->kept, false);
+                              }
+                          });
+        if (!fine && (!planned || attempt.recording)) {
+            s.pictureBroken = true;  // a picture lock might still be held
+            log_line("framegen paced d3d12: exception before submission: picture disabled, copying as drawn");
+            if (attempt.recording) {
+                s.ours.discard();
+                std::lock_guard lock(g.m);
+                attempt.reads.publish(0);
+                s.changed.notify_all();
+            }
+            Move plain;
+            CopyAttempt fallback;
+            if (!s.stopping() && !s.ours.failed() && !protect("as-drawn copy", [&] {
+                    copied = copy_changed(s, api, *f, faults, period, copyCpu, plain, fallback);
+                    if (copied && f->picture) place_eyes(*f->picture, f->kept, false);
+                }))
+                s.ours.abandon();
+        } else if (!fine) {
+            s.ours.abandon();  // submission or runtime ownership cannot be proved
+        }
     }
+    if (s.ours.failed()) {
+        log_line(
+            "framegen paced d3d12: ERROR: lost copy queue, Signal failed or recording interrupted; "
+            "no further stand-in writes, resources kept");
+        s.pictureBroken = true;
+        std::lock_guard lock(g.m);
+        s.fail_session(XR_ERROR_RUNTIME_FAILURE);
+    }
+    if (s.stopping()) return;
     // The warp's maps of a new view size (live eyes) on the warp maker's thread, never the presenter's.
     if (s.warpBuilt.load() == 2 && !s.pictureBroken && !s.sizesMaking.load() &&
         (s.picture.warp.sizes_wanted() || s.picture.flow.wants_making())) {
@@ -756,11 +865,14 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     }
     info.displayTime = state.predictedDisplayTime;
     const int64_t endNs = clock_ns();
+    if (s.stopping()) return;
     const XrResult r = api.end(s.h, &info);
     const int64_t endedNs = clock_ns();
     trace::presenter_end_return();
+    if (s.stopping()) return;
     if (XR_FAILED(r) && s.endLogs++ < kErrorLogs) logf("framegen paced d3d12: the runtime refused a frame: %d", (int)r);
     bury(s, api, false);
+    if (s.stopping()) return;
 
     struct Took {
         int64_t at = 0, delay = 0, gpu = 0;
@@ -858,14 +970,22 @@ void bury(Session& s, const Api& api, bool all, bool atEnd) {
             s.goneChains.push_back(c);
             continue;
         }
-        bool done = true;
+        uint64_t read = 0;
+        bool reserved = false;
+        {
+            std::lock_guard lock(g.m);
+            for (const auto& image : c->images) {
+                read = std::max(read, image.read);
+                reserved |= image.reserved;
+            }
+        }
         // (the presenter's own call each refresh only looks: one put off is destroyed in a later refresh)
         const DWORD limit = atEnd ? end_left(s, kStopMs) : all ? (DWORD)kStopMs : 0;
-        for (const Chain::Image& i : c->images) done = done && s.ours.wait(i.read, limit);  // (one wait, not one each)
+        const bool done = !reserved && s.ours.wait(read, limit);
         bool afterTimeout = false;
         {
             std::lock_guard lock(g.m);
-            afterTimeout = g.faults.destroyAfterTimeout;
+            afterTimeout = g.faults.destroyAfterTimeout && !reserved && !s.ours.failed();
         }
         if (!done && !atEnd && !afterTimeout) {  // never destroyed below while our queue may still copy into it
             ++destroysPutOff;
@@ -889,10 +1009,22 @@ void bury(Session& s, const Api& api, bool all, bool atEnd) {
             s.endKeep = true;
             continue;
         }
+        if (!all && s.stopping()) {
+            std::lock_guard lock(g.m);
+            s.goneChains.push_back(c);
+            continue;
+        }
         destroyedWhileCopying += !done;  // (only the planted defect gets here with our copy still pending)
         api.destroySwapchain(c->h);
     }
-    for (const XrSpace h : spaces) api.destroySpace(h);
+    for (const XrSpace h : spaces) {
+        if (!all && s.stopping()) {
+            std::lock_guard lock(g.m);
+            s.goneSpaces.push_back(h);
+        } else {
+            api.destroySpace(h);
+        }
+    }
 }
 
 void present(SessionPtr held) {
@@ -908,35 +1040,44 @@ void present(SessionPtr held) {
         faults = g.faults;
     }
     XrResult r = XR_SUCCESS;
-    s.early.start(api.wait, s.h);
+    // Check on the wait thread too. Its request can be scheduled before stop and run after it.
+    s.earlyCall = api.wait;
+    const auto start_wait = [&] {
+        s.early.start(
+            [](XrSession context, const XrFrameWaitInfo* info, XrFrameState* state) -> XrResult {
+                Session& session = *reinterpret_cast<Session*>(context);
+                if (session.stopping()) return XR_ERROR_SESSION_NOT_RUNNING;
+                return session.earlyCall.load()(session.h, info, state);
+            },
+            reinterpret_cast<XrSession>(&s));
+    };
+    if (s.stopping()) return;
+    start_wait();
     for (;;) {
         XrFrameState state{XR_TYPE_FRAME_STATE};
-        auto quit = [&] {
-            std::lock_guard lock(g.m);
-            return s.quit;
-        };
         const XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
-        if (faults.beginBeforeWait) api.begin(s.h, &bi);  // the planted defect: a begin before its wait returned
+        if (faults.beginBeforeWait && !s.stopping()) api.begin(s.h, &bi);  // the planted defect
         for (int waitedMs = 0; !s.early.join(state, r, 100);)
-            if (quit() && !faults.joinForever && (waitedMs += 100) >= kWaitBackMs) {
+            if (s.stopping() && !faults.joinForever && (waitedMs += 100) >= kWaitBackMs) {
                 s.stuck = true;
                 return;
             }
-        if (XR_FAILED(r) || quit()) break;
+        if (XR_FAILED(r) || s.stopping()) break;
         const int64_t beginFrom = clock_ns();
         r = api.begin(s.h, &bi);
         const int64_t begunNs = clock_ns();
-        if (XR_FAILED(r)) break;
+        if (XR_FAILED(r) || s.stopping()) break;
         if (r == XR_FRAME_DISCARDED) {
             std::lock_guard lock(g.m);
             ++g.stats.discarded;
         }
-        s.early.start(api.wait, s.h);
+        if (s.stopping()) break;
+        start_wait();
         refresh(s, api, state, begunNs, begunNs - beginFrom);
     }
-    if (XR_FAILED(r) && !s.pictureBroken) mv12::framegen_leases_end();  // (the device may be gone)
+    // Current and pending frames still own their leases. They return them with actual read values.
     std::lock_guard lock(g.m);
-    if (XR_FAILED(r)) {
+    if (XR_FAILED(r) && !s.stopping()) {
         s.error = r;
         logf("framegen paced d3d12: the runtime ended the frame loop: %d", (int)r);
     }

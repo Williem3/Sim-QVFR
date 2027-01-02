@@ -224,7 +224,6 @@ bool take_uses(Session& s, Frame& f) {
     }
     f.kept.each_chain([&](XrSwapchain h) {
         const ChainPtr c = s.of(h);
-        c->published = c->released;
         if (std::none_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) { return u.chain == c; }))
             f.uses.push_back({c, c->released, c->images[c->released].content});
     });
@@ -654,9 +653,14 @@ bool owns(XrSession session) {
 }
 
 void session_begun(XrSession session) {
-    const SessionPtr s = own(session);
-    if (!s || s->thread.joinable()) return;
+    std::vector<FramePtr> retired;  // destroyed after the lock
     std::lock_guard lock(g.m);
+    const SessionPtr s = g.s;
+    if (!s || s->h != session || s->thread.joinable()) return;
+    if (s->ours.failed() || s->lost) {
+        s->lost = true;
+        return;
+    }
     // A presenter left behind in the runtime (stop) may still be inside its xrWaitFrame, xrBeginFrame or xrEndFrame: a
     // second one would call the runtime out of order. The session ends instead, cleanly.
     if (s->abandoned && !g.faults.restartAbandoned) {
@@ -666,10 +670,13 @@ void session_begun(XrSession session) {
             "second one; its frame calls answer XR_ERROR_SESSION_LOST");
         return;
     }
+    if (!s->withheld.empty()) s->retire_withheld(s->gameFence.done(), retired);
     s->quit = false;
+    ++s->generation;
     s->running = true;
     s->error = XR_SUCCESS;
     s->waited.clear();
+    s->inOpen = false;
     if (!g.faults.noEndReset) {  // begun again (the headset off and on): a later end gets its whole limit again
         s->endUntilNs = 0;
         s->endKeep = false;
@@ -702,23 +709,22 @@ bool session_gone() {
     const int64_t endFrom = until ? until - kEndLimitNs : clock_ns();
     mv12::set_framegen_takes_live_eyes(false);  // (also stops the core's ring makers)
     stop(s, "the end of the session");
-    const bool alone = !abandoned;
+    bool alone;
+    {
+        std::lock_guard lock(g.m);
+        alone = !s->abandoned && !s->ending;
+        if (s->ending) s->endKeep = true;
+    }
     bool idle = true;
     if (alone) {
         idle = s->ours.close_within(end_left(*s, 2000));
         bury(*s, g.api, true, true);
     }
-    std::deque<FramePtr> gone;  // let go after g.m (their pictures' leases: mv12's lock)
     {
         std::lock_guard lock(g.m);
         log_window(true);
         g.s = nullptr;
-        if (alone) {
-            gone.swap(s->pending);
-            gone.push_back(std::move(s->current));
-            s->chains.clear();
-            g.released = s;
-        }
+        if (alone) g.released = s;
         g.armed = false;
         g.realTime = 0;
         g.pictureReady = g.pictureBroken = false;
@@ -738,8 +744,6 @@ bool session_gone() {
         warpGpuNs = 0;
         framesPerGameFrame = 1;
     }
-    gone.clear();
-    if (!s->pictureBroken) mv12::framegen_leases_end();
     // The picture's objects (an abandoned presenter may still use them: they stay). The game's queue may still have our
     // copies of the inputs: their allocators go once it is past them.
     bool early = false;
@@ -769,7 +773,20 @@ bool session_gone() {
         // GPU still uses would take the test's device with it.
         if (early && s->gameFence.done() < s->gameFence.last()) ++releasedBusy;
         const bool copied = s->gameFence.wait(s->gameFence.last(), end_left(*s, (DWORD)kGameCopiesMs));
-        if (!copied || !idle || !maker || s->endKeep) {
+        // Implicit xrDestroySession can still own live swapchains. Keep the actual images and frames,
+        // not just the session shell, until both queues have retired. Drop picture leases outside g.m.
+        std::deque<FramePtr> gone;
+        std::vector<ChainPtr> chains;
+        bool retired;
+        {
+            std::lock_guard lock(g.m);
+            retired = s->retire_frames(idle, copied, gone, chains);
+        }
+        if (retired) {
+            gone.clear();
+            if (!s->pictureBroken) mv12::framegen_leases_end();
+        }
+        if (!retired || !maker) {
             s->endKeep = true;
             logf(
                 "framegen paced d3d12: the session's end: still in use after %.0f ms (our queue idle %d, the game's "
@@ -787,7 +804,7 @@ bool session_gone() {
     if (s->endKeep) new SessionPtr(s);  // left with what still uses it
     logf("framegen paced d3d12: the session's end took %.0f ms (its waits together at most %.0f ms from the first)",
          ms_of(clock_ns() - endFrom), ms_of(kEndLimitNs));
-    const bool keep = alone && s->endKeep && (!idle || !s->goneChains.empty());
+    const bool keep = !alone || (s->endKeep && (!idle || !s->goneChains.empty() || !s->chains.empty()));
     if (keep) runtimeKept = true;
     return keep;
 }
@@ -858,7 +875,13 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     if (const bool between = picture_settings().interpolate; between != std::exchange(s->lastInterpolate, between))
         if (g.faults.switchHoldsGame) hold = 3 * every;  // (the planted defect)
     const int64_t from = clock_ns();
-    s->changed.wait(lock, [&] { return XR_FAILED(s->error) || !s->running || s->pace.ready(hold); });
+    const auto generation = s->generation;
+    s->changed.wait(lock, [&] {
+        return s->stopping() || generation != s->generation || XR_FAILED(s->error) || !s->running ||
+               s->pace.ready(hold);
+    });
+    if (s->lost || g.s != s) return XR_ERROR_SESSION_LOST;
+    if (s->quit || generation != s->generation) return XR_ERROR_SESSION_NOT_RUNNING;
     if (XR_FAILED(s->error)) return s->error;
     if (!s->running) return XR_ERROR_SESSION_NOT_RUNNING;
     Session::Started f;
@@ -899,6 +922,9 @@ XrResult begin_frame(XrSession session) {
     const int64_t callNs = clock_ns();
     std::unique_lock lock(g.m);
     if (XR_FAILED(s->error)) return s->error;
+    if (s->lost || g.s != s) return XR_ERROR_SESSION_LOST;
+    if (s->quit || !s->running) return XR_ERROR_SESSION_NOT_RUNNING;
+    const auto generation = s->generation;
     s->beginThread = GetCurrentThreadId();
     g.needBeginThread = s->beginThread;  // (the rendering thread's span starts here, its holds since counted apart)
     g.beginCallNs = callNs;
@@ -908,25 +934,31 @@ XrResult begin_frame(XrSession session) {
         s->in = s->waited.front();
         s->waited.pop_front();
     }
+    ++s->beginSerial;
     s->inOpen = true;
     if (g.faults.holdInImageWait) return XR_SUCCESS;
     // Every swapchain gets a free stand-in before the game draws (design section 1): its image calls never hold, and
     // no lock of the layer's is held here.
     const int64_t from = clock_ns();
     const auto all_free = [&] {
-        if (!s->running) return true;
+        if (s->stopping() || !s->running || generation != s->generation || XR_FAILED(s->error)) return true;
         const uint64_t ours = s->ours.done();
         return std::all_of(s->chains.begin(), s->chains.end(), [&](const ChainPtr& c) {
-            return !c->shared || (c->images.size() < 2 && g.memory) ||
+            // An early successful wait already gave this game frame its write.
+            return !c->shared || (c->acquired >= 0 && c->images[c->acquired].writing) ||
+                   (c->images.size() < 2 && g.memory) ||
                    free_stand_in(s->stand_ins(*c, !g.memory && !g.faults.holdCopied), ours, g.faults.noReadCheck) >= 0;
         });
     };
     while (!all_free() && clock_ns() - from < kHoldNs) s->changed.wait_for(lock, std::chrono::milliseconds(1));
-    if (const int ms = beginHoldForTestsMs.load()) {  // (the tests: a stand-in that frees only so late)
+    if (const int ms = beginHoldForTestsMs.load(); ms && !s->stopping()) {
         lock.unlock();
         Sleep((DWORD)ms);
         lock.lock();
     }
+    if (s->lost || g.s != s) return XR_ERROR_SESSION_LOST;
+    if (s->quit || !s->running || generation != s->generation) return XR_ERROR_SESSION_NOT_RUNNING;
+    if (XR_FAILED(s->error)) return s->error;
     // Our hold, not the game's work: Automatic takes it off the frame's interval as the pace's (the D3D11 engine's
     // image wait, chains.cpp, likewise).
     if (!g.faults.beginHoldUncounted) {
@@ -939,21 +971,37 @@ XrResult begin_frame(XrSession session) {
 }
 
 XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
-    const SessionPtr s = own(session);
-    if (!s || !info) return XR_ERROR_HANDLE_INVALID;
-    if (s->lost) return XR_ERROR_SESSION_LOST;
+    SessionPtr s;
+    uint64_t generation, serial;
+    {
+        std::lock_guard lock(g.m);
+        s = g.s;
+        if (!s || s->h != session || !info) return XR_ERROR_HANDLE_INVALID;
+        if (s->lost) return XR_ERROR_SESSION_LOST;
+        if (XR_FAILED(s->error)) return s->error;
+        if (s->quit || !s->running) return XR_ERROR_SESSION_NOT_RUNNING;
+        if (!s->inOpen || s->ending || s->claimedBegin == s->beginSerial) return XR_ERROR_CALL_ORDER_INVALID;
+        generation = s->generation;
+        serial = s->claimedBegin = s->beginSerial;
+    }
     trace::end_call();
     struct Ended {  // (every return of the call)
         ~Ended() { trace::end_return(); }
     } ended;
     const FramePtr f = std::make_shared<Frame>();
     f->pictureBroken = s->pictureBrokenShared;
+    const bool holdBeforeCopy = s->holdBeforeCopyForTests.exchange(false);
+    const bool holdAfterSignal = s->holdAfterSignalForTests.exchange(false);
+    if (holdBeforeCopy && endFrameHoldForTests) endFrameHoldForTests();
     bool whole = f->kept.copy(*info);
     bool armed = false, render = false, memory = true;
-    int64_t shiftedAt = 0;  // the restarts' shift when the frame's slots were taken
+    int64_t shiftedAt = 0, unseenNs = 0;
     {
         std::lock_guard lock(g.m);  // (the presenter moves `in` to a fresh pace's slots at a refresh change)
         if (XR_FAILED(s->error)) return s->error;
+        if (s->lost || g.s != s) return XR_ERROR_SESSION_LOST;
+        if (s->quit || !s->running || generation != s->generation) return XR_ERROR_SESSION_NOT_RUNNING;
+        if (!s->inOpen || serial != s->beginSerial || s->ending) return XR_ERROR_CALL_ORDER_INVALID;
         const Session::Started in = s->in;
         shiftedAt = s->shifted;
         s->inOpen = false;
@@ -963,9 +1011,9 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         render = in.shouldRender;
         memory = g.memory;
         const int64_t at = clock_ns();
-        if (!render) s->unseenNs = at;
-        f->keepsPicture = !info->layerCount &&
-                          (g.faults.keepOnEmpty || !render || (s->unseenNs && at - s->unseenNs < kUnseenGraceNs));
+        unseenNs = render ? s->unseenNs : at;
+        f->keepsPicture =
+            !info->layerCount && (g.faults.keepOnEmpty || !render || (unseenNs && at - unseenNs < kUnseenGraceNs));
         if (info->displayTime != in.at.time) {
             ++g.stats.mismatched;
             if (mismatchLogs++ < kMismatchLogs)
@@ -973,8 +1021,10 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
                      (long long)info->displayTime, (long long)in.at.time);
         }
         whole &= take_uses(*s, *f);
+        s->ending = f;
+        s->endingGeneration = generation;
     }
-    if (endFrameHoldForTests) endFrameHoldForTests();
+    if (!holdBeforeCopy && !holdAfterSignal && endFrameHoldForTests) endFrameHoldForTests();
     if (!whole) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
@@ -985,21 +1035,18 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     // The picture's inputs, with no lock of the engine's held (picture.h's order). Its copies of a mod's own textures go
     // on the game's queue before the Signal below, which marks them done.
     bool ignoreBroken = false;
+    std::vector<FramePtr> retired;
     {
         std::lock_guard lock(g.m);
         ignoreBroken = g.faults.ignoreBroken;
+        if (!s->withheld.empty()) s->retire_withheld(s->gameFence.done(), retired);
     }
+    retired.clear();  // return completed slots before taking the next picture's inputs
     const bool wanted =
         picture_settings().warps && memory && settings().on && (!s->pictureBroken || ignoreBroken);
     Input input = Input::Ready;
     bool taken = false, tried = false;  // (tried: inputs asked for, counted when not complete)
-    if (std::exchange(s->pictureWanted, wanted) && !wanted) {  // turned off live, or memory short
-        if (!s->pictureBroken) {
-            forget_picture(s->picture);
-            mv12::framegen_leases_end();
-        }
-        log_line("framegen paced d3d12: picture: inputs no longer taken (turned off, or graphics memory short)");
-    }
+    PictureHistory staged;
     if (wanted && render && f->kept.info.layerCount) {
         tried = true;
         for (const Frame::Use& u : f->uses) f->pictureUses.push_back({u.chain.get(), u.image});
@@ -1015,7 +1062,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
                 RaiseException(0xE0000001, 0, 0, nullptr);
             }
             input = take_picture(s->picture, s->device.Get(), s->gameQueue.Get(), s->ours.fence(), f->kept,
-                                 f->pictureUses, f->at.time, armed, *p);
+                                 f->pictureUses, f->at.time, armed, *p, &staged);
         });
         if (!taken) {
             input = Input::NoImage;
@@ -1025,17 +1072,6 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         if (input != Input::Ready && !(inputLogged.fetch_or(1u << (int)input) & (1u << (int)input)))
             logf("framegen paced d3d12: picture: a frame shown as the game drew it, the first for this reason: %s",
                  input_text(input));
-    }
-    // The picture's state for the next frame's conditions (its lock, none of the engine's held): broken, or its inputs
-    // ready. An exception may have left its lock held: never taken again then.
-    bool ready = false, warpBroken = false;
-    Input missing = Input::NoImage;
-    Why why = Why::NoComposedEyes;
-    const bool excepted = s->pictureBroken && !ignoreBroken;
-    if (!excepted) {
-        ready = picture_ready(s->picture, missing, why);
-        std::lock_guard picture(s->picture.m);
-        warpBroken = s->picture.broken;
     }
     // Automatic's GPU time: the GPU's load, sampled from the first frame it is on (probe/gpu_load.h; the layer runs it
     // with four views already, and stops it at the session's end).
@@ -1052,19 +1088,44 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     // The game's queue gets this Signal (and the copies above, with their own) and nothing else. take_picture stays
     // before it: its copies of the mod's textures must be on the game's queue ahead of the Signal that marks the frame
     // drawn, so a frame the presenter takes (game fence passed) has its inputs copied too.
-    f->done = s->gameFence.signal(s->gameQueue.Get());
+    f->done = s->gameFence.signal(s->signalFaultForTests.exchange(false) ? nullptr : s->gameQueue.Get());
+    if (!f->done) {
+        log_line("framegen paced d3d12: game Signal failed: frame withheld, copies kept with the session");
+        std::lock_guard lock(g.m);
+        s->ending.reset();
+        s->fail_session(XR_ERROR_RUNTIME_FAILURE, f);
+        return s->error;
+    }
     trace::end_signal(s->gameFence.fence(), f->done);
-    ++gameTotal;
+    if (holdAfterSignal && endFrameHoldForTests) endFrameHoldForTests();
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
-    std::lock_guard lock(g.m);
+    // Publish history and frame together. A fault may have stranded the picture's lock.
+    std::unique_lock picture(s->picture.m, std::defer_lock);
+    if ((!tried || taken) && (!s->pictureBroken || ignoreBroken)) picture.lock();
+    std::unique_lock lock(g.m);
+    s->ending.reset();
+    s->changed.notify_all();
+    if (g.s != s || s->stopping() || !s->running || generation != s->generation || XR_FAILED(s->error)) {
+        s->withheld.push_back(f);
+        if (s->lost || g.s != s) return XR_ERROR_SESSION_LOST;
+        return XR_FAILED(s->error) ? s->error : XR_ERROR_SESSION_NOT_RUNNING;
+    }
+    const bool off = std::exchange(s->pictureWanted, wanted) && !wanted;
+    const bool valid = picture.owns_lock() && (!s->pictureBroken || ignoreBroken);
+    if (valid && taken) static_cast<PictureHistory&>(s->picture) = staged;
+    if (off && valid) s->picture.forget_inputs();
+    s->unseenNs = unseenNs;
+    for (const auto& use : f->uses) use.chain->published = use.image;
+    ++gameTotal;
     // A refresh change since the slots were taken: the frame in the fresh pace's slots too.
     if (const int64_t shift = s->shifted - shiftedAt; shift && !g.faults.endFrameShiftOff)
         framegen_paced_d3d12::shift_frame(f->at, shift);
     g.realTime = f->at.time;
-    g.pictureReady = ready;
-    g.pictureBroken = excepted || warpBroken;
-    g.pictureMissing = missing;
-    g.pictureWhy = why;
+    g.pictureReady = valid && s->picture.ready;
+    g.pictureBroken = !valid || s->picture.broken;
+    g.pictureMissing = valid ? s->picture.missing : Input::NoImage;
+    g.pictureWhy = valid ? s->picture.why : Why::NoComposedEyes;
+    if (picture.owns_lock()) picture.unlock();
     feed_automatic(*s, clock_ns(), busy);
     ++g.stats.game;
     g.stats.noInputs += tried && input != Input::Ready;
@@ -1074,7 +1135,10 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         s->pending.pop_front();
         ++g.stats.unseen;
     }
-    return std::exchange(s->refused, XR_SUCCESS);
+    const XrResult result = std::exchange(s->refused, XR_SUCCESS);
+    lock.unlock();
+    if (off) log_line("framegen paced d3d12: picture: inputs no longer taken (turned off, or graphics memory short)");
+    return result;
 }
 
 void Kept::relink() {

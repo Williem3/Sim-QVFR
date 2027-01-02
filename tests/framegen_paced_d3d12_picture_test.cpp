@@ -214,6 +214,38 @@ void lease_ring() {
                           "lease 1;") == 1;
     gate("ring_counts", line, "the picture line counted none_free=2 past_a_leased_one=2 written_again=1: " + n(line),
          "the line doesn't say how often the rings ran out");
+    // FramePicture returns each hold. Turning off or ending a different session cannot cancel it.
+    fg::forget_picture(counted);
+    fg::release_picture(counted);
+    const bool heldThroughEnd = mv12::framegen_copy_for_tests(0) == -1;
+    ComPtr<ID3D12Fence> peer;
+    const bool made = SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&peer)));
+    const auto hold = [&](fg::FramePicture& picture, ID3D12Fence* reader) {
+        if (mv12::framegen_lease(two, reader, mv12::kFgLeaseHeld) != mv12::FgLeaseResult::Leased) return false;
+        picture.ours = reader;
+        picture.leased.emplace_back(two);
+        return true;
+    };
+    fg::FramePicture other, unused;
+    const bool acquired = made && hold(other, peer.Get()) && hold(unused, fence.Get());
+    mv12::framegen_lease(two, fence.Get(), fenceValue + 1);
+    other.read = 1;
+    other.give_back();
+    mv12::framegen_leases_end();
+    const bool first = mv12::framegen_copy_for_tests(0) == -1;
+    unused.give_back();  // a second frame returned unused; the earlier read still matters
+    const bool peerDone = made && SUCCEEDED(peer->Signal(1));
+    mv12::framegen_leases_end();
+    const bool pending = mv12::framegen_copy_for_tests(0) == -1;
+    const bool done = SUCCEEDED(fence->Signal(++fenceValue));
+    mv12::framegen_leases_end();
+    gate("lease_readers", acquired && heldThroughEnd && first && peerDone && pending && done,
+         "held across cleanup=" + n(heldThroughEnd) + " pending after peer=" + n(pending),
+         "a peer release or a live disable let the core overwrite a pending reader");
+    control("lease_readers", !mv12::fg_lease_retired(0, 1, UINT64_MAX) && !mv12::fg_lease_retired(1, 0, 9),
+            "device removed or hold outstanding: neither can free the entry");
+    mv12::framegen_lease(zero, fence.Get(), 0);
+    mv12::framegen_lease(one, fence.Get(), 0);
     mv12::framegen_leases_end();
     const int freed = mv12::framegen_copy_for_tests(0);
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
@@ -555,6 +587,44 @@ void copies() {
     gate("copy_lists", complete == 10 && errors == 0,
          "frames=10 copied=" + n(complete) + " debug_errors=" + std::to_string(errors),
          "a copy list never handed back (no caller's signal needed any more)");
+    // Keep two real slots occupied. A cancelled input has to give the third one back on every restart,
+    // but only once the game's Signal after the copies has actually completed.
+    {
+        auto session = std::make_shared<fg::Session>();
+        fg::FramePicture a, b;
+        bool ready =
+            session->gameFence.open(device.Get()) && frame(a) == fg::Why::Complete && frame(b) == fg::Why::Complete;
+        constexpr int rounds = fg::kCopySlots + 2;
+        int refused = 0, reclaimed = 0;
+        fg::CopySlot* third = nullptr;
+        for (int i = 0; ready && i < rounds; ++i) {
+            auto cancelled = std::make_shared<fg::Frame>();
+            cancelled->picture = std::make_shared<fg::FramePicture>();
+            if (frame(*cancelled->picture) != fg::Why::Complete || !cancelled->picture->slot) break;
+            if (!third) third = cancelled->picture->slot.get();
+            if (cancelled->picture->slot.get() != third || third == a.slot.get() || third == b.slot.get()) break;
+            const uint64_t prior = session->gameFence.done();
+            const uint64_t value = session->gameFence.signal(queue.Get());
+            if (!value || value <= prior) break;
+            cancelled->done = value;
+            session->withheld.push_back(std::move(cancelled));
+            std::vector<fg::FramePtr> retired;
+            session->retire_withheld(prior, retired);  // deterministic pre-Signal observation
+            session->retire_withheld(UINT64_MAX, retired);
+            fg::FramePicture denied;
+            if (retired.empty() && third->frames == 1 && frame(denied) == fg::Why::CopyNotMade) ++refused;
+            if (!session->gameFence.wait(value, 2000)) break;
+            session->retire_withheld(session->gameFence.done(), retired);
+            if (retired.size() != 1 || !session->withheld.empty() || third->frames != 1) break;
+            retired.clear();  // the caller has released the session lock
+            if (third->frames == 0) ++reclaimed;
+        }
+        idle();
+        control("cancelled_slots", refused == rounds, "early copies refused=" + n(refused));
+        gate("cancelled_slots", ready && reclaimed == rounds && !debug_errors(),
+             "same slot reclaimed=" + n(reclaimed) + " rounds=" + n(rounds),
+             "tracked pictures consumed the three copy slots across restarts");
+    }
     fg::release_picture(sp);
     simqvfr::layer::game = nullptr;
 }

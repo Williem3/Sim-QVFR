@@ -203,6 +203,11 @@ bool destroy_swapchain(XrSwapchain chain, XrResult& result) {
         std::erase(s->chains, c);
         s->goneChains.push_back(c);
         s->memoryBytes -= std::min(s->memoryBytes, c->bytes);
+        s->changed.notify_all();
+        if (s->abandoned) {
+            result = XR_SUCCESS;  // the detached presenter may still use this chain
+            return true;
+        }
     }
     result = XR_SUCCESS;
     bool now = false;
@@ -260,7 +265,7 @@ bool acquire_image(XrSwapchain chain, uint32_t* index, XrResult& result) {
     const ChainPtr c = s->of(chain);
     if (!c) return false;
     s->imageThread = GetCurrentThreadId();
-    result = c->acquired >= 0 ? XR_ERROR_CALL_ORDER_INVALID : XR_SUCCESS;
+    result = s->lost ? XR_ERROR_SESSION_LOST : c->acquired >= 0 ? XR_ERROR_CALL_ORDER_INVALID : XR_SUCCESS;
     if (XR_FAILED(result)) return true;
     const std::vector<StandIn> stands = s->stand_ins(*c, !g.memory && !g.faults.holdCopied);
     int pick = free_stand_in(stands, s->ours.done(), g.faults.noReadCheck);
@@ -273,75 +278,128 @@ bool acquire_image(XrSwapchain chain, uint32_t* index, XrResult& result) {
         if (pick < 0) pick = 0;
     }
     c->acquired = pick;
+    c->inFrameSinceNs = 0;
     *index = (uint32_t)pick;
     return true;
 }
 
 bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result) {
+    const int64_t from = clock_ns();
     const SessionPtr s = own();
     if (!s) return false;
     std::unique_lock lock(g.m);
     const ChainPtr c = s->of(chain);
     if (!c) return false;
-    result = c->acquired < 0 ? XR_ERROR_CALL_ORDER_INVALID : XR_SUCCESS;
-    if (XR_FAILED(result)) return true;
-    const int64_t from = clock_ns();
     const int image = c->acquired;
-    const bool releaseCopied = !g.memory && !g.faults.holdCopied;
-    const auto in_frame = [&] { return s->running && s->stand_ins(*c, releaseCopied)[image].inFrame; };
-    if (g.faults.holdInImageWait) {  // the planted defect: D3D11's hold, here inside the image call
-        s->changed.wait_for(lock, std::chrono::milliseconds(kOldHoldMs), [&] { return !in_frame(); });
-    } else if (in_frame() && !g.faults.handOutInFrame) {
-        // A stand-in a frame still uses is never handed out: the presenter may copy out of it. Until it frees, or the
-        // game's own timeout (XR_TIMEOUT_EXPIRED, as OpenXR has it; the image stays acquired).
+    if (image < 0 || c->waiting || c->images[image].writing) {
+        result = XR_ERROR_CALL_ORDER_INVALID;
+        return true;
+    }
+    c->waiting = true;
+    c->guardRead = 0;
+    c->guardReserved = false;
+    Chain::Image& src = c->images[image];
+    const uint64_t content = src.content;
+    const auto finish = [&](XrResult r) {
+        c->waiting = false;
+        const int64_t elapsed = clock_ns() - from;
+        image_held(elapsed);
+        g.stats.imageWait.add(elapsed);
+        result = r;
+        return true;
+    };
+    const auto failure = [&](const char* why) {
         static std::atomic<int> logs{0};
         if (logs++ < 5)
             logf(
-                "framegen paced d3d12: a stand-in was asked for before one was free: xrWaitSwapchainImage waits until "
-                "the presenter has moved on");
-        // No limit, or a longer one, ends at kInFrameLimitNs (the game may hold the layer's locks here, and a presenter
-        // stuck in the runtime never moves on): the stand-in is handed out then, and no frame copies it again.
-        const bool limited = timeout != XR_INFINITE_DURATION && timeout >= 0 && timeout <= kInFrameLimitNs;
-        const int64_t until = limited                   ? from + timeout
-                              : g.faults.imageWaitForever ? INT64_MAX
-                                                          : from + kInFrameLimitNs;
-        while (in_frame()) {
-            if (clock_ns() >= until && limited) {
-                result = XR_TIMEOUT_EXPIRED;
-                image_held(clock_ns() - from);  // (ours too, timed out or not)
-                g.stats.imageWait.add(clock_ns() - from);
-                return true;
+                "framegen paced d3d12: xrWaitSwapchainImage %p[%d]: %s, read %llu reserved %d after %.1f ms: "
+                "XR_ERROR_RUNTIME_FAILURE, image not handed out",
+                (void*)chain, image, why, (unsigned long long)src.read, (int)src.reserved, ms_of(clock_ns() - from));
+        return finish(XR_ERROR_RUNTIME_FAILURE);
+    };
+    const Faults faults = g.faults;
+    const bool finite = timeout != XR_INFINITE_DURATION && timeout >= 0;
+    const int64_t guard = faults.holdInImageWait ? (int64_t)kOldHoldMs * 1'000'000 : kInFrameLimitNs;
+    const int64_t limit = (int64_t)kReadWaitLimitMs * 1'000'000;
+    const bool callerFirst = finite && timeout <= limit;
+    const int64_t budget = callerFirst ? timeout : limit;
+    bool waited = false, warned = false, injected = false;
+    for (;;) {
+        if (g.s != s || s->of(chain) != c || c->acquired != image || src.writing || src.content != content)
+            return finish(XR_ERROR_HANDLE_INVALID);
+        if (s->lost) return finish(XR_ERROR_SESSION_LOST);
+        if (s->ours.failed()) return failure("queue signal failed or device lost");
+        const int64_t now = clock_ns();
+        const int64_t elapsed = now - from;
+        const bool inFrame = !faults.handOutInFrame && s->stand_ins(*c, !g.memory && !faults.holdCopied)[image].inFrame;
+        // Each wait has its own budget, but polling cannot restart the guard for an unchanged frame.
+        if (!inFrame)
+            c->inFrameSinceNs = 0;
+        else if (!c->inFrameSinceNs)
+            c->inFrameSinceNs = now;
+        const bool ending =
+            s->ending && std::any_of(s->ending->uses.begin(), s->ending->uses.end(),
+                                     [&](const Frame::Use& u) { return u.chain == c && u.image == image; });
+        const bool stale = inFrame && !ending && !faults.imageWaitForever && now - c->inFrameSinceNs >= guard;
+        const bool pending = !faults.noReadCheck && s->ours.done() < src.read;
+        const bool blocked = src.reserved || pending || (inFrame && !stale);
+        // The planted infinite frame hold never bypasses a GPU dependency.
+        const bool forever = faults.imageWaitForever && !finite && inFrame && !pending && !src.reserved;
+        if (!forever && (blocked || (waited && callerFirst)) && elapsed >= budget) {
+            if (callerFirst) return finish(XR_TIMEOUT_EXPIRED);
+            c->guardRead = pending ? src.read : 0;
+            c->guardReserved = src.reserved;
+            return failure("local safety limit reached");
+        }
+        if (!blocked) {
+            if (!injected && timeout != 0) {
+                injected = true;
+                const int ms = image_hold_for_tests();
+                if (ms || faults.gameWaits) {
+                    const uint64_t value = src.read;
+                    if (faults.gameWaits) ++g.stats.gameWaits;
+                    lock.unlock();
+                    if (faults.gameWaits) s->gameQueue->Wait(s->ours.fence(), value);  // planted control only
+                    if (ms) Sleep((DWORD)ms);
+                    lock.lock();
+                    waited = true;
+                    continue;
+                }
             }
-            if (clock_ns() >= until) {
-                ++c->images[image].content;  // (Frame::Use::content no longer matches: never copied from it again)
+            // Only unsent work may be invalidated. No recording or submitted read remains at this point.
+            if (stale) {
+                src.content = ++c->contents;
                 ++g.stats.handedOut;
                 static std::atomic<int> handed{0};
                 if (handed++ < 5)
                     logf(
-                        "framegen paced d3d12: xrWaitSwapchainImage with no limit (or over %lld ms) waited %lld ms for a "
-                        "stand-in a frame uses: handed out (XR_SUCCESS); that frame is no longer copied from it",
-                        (long long)(kInFrameLimitNs / 1'000'000), (long long)((clock_ns() - from) / 1'000'000));
-                break;
+                        "framegen paced d3d12: xrWaitSwapchainImage waited %.0f ms for a stand-in a frame uses: "
+                        "handed out (XR_SUCCESS); that frame is no longer copied from it",
+                        ms_of(now - c->inFrameSinceNs));
             }
-            s->changed.wait_for(lock, std::chrono::milliseconds(1));
+            src.writing = true;
+            if (c->released == image) c->released = -1;
+            return finish(XR_SUCCESS);
         }
+        waited = true;
+        const int64_t left = forever ? 1'000'000 : budget - elapsed;
+        if (!pending || left < 1'000'000) {
+            s->changed.wait_for(lock, std::chrono::nanoseconds(std::min<int64_t>(1'000'000, left)));
+            continue;
+        }
+        const uint64_t value = src.read;
+        const DWORD ms = std::min<DWORD>(warned ? kReadWaitLimitMs : kReadWaitMs, (DWORD)(left / 1'000'000));
+        lock.unlock();
+        const auto status = s->ours.wait_status(value, ms);
+        lock.lock();
+        if (status == FenceStatus::Failed) return failure("copy fence wait failed");
+        if (status == FenceStatus::Pending && !warned && ms == kReadWaitMs) {
+            warned = true;
+            static std::atomic<int> logs{0};
+            if (logs++ < 5) logf("framegen paced d3d12: a stand-in's copy out of it took over %lu ms", kReadWaitMs);
+        }
+        // Another read can have been reserved and submitted while waiting. Recheck under the same lock as grant.
     }
-    const uint64_t read = c->images[image].read;
-    const bool check = !g.faults.noReadCheck, gameWaits = g.faults.gameWaits;
-    if (gameWaits) ++g.stats.gameWaits;
-    lock.unlock();
-    if (gameWaits) {  // the planted defect: D3D11's game_waits, a GPU wait put on the game's queue
-        s->gameQueue->Wait(s->ours.fence(), read);
-    } else if (check && !s->ours.wait(read, kReadWaitMs)) {
-        static std::atomic<int> logs{0};
-        if (logs++ < 5) logf("framegen paced d3d12: a stand-in's copy out of it took over %lu ms", kReadWaitMs);
-        s->ours.wait(read, kReadWaitLimitMs - kReadWaitMs);
-    }
-    if (const int ms = image_hold_for_tests()) Sleep((DWORD)ms);  // (the tests: a stand-in that frees only so late)
-    lock.lock();
-    image_held(clock_ns() - from);  // (ours: off Automatic's CPU need, as the D3D11 engine's image wait)
-    g.stats.imageWait.add(clock_ns() - from);
-    return true;
 }
 
 bool release_image(XrSwapchain chain, XrResult& result) {
@@ -350,9 +408,10 @@ bool release_image(XrSwapchain chain, XrResult& result) {
     std::lock_guard lock(g.m);
     const ChainPtr c = s->of(chain);
     if (!c) return false;
-    result = c->acquired < 0 ? XR_ERROR_CALL_ORDER_INVALID : XR_SUCCESS;
+    result = c->acquired < 0 || !c->images[c->acquired].writing ? XR_ERROR_CALL_ORDER_INVALID : XR_SUCCESS;
     if (XR_FAILED(result)) return true;
     c->released = std::exchange(c->acquired, -1);
+    c->images[c->released].writing = false;
     c->images[c->released].content = ++c->contents;
     return true;
 }
@@ -370,7 +429,7 @@ bool stand_in_read_done(XrSwapchain chain, uint32_t index) {
     if (!s) return true;
     std::lock_guard lock(g.m);
     const ChainPtr c = s->of(chain);
-    return !c || index >= c->images.size() || s->ours.done() >= c->images[index].read;
+    return c && index < c->images.size() && !s->ours.failed() && c->images[index].retired(s->ours.done());
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

@@ -69,6 +69,22 @@ class QueueDelay {
     std::deque<Sample> samples_;
 };
 
+// Owned under the session lock. A reservation covers recording through publication, including the gap
+// between Execute and Signal. The game owns the write from a successful wait until release.
+struct ImageAccess {
+    uint64_t content = 0, read = 0;
+    bool reserved = false, writing = false;
+
+    bool readable(uint64_t expected) const {
+        return !writing && !reserved && read != UINT64_MAX && content == expected;
+    }
+    bool retired(uint64_t completed) const { return !reserved && completed != UINT64_MAX && completed >= read; }
+    void publish(uint64_t value) {
+        read = std::max(read, value);
+        reserved = false;
+    }
+};
+
 // A stand-in of a swapchain, as the game's side sees it.
 struct StandIn {
     bool inFrame = false;    // a frame not yet replaced by a newer one shown uses it
@@ -79,6 +95,7 @@ struct StandIn {
 // The stand-in the game may draw into: in no frame, not the last one handed over, our copy out of it done. -1: none yet
 // (the game holds in xrBeginFrame until one is; `ignoreRead`, a planted defect, drops the copy's check).
 inline int free_stand_in(const std::vector<StandIn>& images, uint64_t ourDone, bool ignoreRead = false) {
+    if (ourDone == UINT64_MAX) return -1;  // device removed
     for (int i = 0; i < (int)images.size(); ++i)
         if (!images[i].inFrame && !images[i].published && (ignoreRead || ourDone >= images[i].read)) return i;
     if (images.size() == 1 && !images[0].inFrame && (ignoreRead || ourDone >= images[0].read)) return 0;  // static

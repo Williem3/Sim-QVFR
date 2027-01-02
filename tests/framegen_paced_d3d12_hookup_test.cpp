@@ -39,6 +39,7 @@
 // The mod's own textures are copied (not the core's rings), so no lease is made here: the lease count is
 // tests/framegen_paced_d3d12_warp_test.cpp's and the core's (engine/multiview).
 #include "framegen_paced_d3d12_fake.h"
+#include "framegen_paced_d3d12_trace_lists.h"
 
 #include <dxgi1_4.h>
 #include <timeapi.h>
@@ -57,6 +58,7 @@
 #include "games/adapter.h"
 #include "games/game.h"
 #include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/state.h"
 #include "layer/framegen_paced_d3d12/frame_trace.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/picture.h"
@@ -118,6 +120,7 @@ int64_t steady_ns() {
 ComPtr<ID3D12Device> device;
 ComPtr<ID3D12CommandQueue> gameQueue;
 CountingQueue* counting = nullptr;
+void* originalCountingExecute = nullptr;
 Dispatch runtime;
 
 size_t logStart = 0;
@@ -138,24 +141,83 @@ int64_t sum_after(const std::string& text, const std::string& what) {
     return sum;
 }
 
-int debug_errors() {
+// This process owns one private WARP device. Retain the whole history, including informational messages.
+constexpr UINT64 kDebugCapacity = 131072;
+UINT64 originalLimit = 0, deniedAtSetup = 0;
+
+void debug_history(ID3D12InfoQueue* q, const char* phase, UINT64 scanned, UINT64 stored, bool incomplete) {
+    std::printf(
+        "  debug_history: phase=%s incomplete=%d stored=%llu scanned=%llu allowed=%llu discarded=%llu "
+        "denied=%llu maximum=%llu before_limit=%llu denied_at_setup=%llu\n",
+        phase, incomplete, stored, scanned, q->GetNumStoredMessagesAllowedByRetrievalFilter(),
+        q->GetNumMessagesDiscardedByMessageCountLimit(), q->GetNumMessagesDeniedByStorageFilter(),
+        q->GetMessageCountLimit(), originalLimit, deniedAtSetup);
+}
+
+int debug_errors(const char* phase = nullptr) {
     ComPtr<ID3D12InfoQueue> q;
-    if (FAILED(device.As(&q))) return 0;
+    const HRESULT hr = device.As(&q);
+    if (FAILED(hr)) {
+        std::printf("  debug_history: phase=%s queue_hr=0x%08lX\n", phase ? phase : "guard", (unsigned long)hr);
+        check(false, "D3D12 debug messages unavailable");
+        return 1;
+    }
+    // Messages can arrive during a scan. Keep a cursor through the life of this device instead of clearing unseen ones.
+    static UINT64 scanned = 0;
     int errors = 0;
     const UINT64 count = q->GetNumStoredMessages();
-    for (UINT64 i = 0; i < count; ++i) {
+    if (count < scanned || q->GetNumMessagesDiscardedByMessageCountLimit() ||
+        q->GetNumMessagesDeniedByStorageFilter() != deniedAtSetup ||
+        q->GetNumStoredMessagesAllowedByRetrievalFilter() < count) {
+        debug_history(q.Get(), phase ? phase : "guard", scanned, count, true);
+        check(false, "D3D12 debug message history incomplete");
+        return 1;
+    }
+    for (UINT64 i = scanned; i < count; ++i) {
         SIZE_T size = 0;
-        q->GetMessage(i, nullptr, &size);
+        if (FAILED(q->GetMessage(i, nullptr, &size)) || size < sizeof(D3D12_MESSAGE)) {
+            ++errors;
+            continue;
+        }
         std::vector<char> b(size);
         auto* m = reinterpret_cast<D3D12_MESSAGE*>(b.data());
-        if (SUCCEEDED(q->GetMessage(i, m, &size)) &&
-            (m->Severity == D3D12_MESSAGE_SEVERITY_ERROR || m->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
-            if (errors < 12) std::printf("  debug layer: %s\n", m->pDescription);
+        if (FAILED(q->GetMessage(i, m, &size))) {
+            ++errors;
+        } else if (m->Severity == D3D12_MESSAGE_SEVERITY_ERROR || m->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            std::printf("  debug layer: %s\n", m->pDescription);
             ++errors;
         }
     }
-    q->ClearStoredMessages();
+    scanned = count;
+    if (phase) debug_history(q.Get(), phase, scanned, count, false);
+    if (errors) check(false, "D3D12 debug error or unreadable message");
     return errors;
+}
+
+bool prepare_debug_history() {
+    ComPtr<ID3D12InfoQueue> q;
+    const HRESULT hr = device.As(&q);
+    if (FAILED(hr) || !q) {
+        std::printf("  debug_history: phase=setup queue_hr=0x%08lX\n", (unsigned long)hr);
+        return false;
+    }
+    originalLimit = q->GetMessageCountLimit();
+    const UINT64 denied = q->GetNumMessagesDeniedByStorageFilter();
+    const UINT storage = q->GetStorageFilterStackSize(), retrieval = q->GetRetrievalFilterStackSize();
+    const HRESULT limit = originalLimit < kDebugCapacity ? q->SetMessageCountLimit(kDebugCapacity) : S_OK;
+    const HRESULT store = q->PushEmptyStorageFilter();
+    const HRESULT retrieve = q->PushEmptyRetrievalFilter();
+    deniedAtSetup = q->GetNumMessagesDeniedByStorageFilter();
+    const bool ok = SUCCEEDED(limit) && SUCCEEDED(store) && SUCCEEDED(retrieve) &&
+                    q->GetMessageCountLimit() >= std::max(originalLimit, kDebugCapacity) && deniedAtSetup <= denied &&
+                    q->GetStorageFilterStackSize() == storage + 1 && q->GetRetrievalFilterStackSize() == retrieval + 1;
+    std::printf(
+        "  debug_history: phase=configure limit_hr=0x%08lX storage_hr=0x%08lX retrieval_hr=0x%08lX "
+        "before_denied=%llu filters=%u/%u->%u/%u\n",
+        (unsigned long)limit, (unsigned long)store, (unsigned long)retrieve, denied, storage, retrieval,
+        q->GetStorageFilterStackSize(), q->GetRetrievalFilterStackSize());
+    if (!ok) debug_history(q.Get(), "setup", 0, q->GetNumStoredMessages(), true);
+    return ok && debug_errors("setup") == 0;
 }
 
 XrResult XRAPI_CALL fake_begin_session(XrSession, const XrSessionBeginInfo*) {
@@ -209,11 +271,17 @@ Dispatch fake_dispatch() {
     return d;
 }
 
+// An in-flight game list and its resources must stay alive on a failed signal or wait.
+void require_game_queue(bool ok, const char* reason) {
+    if (ok) return;
+    std::printf("framegen_paced_d3d12_hookup gate game_queue: %s -> CHECK\n", reason);
+    std::fflush(stdout);
+    ExitProcess(1);
+}
 bool wait_queue(ID3D12CommandQueue* q) {
     ComPtr<ID3D12Fence> f;
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) return false;
-    q->Signal(f.Get(), 1);
-    return wait_value(f.Get(), 1, 5000, ": a queue drained");
+    return SUCCEEDED(q->Signal(f.Get(), 1)) && wait_value(f.Get(), 1, 5000, ": a queue drained");
 }
 
 // A texture of `w` x kH filled with one 32-bit texel value, resting in shader reads.
@@ -243,14 +311,16 @@ ComPtr<ID3D12Resource> filled(UINT w, DXGI_FORMAT format, uint32_t texel) {
                                                nullptr, IID_PPV_ARGS(&buffer))))
         return nullptr;
     uint8_t* p = nullptr;
-    buffer->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    require_game_queue(SUCCEEDED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&p))), "texture upload map");
     for (UINT y = 0; y < kH; ++y)
         for (UINT x = 0; x < w; ++x) std::memcpy(p + (size_t)y * pitch + 4 * x, &texel, 4);
     buffer->Unmap(0, nullptr);
     ComPtr<ID3D12CommandAllocator> a;
     ComPtr<ID3D12GraphicsCommandList> l;
-    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
-    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l));
+    require_game_queue(
+        SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a))) &&
+            SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l))),
+        "texture upload setup");
     D3D12_TEXTURE_COPY_LOCATION dst{t.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         src{buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
     src.PlacedFootprint.Footprint = {format, w, kH, 1, pitch};
@@ -260,10 +330,10 @@ ComPtr<ID3D12Resource> filled(UINT w, DXGI_FORMAT format, uint32_t texel) {
     b.Transition = {t.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
                     fg::warp12::kShaderRead};
     l->ResourceBarrier(1, &b);
-    l->Close();
+    require_game_queue(SUCCEEDED(l->Close()), "texture upload list close");
     ID3D12CommandList* lists[] = {l.Get()};
     gameQueue->ExecuteCommandLists(1, lists);
-    if (!wait_queue(gameQueue.Get())) return nullptr;
+    require_game_queue(wait_queue(gameQueue.Get()), "texture upload not drained");
     return t;
 }
 
@@ -319,6 +389,8 @@ class Mod final : public games::GameAdapter {
 };
 Mod* mod = nullptr;
 
+struct SplitOverlap;
+
 // What one run is made of, and what it saw.
 struct Run {
     int frames = 60;
@@ -348,6 +420,7 @@ struct Run {
     bool harnessResets = false;  // plant a premature reset attempt after a timed-out wait
     bool noReadBack = false;     // the fake runtime reads nothing back (the presenter never held by it)
     bool splitWait = false;      // xrWaitFrame on a thread of its own (as AC EVO's game thread), the rest on this one
+    SplitOverlap* overlap = nullptr;  // the two render-bound automatic_split runs only
     int switchWaitAt = 0;        // ... from this wait on another waiting thread (the game's waiting thread changes)
     bool waitAfterEnd = false;   // ... the next wait only once the rendering thread ended its frame (AC EVO's pattern)
     int waitCpuMs = 0;           // ... the waiting thread's own CPU work after each wait
@@ -365,6 +438,8 @@ struct Run {
     bool passThrough =
         false;  // the session the game's own (the engine refuses it): its frames go to the runtime  // frame generation switched off live at this frame (framegen=0, the engine still in place)
     fg::Faults faults;
+    XrResult* cancelledEnd = nullptr;  // only the planted end across a real restart
+    int cancelAt = 0;
 };
 struct Seen {
     std::vector<FakeXr12::Shown> shown;
@@ -376,6 +451,7 @@ struct Seen {
     int64_t frameMaxAfterCrashNs = 0;
     bool broken = false, lockHeld = false;
     uint64_t stalls = 0;
+    int holdGrants = 0, pendingChains = 0;
     int64_t endMs = 0;
     std::string log;
     int64_t vectorsOffNs = 0, vectorsOnNs = 0, holdNs = 0;
@@ -385,6 +461,11 @@ struct Seen {
     bool osdRead = false;
     fg::Block blockAtEnd = fg::Block::Off;
     int64_t holdQueueNs = 0;
+    bool heldRead = false, holdReleased = false, deadlineHeld = false, refused = false;
+    bool resizeDuringHold = false, resizeFinishedHeld = false, resizeDestroyed = false, resizeCreated = false;
+    int64_t resizeStartedNs = 0;
+    int blockedWrites = 0;
+    int infiniteWaits = 0, guardRefusals = 0, guardRecoveries = 0;
     int readTimeouts = 0;           // the fake runtime's read-backs given up (their wait ran out)
     uint64_t destroyedCopying = 0;  // runtime swapchains destroyed while our copy into them was pending
     uint64_t putOff = 0;            // ... their destroy put off for it
@@ -434,18 +515,74 @@ std::chrono::steady_clock::time_point controlStart;
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - controlStart).count());
     std::printf("framegen_paced_d3d12_hookup: %d scenes ran (part %s)\n", scenesRan, part[0] ? part : "all");
     check(scenesRan > 0, "framegen_paced_d3d12_hookup: at least one scene ran");
+    debug_errors("control_end");  // This control exits here, before the ordinary post-scene cleanup check.
     const int result = test_result();
     std::fflush(stdout);
     ExitProcess(result);
 }
 
+// A fast start can put all the pacing delay in BeginFrame, before the waiter is released. For one
+// frame at native 2x let the presenter take the frame first. Then measure the actual overlap.
+struct SplitOverlap {
+    static constexpr int frames = 200;
+    struct Span {
+        int64_t start = 0, end = 0;
+    };
+    Span waits[frames + 1];             // waiter only, including the possible last extra call
+    Span begins[frames], work[frames];  // renderer only
+    int waitErrors = 0, handoff = -1, lead = -1, accepted = 0;
+    bool adopted = false;
+
+    bool adopt(const fg::SessionPtr& s, uint64_t generation, XrTime predicted) {
+        std::unique_lock lock(fg::g.m);
+        const auto stopped = [&] {
+            return fg::g.s != s || !s->running || s->stopping() || s->generation != generation ||
+                   s->error != XR_SUCCESS || s->refused != XR_SUCCESS;
+        };
+        const auto taken = [&] { return s->current && s->current->at.time == predicted; };
+        // A cold WARP draw can occupy the presenter for several seconds. Keep the scene watchdog intact.
+        if (!s->changed.wait_for(lock, std::chrono::seconds(15), [&] { return stopped() || taken(); }) || stopped() ||
+            !taken())
+            return false;
+        lead = s->pace.lead();
+        adopted = true;
+        return true;
+    }
+
+    void report(const Seen& seen, bool summed) const {  // after the waiter has joined
+        int pairs = 0, inBegin = 0, inWork = 0, significant = 0;
+        int64_t longest = 0;
+        for (int i = handoff + 1; adopted && i <= handoff + 108 && i + 1 < accepted; ++i) {
+            const Span wait = waits[i + 1];
+            const auto common = [&](Span span) {
+                return std::min(wait.end, span.end) - std::max(wait.start, span.start);
+            };
+            ++pairs;
+            inBegin += common(begins[i]) > 0;
+            const int64_t ns = common(work[i]);
+            inWork += ns > 0;
+            significant += ns >= 10'000'000;
+            longest = std::max(longest, ns);
+        }
+        std::printf(
+            "  split_overlap summed=%d handoff=%d adopted=%d lead_slots=%d accepted=%d errors=%d "
+            "wait_errors=%d pairs=%d begin=%d work=%d work_ge_10ms=%d max_work_us=%lld\n",
+            summed, handoff, adopted, lead, accepted, seen.errors, waitErrors, pairs, inBegin, inWork, significant,
+            (long long)(longest / 1000));
+        if (!adopted || !significant || accepted != frames || seen.frames != frames || seen.errors || waitErrors ||
+            seen.debug || seen.chainErrors)
+            check(false, "automatic_split_heavy: incomplete run or no substantial wait/render overlap");
+    }
+};
+
 // A game that waits for its frames on a thread of its own (AC EVO's game thread) and begins, draws and ends them on
 // another: the wait for frame N+1 once frame N is begun. `switchAt`: from that wait on another waiting thread.
 // After each of SplitWait's waits (a test's): a submission on a queue other than the game's, say.
-std::function<void()> afterWait;
+std::function<void(UINT)> afterWait;
 
 class SplitWait {
   public:
+    SplitOverlap* overlap = nullptr;  // set before starting the waiter
     // `afterEnd`: the next wait once frame N ended (AC EVO's game thread waits in its own code for its rendering
     // thread), else once it began. `cpuMs`: the waiting thread hands its frame on, then works so long on the CPU (a
     // game thread a frame ahead of its renderer), and waits again once the rendering thread took that frame, so its
@@ -512,15 +649,17 @@ class SplitWait {
                 ++asked_;
             }
             XrFrameState st{XR_TYPE_FRAME_STATE};
+            if (overlap) overlap->waits[asked_ - 1].start = steady_ns();
             const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
-            if (afterWait) afterWait();
+            if (overlap) {
+                overlap->waits[asked_ - 1].end = steady_ns();
+                if (r != XR_SUCCESS) ++overlap->waitErrors;
+            }
+            if (afterWait) afterWait(static_cast<UINT>(asked_ - 1));
             if (gpuDone_) {  // the frame before's GPU work first (frame `asked_ - 1`: its done value), on the CPU
                 const uint64_t before = (uint64_t)std::max(0, asked_ - lag_);
-                if (gpuDone_->GetCompletedValue() < before) {
-                    const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                    if (SUCCEEDED(gpuDone_->SetEventOnCompletion(before, e))) WaitForSingleObject(e, 2000);
-                    CloseHandle(e);
-                }
+                require_game_queue(wait_value(gpuDone_, before, 2000, ": the previous GPU frame"),
+                                   "previous frame not retired");
             }
             if (simMs_) {  // then its own work on the CPU, before the frame may begin
                 const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(simMs_);
@@ -559,35 +698,46 @@ class SplitWait {
 class GpuFrames {
   public:
     explicit GpuFrames(int ms) : ms_(ms) {
-        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reached_));
-        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&released_));
-        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done));
+        require_game_queue(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reached_))) &&
+                               SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&released_))) &&
+                               SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done))),
+                           "GPU frame fences");
         thread_ = std::thread([this] { run(); });
     }
     ~GpuFrames() {
         quit_ = true;
-        released_->Signal(UINT64_MAX);  // (a queue still waiting goes on)
+        // Join before the final release. A worker leaving its hold must not rewind the fence afterwards.
         thread_.join();
+        const uint64_t last = sent_.load();
+        require_game_queue(released_->GetCompletedValue() <= last && SUCCEEDED(released_->Signal(last)) &&
+                               wait_value(done.Get(), last, 5000, ": the last GPU frame") &&
+                               done->GetCompletedValue() == last,
+                           "GPU frames not drained");
     }
     void submit(ID3D12CommandQueue* q) {
         const uint64_t n = ++sent_;
-        q->Signal(reached_.Get(), n);
-        q->Wait(released_.Get(), n);
-        q->Signal(done.Get(), n);
+        require_game_queue(SUCCEEDED(q->Signal(reached_.Get(), n)) && SUCCEEDED(q->Wait(released_.Get(), n)) &&
+                               SUCCEEDED(q->Signal(done.Get(), n)),
+                           "GPU frame submission");
     }
     ComPtr<ID3D12Fence> done;
 
   private:
     void run() {
         const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        require_game_queue(e != nullptr, "GPU frame event");
         for (uint64_t n = 1; !quit_; ++n) {
-            while (!quit_ && reached_->GetCompletedValue() < n) {
-                reached_->SetEventOnCompletion(n, e);
-                WaitForSingleObject(e, 50);
+            if (reached_->GetCompletedValue() < n) {
+                require_game_queue(SUCCEEDED(reached_->SetEventOnCompletion(n, e)), "GPU frame event arm");
+                while (!quit_ && reached_->GetCompletedValue() < n) {
+                    const DWORD result = WaitForSingleObject(e, 50);
+                    require_game_queue(result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT, "GPU frame event wait");
+                }
             }
             if (quit_) break;
+            require_game_queue(reached_->GetCompletedValue() != UINT64_MAX, "GPU frame device removed");
             hold_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(ms_));
-            released_->Signal(n);
+            require_game_queue(SUCCEEDED(released_->Signal(n)), "GPU frame release");
         }
         CloseHandle(e);
     }
@@ -597,6 +747,121 @@ class GpuFrames {
     std::atomic<bool> quit_{false};
     std::thread thread_;
 };
+
+// The last granted generation on every chain must actually have been copied behind the planted Wait.
+// Observe publication under the engine lock. The presenter's submission counter is not shared.
+uint64_t last_published_read(const fg::SessionPtr& s) {
+    std::lock_guard lock(fg::g.m);
+    uint64_t last = 0;
+    for (const auto& c : s->chains)
+        for (const auto& image : c->images) last = std::max(last, image.read);
+    return last;
+}
+
+int observe_held_reads(const fg::SessionPtr& s, uint64_t before, int expected,
+                       std::chrono::steady_clock::time_point until) {
+    std::unique_lock lock(fg::g.m);
+    int pending = 0;
+    uint64_t lowest = 0;
+    const auto observed = [&] {
+        pending = 0;
+        lowest = UINT64_MAX;
+        if (fg::g.s != s || s->stopping() || s->ours.failed() || fakeXr->stall->GetCompletedValue() != 0) return true;
+        const uint64_t done = s->ours.done();
+        for (const auto& c : s->chains) {
+            if (c->published < 0 || c->published != c->released || !c->filled || c->shown != c->contents) continue;
+            const auto& image = c->images[c->published];
+            if (image.content != c->shown || !image.content || image.writing || image.reserved ||
+                image.read <= before || image.read <= done || image.read == UINT64_MAX)
+                continue;
+            lowest = std::min(lowest, image.read);
+            ++pending;
+        }
+        return pending == expected && (int)s->chains.size() == expected;
+    };
+    const bool complete = s->changed.wait_until(lock, until, observed) && pending == expected;
+    const uint64_t done = s->ours.done();
+    lock.unlock();
+    std::printf("  held copies: pending=%d/%d before=%llu first_read=%llu done=%llu submitted=%d\n", pending, expected,
+                before, pending ? lowest : 0, done, complete);
+    check(complete, "last frame did not submit all pending copies behind the planted hold");
+    return complete ? pending : 0;
+}
+
+// Owned by the test entry point. Each within() worker finishes before the next gets this reference.
+struct SessionPipeline {
+    ComPtr<ID3D12PipelineState> retained;
+    const char* scene = nullptr;
+    const char* source = nullptr;
+    const char* attemptedScene = "none";
+    const char* reason = "no_eligible_session";
+    int attempts = 0;
+    int64_t setupUs = 0;
+    uint64_t lastWarpFence = 0, completed = 0, sessionGenerated = 0;
+    HRESULT identity = E_PENDING;
+
+    void capture(XrSession session) {
+        if (source) return;
+        const auto from = steady_ns();
+        ++attempts;
+        attemptedScene = scene;
+        ComPtr<ID3D12PipelineState> candidate;
+        {
+            reason = "session_lock_busy";
+            std::unique_lock lock(fg::g.m, std::try_to_lock);
+            if (!lock) return;
+            reason = "session_ineligible";
+            const auto& s = fg::g.s;
+            // EndSession joined or abandoned the presenter. Never inspect the latter's private state.
+            if (!s || s->h != session || !s->generation || s->abandoned || s->thread.joinable() || s->running ||
+                !s->quit || s->lost || s->stuck || s->endKeep || s->error != XR_SUCCESS || s->refused != XR_SUCCESS ||
+                s->inOpen || s->ending || s->untracked ||
+                s->pictureBroken || s->warpBuilt.load() != 2 || s->sizesMaking.load())
+                return;
+            // No presenter can start another maker. The existing swapchain destroys already drained the list.
+            reason = "no_healthy_warp";
+            if (!s->warpHeld || !s->lastWarpValue || s->ours.failed() || s->picture.broken ||
+                s->picture.recordFaulted || s->picture.copyUntracked || !s->picture.counts.generated ||
+                s->picture.warp.last_failure() != fg::warp12::Failure::None)
+                return;
+            reason = "warp_fence_pending";
+            const auto done = s->ours.done();
+            if (done < s->lastWarpValue) return;
+            reason = "no_matching_pipeline";
+            candidate = s->picture.warp.existing_unorm_pso_for_tests();
+            if (!candidate) return;
+            source = scene;
+            // Session evidence only. The fence covers preparation too and counters span recreations.
+            lastWarpFence = s->lastWarpValue;
+            completed = done;
+            sessionGenerated = s->picture.counts.generated;
+        }
+        ComPtr<ID3D12Device> owner;
+        identity = candidate->GetDevice(IID_PPV_ARGS(&owner));
+        if (SUCCEEDED(identity) && owner.Get() == device.Get()) retained = std::move(candidate);
+        setupUs = (steady_ns() - from) / 1000;
+    }
+
+    void finish() {
+        if (!scene) return;  // no selected non-control scene
+        const bool same = retained.Get() != nullptr;
+        retained.Reset();
+        const auto status = device->GetDeviceRemovedReason();
+        const int errors = debug_errors();
+        if (!source && SUCCEEDED(status) && !errors) {
+            std::printf("framegen_paced_d3d12_hookup observe warp_pipeline: retained=0 attempts=%d "
+                        "last_scene=%s reason=%s\n", attempts, attemptedScene, reason);
+            return;
+        }
+        gate("warp_pipeline", same && SUCCEEDED(identity) && SUCCEEDED(status) && !errors,
+             "setup_us=" + n(setupUs) + " same_device=" + n(same) + " debug=" + n(errors) +
+                 " retained=" + n(same) + " source=" + (source ? source : "none") + " attempts=" + n(attempts) +
+                 " session_generated=" + n(sessionGenerated) + " last_warp_fence=" + n(lastWarpFence) +
+                 " completed=" + n(completed) +
+                 " get_device_hr=" + n(identity) + " device_hr=" + n(status));
+    }
+};
+thread_local SessionPipeline* scenePipeline = nullptr;  // borrowed by the game thread only
 
 class Game {
   public:
@@ -618,14 +883,19 @@ class Game {
         const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         if (XR_FAILED(runtime.BeginSession(session_, &bi))) return false;
         for (int i = 0; i < 3; ++i) {
-            device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocs_[i]));
+            require_game_queue(
+                SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocs_[i]))),
+                "game allocator");
             allocs_[i]->SetName((L"the test game's allocator " + std::to_wstring(i)).c_str());
         }
-        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs_[0].Get(), nullptr, IID_PPV_ARGS(&list_));
+        require_game_queue(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs_[0].Get(),
+                                                               nullptr, IID_PPV_ARGS(&list_))),
+                           "game list");
         list_->SetName(L"the test game's list");
-        list_->Close();
-        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
-        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow_));
+        require_game_queue(SUCCEEDED(list_->Close()) &&
+                               SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))) &&
+                               SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow_))),
+                           "game list and fences");
         for (int i = 0; i < run_.extraChains; ++i) {
             XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
             sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
@@ -643,27 +913,104 @@ class Game {
     bool frame(int k, Seen& seen, int workMs = 0) {
         XrFrameState st{XR_TYPE_FRAME_STATE};
         if (split ? !split->take(st) : XR_FAILED(runtime.WaitFrame(session_, nullptr, &st))) return false;
-        if (XR_FAILED(runtime.BeginFrame(session_, nullptr))) return false;
-        if (split) split->begun();
+        auto* overlap = run_.overlap;
+        const bool defer = overlap && overlap->handoff < 0 && fg::frames_per_game_frame() == 2;
+        fg::SessionPtr target;
+        uint64_t generation = 0;
+        if (defer) {
+            overlap->handoff = k;
+            std::lock_guard lock(fg::g.m);
+            target = fg::g.s;
+            if (!target || target->h != session_ || !target->running || target->stopping()) return false;
+            generation = target->generation;
+        }
+        if (overlap) overlap->begins[k].start = steady_ns();
+        const XrResult begin = runtime.BeginFrame(session_, nullptr);
+        if (overlap) overlap->begins[k].end = steady_ns();
+        if (XR_FAILED(begin) || (overlap && begin != XR_SUCCESS)) return false;
+        if (split && !defer) split->begun();
+        if (overlap) overlap->work[k].start = steady_ns();
         if (workMs) hold_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(workMs));  // its CPU
+        if (overlap) overlap->work[k].end = steady_ns();
         if (XR_FAILED(runtime.AcquireSwapchainImage(chain_, nullptr, &index_))) return false;
-        const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
-        if (runtime.WaitSwapchainImage(chain_, &wi) != XR_SUCCESS) return false;
-        if (!draw(kX0 + kStep * (k % kWrap))) return false;
-        runtime.ReleaseSwapchainImage(chain_, nullptr);
+        // Keep the original infinite request. Only our verified local pending-read refusal may switch
+        // the fixture to finite polls on that same acquisition. No other runtime error is retryable.
+        const auto wait = [&](XrSwapchain chain, uint32_t image) {
+            XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+            const int64_t start = steady_ns();
+            ++seen.infiniteWaits;
+            const auto initial = runtime.WaitSwapchainImage(chain, &wi);
+            if (initial == XR_SUCCESS) return true;
+            if (initial != XR_ERROR_RUNTIME_FAILURE) return false;
+            const auto s = fg::own(session_);
+            fg::ChainPtr c;
+            {
+                std::lock_guard lock(fg::g.m);
+                if (!s || fg::g.s != s || s->lost || s->ours.failed()) return false;
+                c = s->of(chain);
+                if (!c || c->acquired != (int)image || c->images[image].writing || !(c->guardRead || c->guardReserved))
+                    return false;
+                ++seen.guardRefusals;
+                std::printf("  infinite guard frame=%d index=%u read=%llu reserved=%d elapsed_ms=%lld\n", k, image,
+                            (unsigned long long)c->guardRead, c->guardReserved,
+                            (long long)((steady_ns() - start) / 1'000'000));
+            }
+            for (int attempt = 1; attempt <= 5; ++attempt) {
+                const int64_t left = 9'000'000'000 - (steady_ns() - start);
+                if (left <= 0) break;
+                wi.timeout = std::min<int64_t>(left, 1'500'000'000);
+                const XrResult result = runtime.WaitSwapchainImage(chain, &wi);
+                std::printf("  image wait frame=%d index=%u attempt=%d result=%d\n", k, image, attempt, (int)result);
+                {
+                    std::lock_guard lock(fg::g.m);
+                    if (fg::g.s != s || s->of(chain) != c || c->acquired != (int)image ||
+                        c->images[image].writing != (result == XR_SUCCESS))
+                        return false;
+                }
+                if (result == XR_SUCCESS) {
+                    ++seen.guardRecoveries;
+                    return true;
+                }
+                if (result != XR_TIMEOUT_EXPIRED) break;
+            }
+            return false;
+        };
+        if (!wait(chain_, index_)) return false;
+        if (!fg::stand_in_read_done(chain_, index_)) {
+            ++seen.blockedWrites;
+            const bool planted = seen.holdQueueNs && fakeXr->controlArmed && SUCCEEDED(fakeXr->controlWait) &&
+                                 fakeXr->controlMs == 6000 && fakeXr->controlTarget == 1 &&
+                                 fakeXr->stall->GetCompletedValue() == 0;
+            std::printf("  stand-in write blocked: frame=%d chain=%p index=%u planted_hold=%d in_frame=%d\n", k,
+                        static_cast<void*>(chain_), index_, planted, fg::stand_in_in_frame(chain_, index_));
+            // A hand-out while our queue still reads is never evidence of safe reuse. Only a deliberately held
+            // queue can recover here. Keep the guard local to the fake game, with one bounded CPU wait.
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            if (!planted || !wait_value(fakeXr->stall.Get(), 1, 5000, ": the planted hold before a game write")) {
+                check(false, "unexpected or unreleased pending stand-in read");
+                return false;
+            }
+            while (!fg::stand_in_read_done(chain_, index_)) {
+                if (std::chrono::steady_clock::now() >= until) {
+                    check(false, "stand-in still pending after the planted hold");
+                    return false;
+                }
+                Sleep(1);
+            }
+        }
+        draw(kX0 + kStep * (k % kWrap));
+        if (XR_FAILED(runtime.ReleaseSwapchainImage(chain_, nullptr))) return false;
         for (XrSwapchain h : extras_) {  // (not drawn: their content only needs to change)
             uint32_t i = 0;
-            if (XR_FAILED(runtime.AcquireSwapchainImage(h, nullptr, &i)) ||
-                runtime.WaitSwapchainImage(h, &wi) != XR_SUCCESS)
-                return false;
-            runtime.ReleaseSwapchainImage(h, nullptr);
+            if (XR_FAILED(runtime.AcquireSwapchainImage(h, nullptr, &i)) || !wait(h, i)) return false;
+            if (XR_FAILED(runtime.ReleaseSwapchainImage(h, nullptr))) return false;
         }
         if (run_.slowEnd && k == run_.frames - 1) {  // the game's own long pass ahead of the copies at xrEndFrame
-            gameQueue->Wait(slow_.Get(), 1);
+            require_game_queue(SUCCEEDED(gameQueue->Wait(slow_.Get(), 1)), "game slow frame hold");
             ComPtr<ID3D12Fence> f = slow_;
             std::thread([f] {
                 Sleep(300);
-                f->Signal(1);
+                require_game_queue(SUCCEEDED(f->Signal(1)), "game slow frame release");
             }).detach();
         }
         {  // as views4_submit records the composed output it submits (frame.cpp raised endFrames first)
@@ -711,25 +1058,76 @@ class Game {
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         ei.layerCount = (uint32_t)layers.size();
         ei.layers = layers.data();
+        // Hold after every image grant and release. Arming earlier blocks this frame's own acquisitions.
+        const bool deadline = run_.stuckAt && k == run_.stuckAt;
+        const bool remake = run_.resizeAt && run_.holdQueueAt && k == run_.holdQueueAt;
+        fg::SessionPtr held;
+        uint64_t before = 0;
+        std::chrono::steady_clock::time_point until;
+        if (deadline || remake) {
+            held = fg::own(session_);
+            if (!held) return false;
+            seen.holdGrants = seen.infiniteWaits;
+            before = last_published_read(held);
+            std::lock_guard lock(fakeXr->m);
+            until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            fakeXr->stallMs = deadline ? 60000 : run_.holdQueueMs;
+            fakeXr->stall_ours(deadline && run_.faults.oldEndWaits, true);
+            seen.stalls = fakeXr->stallValue;
+            if (deadline)
+                seen.stuckNs = steady_ns();
+            else
+                seen.holdQueueNs = steady_ns();
+            std::printf("  our queue at the hold (frame %d): wait_hr=0x%08lX stall=%llu/%llu grants=%d\n", k,
+                        (unsigned long)fakeXr->controlWait, fakeXr->stall->GetCompletedValue(), fakeXr->controlTarget,
+                        seen.holdGrants);
+        }
         const XrResult r = runtime.EndFrame(session_, &ei);
         if (split) split->ended();
-        if (XR_FAILED(r)) ++seen.errors;
+        if (k == run_.cancelAt && run_.cancelledEnd) {
+            *run_.cancelledEnd = r;
+            if (r == XR_ERROR_SESSION_NOT_RUNNING) return true;  // never count a cancelled frame as accepted
+        }
+        if (XR_FAILED(r)) {
+            ++seen.errors;
+            if (!run_.faults.noEndReset || !seen.restartNs) check(false, "unexpected xrEndFrame failure");
+        }
+        if (overlap) {
+            if (r != XR_SUCCESS) return false;
+            ++overlap->accepted;
+            if (defer) {
+                if (!overlap->adopt(target, generation, st.predictedDisplayTime)) return false;
+                split->begun();  // g.m released, and only now may the waiter ask for N+1
+            }
+        }
         ++seen.frames;
+        if (held && r == XR_SUCCESS) seen.pendingChains = observe_held_reads(held, before, 1 + run_.extraChains, until);
         return true;
     }
 
     // The eyes' swapchain made again at `w` an eye; the record follows it unless told not to.
-    bool remake(UINT w, bool keepRecord) {
-        wait_value(fence_.Get(), value_, 5000, ": the test game's queue before a remake");
-        runtime.DestroySwapchain(chain_);
+    bool remake(UINT w, bool keepRecord, Seen& seen) {
+        require_game_queue(wait_value(fence_.Get(), value_, 5000, ": the test game's queue before a remake"),
+                           "remake before retirement");
+        if (seen.holdQueueNs) {
+            seen.resizeStartedNs = steady_ns();
+            seen.resizeDuringHold = fakeXr->controlArmed && fakeXr->stall->GetCompletedValue() == 0;
+        }
+        if (runtime.DestroySwapchain(chain_) != XR_SUCCESS) return false;
+        seen.resizeDestroyed = true;
+        chain_ = XR_NULL_HANDLE;
         const XrSwapchain old = recordChain_;
         if (!make_chain(w)) return false;
+        seen.resizeCreated = true;
+        seen.resizeNs = steady_ns();
+        if (seen.holdQueueNs) seen.resizeFinishedHeld = fakeXr->controlArmed && fakeXr->stall->GetCompletedValue() == 0;
         if (keepRecord) recordChain_ = old;
         return true;
     }
     // Live eyes: the eyes `w` texels wide inside the same swapchain from now on, the mod's vectors of that size.
     bool live_eyes(UINT w) {
-        wait_value(fence_.Get(), value_, 5000, ": the test game's queue before live eyes");
+        require_game_queue(wait_value(fence_.Get(), value_, 5000, ": the test game's queue before live eyes"),
+                           "live eyes before retirement");
         eyeW_ = w;
         return mod->make(w);
     }
@@ -756,22 +1154,40 @@ class Game {
         // exceed the 10 s negative gate. A fast return still fails that gate: join *after* recording it.
         std::thread release;
         HRESULT released = S_OK;
+        bool stillHeld = false;
         if (run_.stuckAt && run_.faults.oldEndWaits) {
-            release = std::thread([from, f = fakeXr->stall, v = fakeXr->stallValue, &released] {
+            release = std::thread([from, f = fakeXr->stall, v = fakeXr->stallValue, &released, &stillHeld] {
                 std::this_thread::sleep_until(from + std::chrono::milliseconds(12500));
+                stillHeld = v == 1 && f->GetCompletedValue() == 0;
                 released = f->Signal(v);
             });
         }
-        runtime.EndSession(session_);
-        wait_value(fence_.Get(), value_, 5000, ": the test game's queue at its session's end");
-        runtime.DestroySwapchain(chain_);
-        if (extra_) runtime.DestroySwapchain(extra_);
-        for (XrSwapchain h : extras_) runtime.DestroySwapchain(h);
-        runtime.DestroySession(session_);
+        const auto finish = [&](XrResult result) {
+            if (result != XR_SUCCESS) {
+                ++seen.errors;
+                check(false, "test session teardown failed");
+            }
+        };
+        finish(runtime.EndSession(session_));
+        require_game_queue(wait_value(fence_.Get(), value_, 5000, ": the test game's queue at its session's end"),
+                           "session ended before retirement");
+        if (chain_) finish(runtime.DestroySwapchain(chain_));
+        if (extra_) finish(runtime.DestroySwapchain(extra_));
+        for (XrSwapchain h : extras_) finish(runtime.DestroySwapchain(h));
+        // Only the scene's first run may supply a pipeline, never a later planted control.
+        auto* pipeline = scenePipeline;
+        scenePipeline = nullptr;
+        if (pipeline && !seen.errors && run_.warps && !run_.passThrough && !run_.stuckAt &&
+            !run_.holdQueueAt && !run_.slowEnd && !run_.crashAt && !run_.faults.makerHangMs &&
+            !run_.faults.makerFailsOnce && !run_.cancelledEnd)
+            pipeline->capture(session_);
+        finish(runtime.DestroySession(session_));
         seen.endMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
         if (release.joinable()) {
             release.join();
-            check(SUCCEEDED(released), "end_deadline control: queue released at 12.5 s");
+            seen.deadlineHeld &= stillHeld;
+            check(stillHeld && SUCCEEDED(released) && fakeXr->stall->GetCompletedValue() == 1,
+                  "end_deadline control: queue released at 12.5 s");
         }
     }
 
@@ -783,18 +1199,22 @@ class Game {
         sc.sampleCount = sc.faceCount = sc.mipCount = sc.arraySize = 1;
         sc.width = 2 * w;
         sc.height = kH;
-        if (XR_FAILED(runtime.CreateSwapchain(session_, &sc, &chain_))) return false;
+        if (runtime.CreateSwapchain(session_, &sc, &chain_) != XR_SUCCESS || !chain_) return false;
         recordChain_ = chain_;
         eyeW_ = w;
         uint32_t count = 0;
-        runtime.EnumerateSwapchainImages(chain_, 0, &count, nullptr);
+        if (runtime.EnumerateSwapchainImages(chain_, 0, &count, nullptr) != XR_SUCCESS || !count) return false;
         std::vector<XrSwapchainImageD3D12KHR> im(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
-        runtime.EnumerateSwapchainImages(chain_, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data()));
+        if (runtime.EnumerateSwapchainImages(chain_, count, &count,
+                                             reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data())) != XR_SUCCESS ||
+            count != im.size())
+            return false;
         D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-        device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs_));
+        require_game_queue(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs_))), "game render targets");
         targets_.clear();
         const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         for (uint32_t i = 0; i < count; ++i) {
+            if (!im[i].texture) return false;
             D3D12_CPU_DESCRIPTOR_HANDLE t = rtvs_->GetCPUDescriptorHandleForHeapStart();
             t.ptr += (SIZE_T)i * step;
             device->CreateRenderTargetView(im[i].texture, nullptr, t);
@@ -803,22 +1223,21 @@ class Game {
         return mod->make(w);
     }
     // The ground, then the bar at `x` in each eye, on the game's own queue.
-    // False: the allocator's last list still runs past the wait's limit (said): never reset under it.
-    bool draw(int x) {
+    void draw(int x) {
         const int slot = (int)(value_ % 3);
-        if (!wait_value(fence_.Get(), allocValue_[slot], 5000, ": the test game's allocator")) return false;
-        allocs_[slot]->Reset();
-        list_->Reset(allocs_[slot].Get(), nullptr);
+        require_game_queue(wait_value(fence_.Get(), allocValue_[slot], 5000, ": the test game's allocator"),
+                           "draw allocator still in use or wait failed");
+        require_game_queue(SUCCEEDED(allocs_[slot]->Reset()) && SUCCEEDED(list_->Reset(allocs_[slot].Get(), nullptr)),
+                           "allocator or list reset");
         const float ground[4] = {40 / 255.0f, 0.2f, 0.2f, 1}, bar[4] = {1, 1, 1, 1};
         list_->ClearRenderTargetView(targets_[index_], ground, 0, nullptr);
         const D3D12_RECT rects[2] = {{x, 0, x + kBarW, (LONG)kH}, {(LONG)eyeW_ + x, 0, (LONG)eyeW_ + x + kBarW, (LONG)kH}};
         list_->ClearRenderTargetView(targets_[index_], bar, 2, rects);
-        list_->Close();
+        require_game_queue(SUCCEEDED(list_->Close()), "draw list close");
         ID3D12CommandList* lists[] = {list_.Get()};
         gameQueue->ExecuteCommandLists(1, lists);
-        gameQueue->Signal(fence_.Get(), ++value_);
+        require_game_queue(SUCCEEDED(gameQueue->Signal(fence_.Get(), ++value_)), "draw signal");
         allocValue_[slot] = value_;
-        return true;
     }
 
     Run run_;
@@ -836,11 +1255,28 @@ class Game {
     uint64_t value_ = 0;
 };
 
+int edge_of(const std::vector<uint8_t>& row);
+// Each projection here contains exactly one bright bar per eye, with both eyes at the same step.
+int history_edge(const FakeXr12::Shown& sh) {
+    if (!sh.render || !sh.layers || sh.red < 0 || sh.redRight < 0 || sh.row.size() != 2 * kEyeW) return -1;
+    const int edge = edge_of(sh.row);
+    if (edge < 0 || edge + kBarW > (int)kEyeW) return -1;
+    for (int x = 0; x < (int)kEyeW; ++x) {
+        const bool bar = x >= edge && x < edge + kBarW;
+        if ((sh.row[x] > 150) != bar || (sh.row[kEyeW + x] > 150) != bar) return -1;
+    }
+    return edge;
+}
+
 Seen play(const Run& r) {
     fakeXr = new FakeXr12(kPeriod, Blocks::InWait);  // left behind with a session the control leaves stuck
     if (r.periodNs) fakeXr->frames.set_period(r.periodNs);
     if (r.refuseOurQueue) fakeXr->onlyQueue = gameQueue.Get();
     fakeXr->readRowW = r.stuckAt || r.noReadBack ? 0 : kEyeW;  // (a read-back waits for our queue: stuck then)
+    if (r.cancelledEnd) {
+        fakeXr->readRowW = 2 * kEyeW;
+        fakeXr->awaitProjection = true;
+    }
     fakeXr->readBack = !r.stuckAt && !r.noReadBack;
     fakeXr->readRowY = kH / 2;
     if (r.harnessResets) fakeXr->timeoutControl = reset_control;
@@ -860,13 +1296,21 @@ Seen play(const Run& r) {
     fg::set_settings(on);
     fg::set_game_gpu_for_tests(r.gpuMs);
     mod->vectors = r.vectors;
-    debug_errors();
+    // The held control exits on the presenter's thread. Never arm it after a previous failed check.
+    if (debug_errors() || (r.harnessResets && failures)) {
+        std::printf("framegen_paced_d3d12_hookup gate setup: previous failure or late debug message -> CHECK\n");
+        std::fflush(stdout);
+        ExitProcess(1);
+    }
     Seen seen;
     const size_t from = read_text(simqvfr::log_file()).size();
     Game player(r);
     if (!player.start()) {
         ++seen.errors;
-        const std::string log = log_since(from);  // the engine's reasons
+        seen.refused = r.refuseOurQueue && !r.passThrough && fakeXr->refused > 0;
+        if (!seen.refused) check(false, "unexpected test session setup failure");
+        seen.log = log_since(from);
+        const auto& log = seen.log;  // the engine's reasons
         for (size_t at = 0, end; (end = log.find('\n', at)) != std::string::npos; at = end + 1)
             if (log.find("framegen", at) < end) std::printf("  log: %s\n", log.substr(at, end - at).c_str());
         return seen;
@@ -874,40 +1318,26 @@ Seen play(const Run& r) {
     std::unique_ptr<GpuFrames> gpuFrames;
     if (r.chainGpuMs) gpuFrames = std::make_unique<GpuFrames>(r.chainGpuMs);
     player.gpu = gpuFrames.get();
-    ComPtr<ID3D12CommandQueue> second;  // (otherQueueFirst: its empty list after each wait)
-    ComPtr<ID3D12CommandAllocator> secondAlloc;
-    ComPtr<ID3D12GraphicsCommandList> secondList;
-    if (r.otherQueueFirst) {
-        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
-        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&second));
-        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&secondAlloc));
-        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, secondAlloc.Get(), nullptr,
-                                  IID_PPV_ARGS(&secondList));
-        secondList->Close();
-        afterWait = [&] {
-            ID3D12CommandList* lists[] = {secondList.Get()};
-            second->ExecuteCommandLists(1, lists);
-        };
-    }
-    ComPtr<ID3D12CommandQueue> compute;  // (computeWrappedFirst: an empty compute list through its wrapper)
-    ComPtr<ID3D12CommandAllocator> computeAlloc;
-    ComPtr<ID3D12GraphicsCommandList> computeList;
+    ComPtr<ID3D12CommandQueue> second;
     std::unique_ptr<CountingQueue> computeWrapper;
-    if (r.computeWrappedFirst) {
-        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_COMPUTE};
-        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&compute));
-        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc));
-        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc.Get(), nullptr,
-                                  IID_PPV_ARGS(&computeList));
-        computeList->Close();
-        computeWrapper = std::make_unique<CountingQueue>(compute.Get());
-        afterWait = [&] {
-            ID3D12CommandList* lists[] = {computeList.Get()};
-            computeWrapper->ExecuteCommandLists(1, lists);
+    std::unique_ptr<TraceLists> submissions;
+    if (r.otherQueueFirst || r.computeWrappedFirst) {
+        const D3D12_COMMAND_QUEUE_DESC qd{r.computeWrappedFirst ? D3D12_COMMAND_LIST_TYPE_COMPUTE
+                                                                : D3D12_COMMAND_LIST_TYPE_DIRECT};
+        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&second)))) {
+            std::printf("framegen_paced_d3d12_hookup gate trace_lists: queue creation -> CHECK\n");
+            ExitProcess(1);
+        }
+        if (r.computeWrappedFirst) computeWrapper = std::make_unique<CountingQueue>(second.Get());
+        // The waiter may return once more between the last EndFrame and stop().
+        submissions = std::make_unique<TraceLists>(device.Get(), qd.Type, static_cast<UINT>(r.frames + 1));
+        afterWait = [&](UINT ordinal) {
+            submissions->send(computeWrapper ? computeWrapper.get() : second.Get(), ordinal);
         };
     }
     SplitWait waiter;
     if (r.splitWait) {
+        waiter.overlap = r.overlap;
         waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs, r.chainSimMs,
                      gpuFrames ? gpuFrames->done.Get() : nullptr, r.chainLag);
         player.split = &waiter;
@@ -967,24 +1397,15 @@ Seen play(const Run& r) {
             fg::set_picture_settings(ps);
             seen.onNs = steady_ns();
         }
-        if (r.resizeAt && k == r.resizeAt) {
-            if (!player.remake(640, r.resizeKeepsRecord)) ++seen.errors;
-            seen.resizeNs = steady_ns();
+        if (r.resizeAt && k == r.resizeAt && !player.remake(640, r.resizeKeepsRecord, seen)) {
+            ++seen.errors;
+            check(false, "swapchain remake failed");
+            break;
         }
         if (r.shortAt && k == r.shortAt) {
             fg::set_memory_for_tests(1, 1);
             player.small_chain();
             seen.shortNs = steady_ns();
-        }
-        if (r.stuckAt && k == r.stuckAt) {
-            fakeXr->stallMs = 60000;
-            fakeXr->stall_ours(r.faults.oldEndWaits);
-            seen.stalls = fakeXr->stallValue;
-            uint64_t done = 0, sent = 0;
-            fg::our_queue_for_tests(done, sent);
-            std::printf("  our queue at the hold (frame %d): done %llu, sent %llu\n", k, (unsigned long long)done,
-                        (unsigned long long)sent);
-            seen.stuckNs = steady_ns();
         }
         if (r.liveAt && k == r.liveAt) {
             if (!player.live_eyes(448)) ++seen.errors;
@@ -998,12 +1419,11 @@ Seen play(const Run& r) {
             player.restart(k == r.restartAt ? 5500 : 0);
             seen.restartNs = steady_ns();
         }
-        if (r.holdQueueAt && k == r.holdQueueAt) {  // our queue held past every wait's limit (5 s and 3 s)
+        if (!r.resizeAt && r.holdQueueAt && k == r.holdQueueAt) {  // past every wait's limit (5 s and 3 s)
             // Do not arm in the middle of end()'s read. The periodic hold inside end() already owns m.
-            std::unique_lock lock(fakeXr->m, std::defer_lock);
-            if (r.harnessResets) lock.lock();
+            std::lock_guard lock(fakeXr->m);
             fakeXr->stallMs = r.holdQueueMs;
-            fakeXr->stall_ours();
+            fakeXr->stall_ours(false, true);
             seen.holdQueueNs = steady_ns();
         }
         if (r.stallAt && k == r.stallAt) {  // the presenter held a second after it took its frame
@@ -1015,51 +1435,90 @@ Seen play(const Run& r) {
             seen.crashNs = steady_ns();
         }
         const int64_t at = steady_ns();
-        if (r.stuckAt && k > r.stuckAt) {
-            uint64_t done = 0, sent = 0;
-            fg::our_queue_for_tests(done, sent);
-            std::printf("  frame %d: our queue done %llu, sent %llu\n", k, (unsigned long long)done,
-                        (unsigned long long)sent);
-        }
+        if (r.stuckAt && k > r.stuckAt)
+            std::printf("  frame %d: our queue stall=%llu/%llu\n", k,
+                        (unsigned long long)fakeXr->stall->GetCompletedValue(),
+                        (unsigned long long)fakeXr->controlTarget);
         if (!player.frame(k, seen, workMs)) {
             ++seen.errors;
+            std::printf("  XR frame %d failed after %d frames, noEndReset=%d restarted=%d\n", k, seen.frames,
+                        r.faults.noEndReset, seen.restartNs != 0);
+            if (!r.faults.noEndReset || !seen.restartNs) check(false, "unexpected XR frame failure");
             break;
         }
+        if (r.cancelledEnd && r.cancelAt && k != r.cancelAt) {
+            // Observe each accepted step of the short copy case before it can be replaced.
+            std::unique_lock lock(fakeXr->m);
+            if (!fakeXr->shownChanged.wait_for(lock, std::chrono::seconds(5), [&] {
+                    return !fakeXr->shown.empty() && history_edge(fakeXr->shown.back()) == kX0 + kStep * k;
+                })) {
+                ++seen.errors;
+                std::printf("  cancelled_copy: frame %d never shown in both eyes\n", k);
+            }
+        }
         if (seen.crashNs) seen.frameMaxAfterCrashNs = std::max(seen.frameMaxAfterCrashNs, steady_ns() - at);
-    }
-    if (r.stuckAt) {  // our queue as the session's end will find it
-        uint64_t done = 0, sent = 0;
-        fg::our_queue_for_tests(done, sent);
-        std::printf("  our queue before the end: done %llu, sent %llu\n", (unsigned long long)done,
-                    (unsigned long long)sent);
     }
     if (r.splitWait) {
         player.split = nullptr;
         waiter.stop();
     }
     afterWait = nullptr;
+    if (submissions) {
+        const int observed = static_cast<int>(submissions->drain(second.Get()));
+        const bool complete = observed >= r.frames && observed <= r.frames + 1;
+        const std::string markers = "frames " + n(r.frames) + ", ordered markers " + n(observed);
+        if (computeWrapper) {
+            const int forwards = computeWrapper->executes, signals = computeWrapper->signals;
+            gate("trace_compute_lists", complete && forwards == observed && signals == 0,
+                 markers + ", wrapper forwards " + n(forwards) + ", wrapper signals " + n(signals));
+        } else {
+            gate("trace_direct_lists", complete, markers);
+        }
+        submissions.reset();
+        computeWrapper.reset();
+        second.Reset();
+    }
     gpuFrames.reset();  // (its last frames let go on the game's queue before the session ends)
     player.gpu = nullptr;
     seen.broken = fg::picture_broken_for_tests();
     seen.blockAtEnd = fg::block_now();
     seen.lockHeld = fg::picture_lock_held_for_tests();
+    if (r.stuckAt) {
+        // The presenter's last submission counter belongs to another thread. Sample the injected fence itself.
+        const uint64_t released = fakeXr->stall->GetCompletedValue();
+        seen.deadlineHeld = seen.stalls == 1 && SUCCEEDED(fakeXr->controlWait) && fakeXr->controlMs == 60000 &&
+                            fakeXr->controlTarget == 1 && released == 0;
+        std::printf("  our queue before the end: stall=%llu/%llu hold_ms=%d armed=%d\n", (unsigned long long)released,
+                    (unsigned long long)fakeXr->controlTarget, fakeXr->controlMs, seen.deadlineHeld);
+    }
     player.end(seen);
+    std::printf("  image waits infinite=%d pending_guard=%d recovered_same_index=%d\n", seen.infiniteWaits,
+                seen.guardRefusals, seen.guardRecoveries);
+    if (seen.guardRefusals != seen.guardRecoveries) check(false, "pending image guard was not recovered");
+    if (seen.deadlineHeld && !r.faults.oldEndWaits) seen.deadlineHeld = fakeXr->stall->GetCompletedValue() == 0;
     fg::set_faults({});
     fg::set_memory_for_tests(0, 0);
     fg::set_game_gpu_for_tests(fg::kGpuFromLoad);
     fg::hold_pictures_for_tests(false);
     mod->vectors = true;
     seen.debug = debug_errors();
-    seen.chainErrors = fakeXr->chainErrors;
     seen.markedCalls = fakeXr->markedCalls;
     seen.unmarkedCalls = fakeXr->unmarkedCalls;
     fakeXr->markedNow = nullptr;
     {
         std::lock_guard lock(fakeXr->m);
+        seen.chainErrors = fakeXr->chainErrors;
         seen.shown = fakeXr->shown;
+        seen.holdReleased = fakeXr->controlArmed && fakeXr->stall->GetCompletedValue() == 1;
+        seen.heldRead = seen.holdReleased && fakeXr->heldRead;
+        seen.readTimeouts = fakeXr->readTimeouts;
+        if (r.cancelledEnd)
+            std::printf("  %s: render_waits=%d total_us=%lld max_us=%lld at_least_5s=%d pixel_timeouts=%d\n",
+                        r.cancelAt ? "cancelled_copy" : "cancelled_inputs", fakeXr->projectionWaits,
+                        (long long)fakeXr->projectionTotalUs, (long long)fakeXr->projectionMaxUs,
+                        fakeXr->projectionOver5s, seen.readTimeouts);
     }
     seen.log = log_since(from);
-    seen.readTimeouts = fakeXr->readTimeouts;
     seen.destroyedCopying = fg::destroyed_while_copying_for_tests() - copyingBefore;
     seen.putOff = fg::destroys_put_off_for_tests() - putOffBefore;
     // A removed device makes every later scene a dead one's: the run stops here, with the reason.
@@ -1225,7 +1684,10 @@ void size_live() {
     c.resizeKeepsRecord = true;
     const Seen k = play(c);
     const Bars ka = bars(k, k.resizeNs + 6 * kPeriod, 0, 0);
-    control("size_live", ka.moved == 0, "the composition's record left on the old chain: moved on after it " + n(ka.moved));
+    control("size_live",
+            !k.errors && !k.debug && !k.chainErrors && k.frames == c.frames && k.resizeDestroyed && k.resizeCreated &&
+                k.resizeNs && ka.drawn > 0 && ka.moved == 0,
+            "the composition's record left on the old chain: after it " + ka.text());
 }
 
 void memory_short_moving() {
@@ -1261,9 +1723,9 @@ void end_with_copies_pending() {
     Run c = r;
     c.faults.releaseEarly = true;
     const uint64_t cBefore = fg::released_while_busy_for_tests();
-    play(c);
+    const Seen k = play(c);
     const uint64_t cBusy = fg::released_while_busy_for_tests() - cBefore;
-    control("session_end_pending", cBusy > 0,
+    control("session_end_pending", !k.errors && !k.debug && !k.chainErrors && k.frames == c.frames && cBusy > 0,
             "let go without waiting for the game's queue: before it passed " + n((int64_t)cBusy));
 }
 
@@ -1304,8 +1766,8 @@ void maker_hangs() {
     Run c = r;
     c.faults.makerWaitForever = true;
     const Seen k = play(c);
-    control("maker_hangs", k.endMs >= 6000, "the maker waited for without a limit: the session ended in " + n(k.endMs) +
-                                                " ms");
+    control("maker_hangs", !k.errors && !k.debug && !k.chainErrors && k.frames == c.frames && k.endMs >= 6000,
+            "the maker waited for without a limit: the session ended in " + n(k.endMs) + " ms");
 }
 
 // A warp maker that failed is made again once the picture is turned off and on live.
@@ -1323,8 +1785,14 @@ void maker_retry() {
          "the first try failed: before off " + before.text() + "; on again " + after.text());
     Run c = r;
     c.faults.noMakerRetry = true;
-    const Bars ka = bars(play(c), 0, 0, 0);
-    control("maker_retry", ka.moved == 0, "never tried again: moved on " + n(ka.moved));
+    const Seen k = play(c);
+    const Bars ka = bars(k, 0, 0, 0), resumed = bars(k, k.onNs + 10 * kPeriod, 0, 0);
+    const int failed = count_of(k.log, "the warp could not be made on a thread of its own");
+    control(
+        "maker_retry",
+        !k.errors && !k.debug && !k.chainErrors && k.frames == c.frames && k.offNs && k.onNs > k.offNs && failed == 1 &&
+            resumed.drawn > 0 && ka.moved == 0,
+        "never tried again: failed makes " + n(failed) + ", moved on " + n(ka.moved) + "; on again " + resumed.text());
 }
 
 // Our queue held 60 s from the game's last frame (a GPU that hangs, not removed) with six swapchains, our last lists
@@ -1343,7 +1811,9 @@ void end_deadline() {
     }
     std::printf("  our queue held: %llu Waits put on it by the fake runtime\n", (unsigned long long)s.stalls);
     gate("end_deadline",
-         !s.errors && s.endMs < 6500 && count_of(s.log, "our queue idle 0") > 0 && count_of(s.log, "kept with it") > 0 &&
+         !s.errors && !s.debug && !s.chainErrors && s.frames == r.frames && s.deadlineHeld && s.endMs < 6500 &&
+             s.holdGrants == 180 && s.infiniteWaits == 180 && s.pendingChains == 6 && !s.blockedWrites &&
+             count_of(s.log, "our queue idle 0") > 0 && count_of(s.log, "kept with it") > 0 &&
              count_of(s.log, "the runtime's session kept, not destroyed") > 0,
          "our queue held 60 s, six swapchains: the session ended in " + n(s.endMs) + " ms; " + engine_line(s));
     // Then the game's xrDestroyInstance: kept too (it would take the kept session's images with it).
@@ -1353,13 +1823,246 @@ void end_deadline() {
     Run c = r;
     c.faults.oldEndWaits = true;
     const Seen k = play(c);
-    control("end_deadline", k.endMs >= 10000, "each wait with its own limit: the session ended in " + n(k.endMs) + " ms");
+    control("end_deadline",
+            !k.errors && !k.debug && !k.chainErrors && k.frames == c.frames && k.deadlineHeld && k.endMs >= 10000 &&
+                k.holdGrants == 180 && k.infiniteWaits == 180 && k.pendingChains == 6 && !k.blockedWrites,
+            "each wait with its own limit: the session ended in " + n(k.endMs) + " ms");
     fg::Faults forget;
     forget.forgetKept = true;
     fg::set_faults(forget);
     const int lost = destroy_instance();
     fg::set_faults({});
     control("instance_after_kept", lost > 0, "the kept session forgotten: the runtime's instance destroyed " + n(lost));
+}
+
+// End the session after the first projection's stand-in was taken, before the mod is asked for its inputs.
+// No earlier picture exists: both eyes of the first accepted frame must still have no predecessor.
+void cancelled_inputs() {
+    struct History {
+        XrTime last = 0, left = 0, right = 0, published = 0;
+        int64_t endNs = 0;
+        int row = 0;
+        uint64_t complete = 0;
+        fg::Why why = fg::Why::NoComposedEyes;
+        bool ready = false, armedInputs = false;
+        int image = -1;
+        int64_t unseen = 0;
+        bool wanted = false;
+        uint64_t dumpAsked = 0, dumpFrom = 0;
+        bool operator==(const History&) const = default;
+    };
+    const auto sample = [](fg::Session& session) {
+        auto& p = session.picture;
+        std::lock_guard picture(p.m);
+        std::lock_guard lock(fg::g.m);
+        return History{p.lastTime,
+                       p.record[0].time,
+                       p.record[1].time,
+                       fg::g.realTime,
+                       fg::g.lastEndNs,
+                       p.readyRow,
+                       p.withInputs,
+                       p.why,
+                       p.ready,
+                       fg::g.pictureReady,
+                       session.chains.at(0)->published,
+                       session.unseenNs,
+                       session.pictureWanted,
+                       p.dumpAsked,
+                       p.dumpFrom};
+    };
+    Run r;
+    r.frames = 48;  // before the bar wraps: only the cancelled frame has its edge at kX0
+    XrResult result = XR_SUCCESS;
+    r.cancelledEnd = &result;
+    History fresh, late, first, second, recovered;
+    bool projection = false, restarted = false, unpublished = false;
+    uint64_t generation = 0;
+    XrTime old = 0;
+    r.each = [&](int k, int&) {
+        if (k > 3 && k != r.frames - 1) return true;
+        const auto s = fg::own();
+        if (!s || s->pictureBroken) return false;
+        if (k == 0) {
+            fg::set_end_frame_hold_for_tests([&, s] {
+                {
+                    std::lock_guard lock(fg::g.m);
+                    old = s->in.at.time;
+                    generation = s->generation;
+                    projection = s->ending && !s->inOpen && s->in.shouldRender && s->chains.size() == 1 &&
+                                 s->ending->uses.size() == 1 && s->ending->uses.front().chain == s->chains.front() &&
+                                 s->ending->uses.front().image == s->chains.front()->released &&
+                                 s->chains.front()->published == -1 && mod->vectors && mod->motion[0] &&
+                                 mod->motion[1] && mod->depth[0] && mod->depth[1];
+                }
+                const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+                restarted = runtime.EndSession(s->h) == XR_SUCCESS && runtime.BeginSession(s->h, &bi) == XR_SUCCESS;
+                fresh = sample(*s);
+            });
+        } else if (k == 1) {
+            fg::set_end_frame_hold_for_tests(nullptr);
+            late = sample(*s);
+            std::lock_guard lock(fg::g.m);
+            unpublished = s->generation == generation + 1 && s->running && !s->stopping() && !s->ending &&
+                          !s->current && s->pending.empty() && !s->untracked && s->chains.size() == 1 &&
+                          s->chains.front()->published == -1;
+        } else if (k == 2) {
+            first = sample(*s);
+        } else if (k == 3) {
+            second = sample(*s);
+        } else if (k == r.frames - 1) {
+            recovered = sample(*s);
+        }
+        return true;
+    };
+    const Seen seen = play(r);
+    fg::set_end_frame_hold_for_tests(nullptr);
+    const bool cancelled = projection && restarted && old && unpublished && result == XR_ERROR_SESSION_NOT_RUNNING;
+    const auto unchanged = [&](const History& observed) { return observed == fresh; };
+    const bool clean = fresh == History{} && unchanged(late);
+    const bool initial = first.last > old && first.left == first.last && first.right == first.last &&
+                         first.published == first.last && first.endNs > fresh.endNs &&
+                         first.why == fg::Why::FirstFrame && !first.complete && !first.row && !first.ready &&
+                         !first.armedInputs;
+    const bool next = second.last > first.last && second.left == second.last && second.right == second.last &&
+                      second.why == fg::Why::Complete && second.complete == 1 && second.row == 1 &&
+                      second.published == second.last && second.endNs > first.endNs;
+    const std::string times = "old=" + n(old) + " fresh=" + n(fresh.last) + " late=" + n(late.last) +
+                              " eyes=" + n(late.left) + "/" + n(late.right) + " first=" + n(first.last) + " (" +
+                              fg::why_text(first.why) + ") second=" + n(second.last) + " (" + fg::why_text(second.why) +
+                              ") ready row=" + n(first.row) + "/" + n(second.row) +
+                              " late published=" + n(late.published) + " late end_ns=" + n(late.endNs);
+    gate("cancelled_inputs", cancelled && clean && initial && next,
+         "projection=" + n(projection) + " restarted=" + n(restarted) + " end=" + n(result) +
+             " unpublished=" + n(unpublished) + " unchanged=" + n(clean) + " " + times);
+    History staleLeft = fresh, staleRight = fresh;
+    staleLeft.left = staleRight.right = old;
+    control("cancelled_inputs", cancelled && unchanged(fresh) && !unchanged(staleLeft) && !unchanged(staleRight),
+            "old eye record injected separately on each side " + times);
+    const Bars b = bars(seen, 0, 0, 0);
+    int stalePixels = 0, missing = 0, rows = 0, missedTexels = 0;
+    for (const auto& sh : seen.shown) {
+        if (!sh.layers) continue;
+        ++rows;
+        missedTexels += (sh.red < 0) + (sh.redRight < 0);
+        missing += sh.row.size() != 2 * kEyeW;
+        const int edge = history_edge(sh);
+        if (edge < kX0 + kStep || edge > kX0 + kStep * (r.frames - 1) + kStep / 2 + 1) ++stalePixels;
+    }
+    gate("cancelled_recovery",
+         seen.frames == r.frames - 1 && !seen.errors && !seen.debug && !seen.chainErrors && !seen.blockedWrites &&
+             !seen.destroyedCopying && seen.infiniteWaits == r.frames && seen.guardRefusals == seen.guardRecoveries &&
+             recovered.ready && recovered.armedInputs && !missing && rows == b.refreshes && !missedTexels &&
+             !seen.readTimeouts && !stalePixels && b.drawn && b.moved && !b.back && !b.other && !b.poses,
+         "accepted=" + n(seen.frames) + " blocked writes=" + n(seen.blockedWrites) + " stale pixels=" + n(stalePixels) +
+             " rows=" + n(rows) + " missing=" + n(missing) + " missing texels=" + n(missedTexels) +
+             " timeouts=" + n(seen.readTimeouts) + " " + b.text() + "; " + engine_line(seen));
+
+    // This time the first input was accepted. Cancel the next one after its real copies and Signal are queued.
+    Run held;
+    held.frames = 4;
+    held.cancelAt = 1;
+    XrResult rejected = XR_SUCCESS;
+    held.cancelledEnd = &rejected;
+    History prior;
+    std::unique_ptr<GpuFrames> hold;
+    std::weak_ptr<fg::Frame> withheld;
+    std::shared_ptr<fg::CopySlot> slot;
+    uint64_t signal = 0, copy = 0;
+    XrTime rejectedTime = 0;
+    bool submitted = false, reset = false, retained = false, drained = false, reused = false;
+    held.each = [&](int k, int&) {
+        const auto s = fg::own();
+        if (!s || s->pictureBroken) return false;
+        if (k == held.cancelAt) {
+            prior = sample(*s);
+            hold = std::make_unique<GpuFrames>(1500);  // bounded even if a callback or the scene fails
+            hold->submit(gameQueue.Get());
+            s->holdAfterSignalForTests = true;
+            fg::set_end_frame_hold_for_tests([&, s] {
+                {
+                    std::lock_guard lock(fg::g.m);
+                    const auto& f = s->ending;
+                    if (!f || !f->picture || !f->picture->slot) return;
+                    withheld = f;
+                    slot = f->picture->slot;
+                    signal = f->done;
+                    copy = slot->copied;
+                    rejectedTime = f->at.time;
+                    submitted = signal && s->gameFence.done() < signal && copy && s->picture.copySent == copy &&
+                                s->picture.copyFence && s->picture.copyFence->GetCompletedValue() < copy &&
+                                slot->frames == 1 && f->at.time > prior.last &&
+                                f->picture->eye[0].beforeTime == prior.last &&
+                                f->picture->eye[1].beforeTime == prior.last;
+                }
+                const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+                reset = runtime.EndSession(s->h) == XR_SUCCESS && runtime.BeginSession(s->h, &bi) == XR_SUCCESS;
+            });
+        } else if (k == 2) {
+            fg::set_end_frame_hold_for_tests(nullptr);
+            const auto after = sample(*s);
+            {
+                std::lock_guard lock(fg::g.m);
+                retained = after == prior && prior.last && prior.image >= 0 && slot && slot->frames == 1 &&
+                           s->withheld.size() == 1 && s->withheld.front() == withheld.lock() &&
+                           s->gameFence.done() < signal && hold->done->GetCompletedValue() == 0;
+            }
+            hold.reset();  // the helper releases and drains outside both locks
+            drained = signal && s->gameFence.wait(signal, 5000) && s->picture.copyFence &&
+                      s->picture.copyFence->GetCompletedValue() == copy;
+        } else if (k == 3) {
+            const auto accepted = sample(*s);
+            std::lock_guard lock(fg::g.m);
+            const auto& f = s->pending.empty() ? s->current : s->pending.back();
+            reused = accepted.last > rejectedTime && accepted.complete == prior.complete + 1 && s->withheld.empty() &&
+                     withheld.expired() && f && f->picture && slot && f->picture->slot == slot &&
+                     f->at.time == accepted.last && slot->frames == 1 && slot->copied > copy &&
+                     f->picture->eye[0].beforeTime == prior.last && f->picture->eye[1].beforeTime == prior.last;
+        }
+        return true;
+    };
+    const Seen copyRun = play(held);
+    fg::set_end_frame_hold_for_tests(nullptr);
+    hold.reset();
+    const auto acceptedEdge = [&](const FakeXr12::Shown& sh) {
+        const int edge = history_edge(sh);
+        if (edge < kX0 || (edge - kX0) % kStep) return -1;
+        const int k = (edge - kX0) / kStep;
+        return k < held.frames && k != held.cancelAt ? k : -1;
+    };
+    int visible = 0, bad = 0;
+    FakeXr12::Shown leftOnly, wrongRight, rejectedBar;
+    for (const auto& sh : copyRun.shown) {
+        if (!sh.layers) continue;
+        const int k = acceptedEdge(sh);
+        if (k < 0) {
+            ++bad;
+            continue;
+        }
+        visible |= 1 << k;
+        if (k == 0) rejectedBar = sh;
+        if (k == 2) leftOnly = wrongRight = sh;
+    }
+    const bool complete = visible == 0b1101 && !bad;
+    if (complete) {
+        leftOnly.row.resize(kEyeW);
+        std::copy_n(rejectedBar.row.begin() + kEyeW, kEyeW, wrongRight.row.begin() + kEyeW);
+        for (int x : {kX0, kX0 + (int)kEyeW})
+            std::swap_ranges(rejectedBar.row.begin() + x, rejectedBar.row.begin() + x + kBarW,
+                             rejectedBar.row.begin() + x + kStep);
+    }
+    control("cancelled_copy",
+            complete && acceptedEdge(leftOnly) < 0 && acceptedEdge(wrongRight) < 0 &&
+                history_edge(rejectedBar) == kX0 + kStep && acceptedEdge(rejectedBar) < 0,
+            "missing right eye, stale right eye and rejected step injected separately");
+    gate("cancelled_copy",
+         complete && submitted && reset && rejected == XR_ERROR_SESSION_NOT_RUNNING && retained && drained && reused &&
+             copyRun.frames == held.frames - 1 && copyRun.infiniteWaits == held.frames && !copyRun.blockedWrites &&
+             !copyRun.errors && !copyRun.debug && !copyRun.chainErrors && !copyRun.readTimeouts,
+         "prior=" + n(prior.last) + " rejected=" + n(rejectedTime) + " submitted=" + n(submitted) +
+             " signal=" + n(signal) + " copy=" + n(copy) + " restart=" + n(reset) + " end=" + n(rejected) +
+             " retained=" + n(retained) + " drained=" + n(drained) + " reused=" + n(reused) +
+             " visible mask=" + n(visible) + " bad projections=" + n(bad) + " timeouts=" + n(copyRun.readTimeouts));
 }
 
 // The session ended and begun again twice (the headset off and on), the first time 5.5 s apart, longer than the end's
@@ -1378,7 +2081,7 @@ void ended_and_begun() {
     Run c = r;
     c.faults.noEndReset = true;
     const Seen k = play(c);
-    control("ended_and_begun", k.errors > 0 || count_of(k.log, "did not give a frame call back") > 0,
+    control("ended_and_begun", k.restartNs && (k.errors > 0 || count_of(k.log, "did not give a frame call back") > 0),
             "the end's limit not reset: errors " + n(k.errors) + ", presenter left behind " +
                 n(count_of(k.log, "did not give a frame call back")));
     fg::forget_abandoned_for_tests();  // (the control left a presenter behind: later sessions start again)
@@ -1416,8 +2119,12 @@ void live_sizes() {
     Run c = r;
     c.faults.ignoreSizeChange = true;
     const Seen k = play(c);
-    control("live_sizes", count_of(k.log, "size changed since the frame before") == 0,
-            "the size change not seen: the reason's line " + n(count_of(k.log, "size changed since the frame before")));
+    const Bars resized = bars(k, k.liveNs + 8 * kPeriod, 0, 0);
+    const int lines = count_of(k.log, "size changed since the frame before");
+    control("live_sizes",
+            !k.errors && !k.debug && !k.chainErrors && k.frames == c.frames && k.liveNs && resized.refreshes > 0 &&
+                lines == 0,
+            "the size change not seen: the reason's line " + n(lines) + "; after it " + resized.text());
 }
 
 // The bars' own rule: a refresh a frame back in time is counted, the bar starting at the left again (every kWrap frames,
@@ -1713,6 +2420,8 @@ double logged_cpu_need(const std::string& log, int& lines) {
 Seen split_run(int workMs, int frames, int switchAt, const fg::Faults& faults = {}, bool afterEnd = false,
                int waitCpuMs = 0) {
     Run r;
+    SplitOverlap overlap;
+    if (workMs == 25 && frames == SplitOverlap::frames && !switchAt && !afterEnd && !waitCpuMs) r.overlap = &overlap;
     r.frames = frames;
     r.automatic = true;
     r.gpuMs = 2.0;
@@ -1725,7 +2434,9 @@ Seen split_run(int workMs, int frames, int switchAt, const fg::Faults& faults = 
         work = workMs;
         return true;
     };
-    return play(r);
+    Seen seen = play(r);
+    if (r.overlap) overlap.report(seen, faults.summedHolds);
+    return seen;
 }
 void automatic_split() {
     const Seen heavy = split_run(25, 200, 0);
@@ -1986,7 +2697,7 @@ void frame_trace_sessions() {
     Run refused = trace_run(8, 15, 7, 20);
     refused.refuseOurQueue = true;
     const Seen d = play(refused);
-    gate("frame_trace_refused", count_of(d.log, "frame trace: hooked") == 0,
+    gate("frame_trace_refused", d.refused && count_of(d.log, "frame trace: hooked") == 0,
          "a session the runtime refuses: the trace started " + n(count_of(d.log, "frame trace: hooked")) + " times");
     // Two wrapped queues: a compute queue's wrapper (the counting wrapper's vtable) submits first after each wait, passing
     // on to its real queue; the direct queue is still the one under the game's binding.
@@ -2004,27 +2715,22 @@ void frame_trace_sessions() {
     // An object given a copy of a vtable we patched (a wrapper built from one): every submission reaches its original.
     {
         CountingQueue copy(gameQueue.Get());
+        TraceLists submissions(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, 50);
         void** const table = *reinterpret_cast<void***>(&copy);
         void* copied[19];  // (ID3D12CommandQueue's 19 methods)
         std::memcpy(copied, table, sizeof(copied));
         *reinterpret_cast<void***>(&copy) = copied;
+        void* const slot = fg::trace::execute_slot_for_tests(&copy);
+        const bool ours = originalCountingExecute && slot != originalCountingExecute &&
+                          slot == fg::trace::execute_slot_for_tests(counting);
         fg::trace::set_recording_for_tests(true);
-        ComPtr<ID3D12CommandAllocator> al;
-        ComPtr<ID3D12GraphicsCommandList> li;
-        device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al));
-        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al.Get(), nullptr, IID_PPV_ARGS(&li));
-        li->Close();
-        ID3D12CommandList* lists[] = {li.Get()};
-        for (int i = 0; i < 50; ++i) copy.ExecuteCommandLists(1, lists);
+        for (UINT i = 0; i < 50; ++i) submissions.send(&copy, i, slot);
         fg::trace::set_recording_for_tests(false);
-        // (the copied slot is our hook's: the trace hooked the counting wrapper's vtable in the runs above)
-        const bool ours = fg::trace::execute_slot_for_tests(reinterpret_cast<ID3D12CommandQueue*>(&copy)) ==
-                          fg::trace::execute_slot_for_tests(counting);
-        const bool done = wait_queue(gameQueue.Get());
+        const UINT observed = submissions.drain(gameQueue.Get());
         *reinterpret_cast<void***>(&copy) = table;
-        gate("frame_trace_copied_vtable", ours && copy.executes == 50 && done,
+        gate("frame_trace_copied_vtable", ours && copy.executes == 50 && observed == 50,
              "50 submissions through an object with a copied vtable (its slot our hook's " + n(ours) +
-                 "): " + n(copy.executes) + " reached its original, the queue went on " + n(done));
+                 "): " + n(copy.executes) + " reached its original, ordered markers " + n(observed));
     }
     fg::trace::set_launch_value(0);
     std::fflush(stdout);
@@ -2164,21 +2870,35 @@ void held_queue() {
     r.holdQueueMs = 6000;
     const Seen s = play(r);
     const Bars after = bars(s, s.holdQueueNs + 7'000'000'000, 0, 0);
-    gate("held_queue", !s.debug && !s.chainErrors && s.readTimeouts > 0 && after.moved > 0 && !after.back,
+    gate("held_queue",
+         !s.errors && !s.debug && !s.chainErrors && !s.blockedWrites && s.frames == r.frames && s.readTimeouts > 0 &&
+             s.heldRead && after.moved > 0 && !after.back,
          "our queue held 6 s: debug layer " + n(s.debug) + ", read-backs given up " + n(s.readTimeouts) + ", errors " +
-             n(s.errors) + "; after it " + after.text());
+             n(s.errors) + ", matched hold " + n(s.heldRead) + ", writes blocked " + n(s.blockedWrites) +
+             "; after it " + after.text());
     // Known gap, observed and not gated: the eyes' swapchain made again during the hold doesn't reach bury()'s put-off
     // path yet (the frames still hold the old chain until our queue moves again), so the put-off rule has no scene of
-    // its own; its planted defect is destroyAfterTimeout. Under the hold the debug layer also shows the game handed a
-    // stand-in our queue still uses (the designed hand-out past the wait's limit, counted in the second's line).
+    // its own; its planted defect is destroyAfterTimeout. A blocked write is an unsafe hand-out, even if it recovers.
     Run rm = r;
     rm.resizeAt = 22;
+    rm.holdQueueAt = rm.resizeAt - 1;  // after this frame's grants, before its xrEndFrame
     rm.noReadBack = true;
     const Seen m = play(rm);
+    const auto offset = [&](int64_t at) {
+        return m.holdQueueNs && at >= m.holdQueueNs ? (long long)((at - m.holdQueueNs) / 1'000'000) : -1LL;
+    };
     std::printf(
-        "framegen_paced_d3d12_hookup observe held_queue_remake (known gap): the eyes' swapchain made again "
-        "during the hold: destroyed while our copy into it was pending %llu, put off %llu, debug layer %d\n",
-        (unsigned long long)m.destroyedCopying, (unsigned long long)m.putOff, m.debug);
+        "framegen_paced_d3d12_hookup observe held_queue_remake (known gap): destroyed while copying %llu, "
+        "put off %llu, debug layer %d, chain errors %d, writes blocked %d, start_ms=%lld start_held=%d "
+        "destroyed=%d created=%d finish_ms=%lld finish_held=%d released=%d completion=%s\n",
+        (unsigned long long)m.destroyedCopying, (unsigned long long)m.putOff, m.debug, m.chainErrors, m.blockedWrites,
+        offset(m.resizeStartedNs), m.resizeDuringHold, m.resizeDestroyed, m.resizeCreated, offset(m.resizeNs),
+        m.resizeFinishedHeld, m.holdReleased, m.resizeFinishedHeld ? "during_hold" : "after_release");
+    check(!m.errors && !m.debug && !m.chainErrors && !m.destroyedCopying && m.frames == rm.frames &&
+              m.resizeDestroyed && m.resizeCreated && !m.blockedWrites && m.holdGrants == rm.resizeAt &&
+              m.infiniteWaits == rm.frames && m.pendingChains == 1 && m.resizeDuringHold &&
+              offset(m.resizeStartedNs) >= 0 && m.resizeNs >= m.resizeStartedNs && m.holdReleased,
+          "held_queue_remake observation ran through the planted resize");
 }
 
 // The old harness would reset after a timed-out wait. A real timeout now exits at the guard in reset_control.
@@ -2194,23 +2914,31 @@ void held_queue_control() {
     control("held_queue", false, "the expected timed-out texel read was not observed");
 }
 
-// Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 // SQVFR_HOOKUP_PART (ctest sets it, one entry a part): the scenes of that part (kScenes), unset all; the warm-up always.
-void within(const char* scene, int seconds, void (*run)(), const char* scenePart = "") {
-    const bool warm = std::strcmp(scene, "warm_up") == 0;
+bool hookup_selected(const char* scene, const char* scenePart) {
     char part[32] = {};
-    if (!warm && GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part)) && std::strcmp(part, scenePart) != 0)
-        return;
+    if (GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part)) && std::strcmp(part, scenePart) != 0)
+        return false;
     char only[256] = {};  // SQVFR_HOOKUP_ONLY=<scene>[,<scene>...]: those scenes alone (and the warm-up)
-    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && !warm) {
+    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only))) {
         const std::string list = "," + std::string(only) + ",";
-        if (list.find("," + std::string(scene) + ",") == std::string::npos) return;
+        if (list.find("," + std::string(scene) + ",") == std::string::npos) return false;
     }
+    return true;
+}
+
+// Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
+void within(const char* scene, int seconds, void (*run)(), const char* scenePart = "", SessionPipeline* pipeline = nullptr) {
+    const bool warm = std::strcmp(scene, "warm_up") == 0;
+    if (!warm && !hookup_selected(scene, scenePart)) return;
     if (!warm) ++scenesRan;
     const auto from = std::chrono::steady_clock::now();
     std::atomic<bool> done{false};
     std::thread t([&] {
+        if (pipeline) pipeline->scene = scene;
+        scenePipeline = pipeline;
         run();
+        scenePipeline = nullptr;
         done = true;
     });
     for (int i = 0; i < seconds * 10 && !done; ++i) Sleep(100);
@@ -2220,6 +2948,8 @@ void within(const char* scene, int seconds, void (*run)(), const char* scenePart
         ExitProcess(1);
     }
     t.join();
+    if (const int late = debug_errors())
+        std::printf("framegen_paced_d3d12_hookup gate %s cleanup: debug errors %d -> CHECK\n", scene, late);
     std::printf("framegen_paced_d3d12_hookup scene %s: %.1f s\n", scene,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
 }
@@ -2289,6 +3019,7 @@ const Scene kScenes[] = {
     {"ended_and_begun_pp", 120, pp<ended_and_begun>, "rest_b"},
     {"live_sizes_pp", 90, pp<live_sizes>, "rest_b"},
     {"moved_on", 120, moving, "rest_b"},
+    {"cancelled_inputs", 90, cancelled_inputs, "rest_b"},
     {"picture_perfect", 90, picture_perfect, "rest_b"},
     {"off_and_on_live", 90, off_and_on, "rest_c"},
     {"size_live", 90, size_live, "rest_c"},
@@ -2345,6 +3076,23 @@ bool parts_cover(const std::string& list, std::string& why) {
     return true;
 }
 int check_parts(const std::string& list) {
+    // No real list reaches the queue in a negative test.
+    TraceOrder trace;
+    UINT forwarded = 0;
+    const auto send = [&] { ++forwarded; };
+    const bool first = trace.issue(0, 2, send) && forwarded == 1;
+    const bool duplicate = !trace.issue(0, 2, send) && forwarded == 1 && trace.sent == 1;
+    const bool second = trace.issue(1, 2, send) && forwarded == 2 && !trace.issue(2, 2, send) && forwarded == 2;
+    const UINT markers[] = {1, 2, 3, ~3u}, missing[] = {1, ~1u, 3, ~3u}, reversed[] = {1, 2, ~2u, ~3u};
+    const bool sequence = first && second && TraceOrder::observed(markers, 3);
+    const bool holes =
+        !TraceOrder::observed(missing, 3) && !TraceOrder::observed(reversed, 3) && !TraceOrder::observed(markers, 2);
+    std::printf("framegen_paced_d3d12_hookup gate trace_lists: sequenced and complete -> %s\n",
+                sequence ? "PASS" : "CHECK");
+    std::printf(
+        "framegen_paced_d3d12_hookup gate trace_lists control: duplicate blocked=%d missing or reversed "
+        "detected=%d -> %s\n",
+        duplicate, holes, duplicate && holes ? "FAIL as it must" : "CHECK");
     ReadOrder order{4, 0, 8, 8, 0, 0};
     ReadOrder early{4, 0, 8, 9, 0, 0};
     early.submitted(5, 9, 10);  // The binding signal was already queued when the hold began.
@@ -2404,7 +3152,10 @@ int check_parts(const std::string& list) {
     std::printf("framegen_paced_d3d12_hookup gate parts control: the last entry left out: %s -> %s\n", cutWhy.c_str(),
                 caught ? "FAIL as it must" : "CHECK (the control didn't fail)");
     const bool ordering = ordered && stale && unrelated;
-    return ok && caught && waits && rejected && complete && intercepted && failed && bypass && ordering ? 0 : 1;
+    return ok && caught && waits && rejected && complete && intercepted && failed && bypass && ordering && sequence &&
+                   duplicate && holes
+               ? 0
+               : 1;
 }
 
 }  // namespace
@@ -2415,7 +3166,12 @@ int SIM_QVFR_TEST_MAIN() {
         return check_parts(list);
     timeBeginPeriod(1);
     ComPtr<ID3D12Debug> debug;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+    if (FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))) || !debug) {
+        check(false, "D3D12 debug layer required for hookup barrier and lifetime checks");
+        timeEndPeriod(1);
+        return test_result();
+    }
+    debug->EnableDebugLayer();
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
@@ -2423,11 +3179,17 @@ int SIM_QVFR_TEST_MAIN() {
         check(false, "a WARP device");
         return test_result();
     }
-    std::printf("debug layer: %s\n", debug ? "on" : "not installed (the barrier checks can't see)");
+    std::printf("debug layer: on\n");
+    if (!prepare_debug_history()) {
+        check(false, "D3D12 debug queue setup or initial history incomplete");
+        timeEndPeriod(1);
+        return test_result();
+    }
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    device->CreateCommandQueue(&qd, IID_PPV_ARGS(&gameQueue));
+    require_game_queue(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&gameQueue))), "game queue");
     counting = new CountingQueue(gameQueue.Get());
+    originalCountingExecute = fg::trace::execute_slot_for_tests(counting);
     experiment.framegen = experiment.views4 = experiment.views4Compose = experiment.cpuSettings = true;
     mod = new Mod;
     game = mod;
@@ -2437,11 +3199,17 @@ int SIM_QVFR_TEST_MAIN() {
     on.fgOn = true;
     fg::wrap_dispatch(runtime, on);
     within("warm_up", 60, warm_up);
-    for (const Scene& sc : kScenes) within(sc.name, sc.seconds, sc.run, sc.part);
+    SessionPipeline pipeline;
+    for (const Scene& sc : kScenes) {
+        const bool held = sc.run == held_queue_control;
+        if (held) pipeline.finish();  // last, may exit inside the control
+        within(sc.name, sc.seconds, sc.run, sc.part, held ? nullptr : &pipeline);
+    }
     char part[32] = {};
     GetEnvironmentVariableA("SQVFR_HOOKUP_PART", part, sizeof(part));
     std::printf("framegen_paced_d3d12_hookup: %d scenes ran (part %s)\n", scenesRan, part[0] ? part : "all");
     check(scenesRan > 0, "framegen_paced_d3d12_hookup: at least one scene ran");  // (a run of none is no pass)
+    debug_errors("end");
     timeEndPeriod(1);
     return test_result();
 }

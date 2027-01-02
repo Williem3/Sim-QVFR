@@ -177,6 +177,7 @@ class Warp {
 
     // Shaders and pipeline made for `device` (the shaders compiled once a process). A new device lets the old go.
     bool ready(ID3D12Device* device);
+    ID3D12PipelineState* existing_unorm_pso_for_tests() const;  // borrowed while idle, before release or destruction
     void use_sharp(bool on);  // the moved pixels read by Catmull-Rom, not bilinear; on by default
     // Picture Perfect with framegen_paced_d3d12_from_before: prepare() keeps a copy of each eye of frame N, the next
     // frame's draw reads uncovered pixels from it. Off: none kept (the copies let go).

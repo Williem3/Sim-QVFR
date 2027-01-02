@@ -56,12 +56,14 @@ struct Chain {
     uint32_t width = 0, height = 0, slices = 1;
     bool shared = true;  // false: a depth swapchain, its stand-ins the game's alone and never shown
     D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_RENDER_TARGET;  // a stand-in's state between the game's uses
-    struct Image {
+    struct Image : ImageAccess {
         ComPtr<ID3D12Resource> res;
-        uint64_t content = 0;  // counts what was drawn into the swapchain
-        uint64_t read = 0;     // our queue's value of the last copy out of it
     };
     std::vector<Image> images;
+    bool waiting = false;    // wait in progress, distinct from acquired and from the granted write
+    uint64_t guardRead = 0;  // last local guard refusal on this acquisition, under g.m
+    bool guardReserved = false;
+    int64_t inFrameSinceNs = 0;                        // stale-use guard spans retries of one acquisition only
     int acquired = -1, released = -1, published = -1;  // published: in the last frame handed over
     uint64_t contents = 0;
     uint64_t bytes = 0;
@@ -182,6 +184,21 @@ struct Stats {
     Span copyCpu, copyGpu, queueDelay, end, begin, interval, held, imageWait, pickWait;
 };
 
+// One presenter list. Reserve all source generations together under g.m, then publish before any
+// runtime release, including when the tone pass alone read a stand-in.
+struct ReadBatch {
+    std::vector<Frame::Use> sources;
+    bool reserve() const {
+        for (const auto& u : sources)
+            if (!u.chain->images[u.image].readable(u.content)) return false;
+        for (const auto& u : sources) u.chain->images[u.image].reserved = true;
+        return true;
+    }
+    void publish(uint64_t value) const {
+        for (const auto& u : sources) u.chain->images[u.image].publish(value);
+    }
+};
+
 struct Session {
     XrSession h = XR_NULL_HANDLE;
     ComPtr<ID3D12Device> device;
@@ -190,6 +207,7 @@ struct Session {
     GameFence gameFence;
     std::thread thread;
     EarlyWait early;
+    std::atomic<PFN_xrWaitFrame> earlyCall{nullptr};
     bool abandoned = false;         // its presenter never came back from the runtime: no second one is started
     std::atomic<bool> lost{false};  // so its frame calls answer XR_ERROR_SESSION_LOST
     HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -197,7 +215,20 @@ struct Session {
 
     // Under g.m; `changed` on a slot, a frame taken, a stand-in freed, the end.
     std::condition_variable changed;
-    bool running = false, quit = false;
+    bool running = false;
+    // stop sets quit before joining or detaching. Only a successful restart may clear it.
+    std::atomic<bool> quit{false};
+    bool stopping() const { return quit || lost; }
+    uint64_t generation = 0;
+    uint64_t beginSerial = 0, claimedBegin = 0;
+    FramePtr ending;  // only its frozen layer uses are shared until Signal and publication
+    uint64_t endingGeneration = 0;
+    std::deque<FramePtr> withheld;  // game work sent during stop, never handed to the picker
+    enum class CopyFault { None, Planning, Recording, Submission };
+    std::atomic<CopyFault> copyFaultForTests{CopyFault::None};
+    std::atomic<bool> signalFaultForTests{false};
+    std::atomic<bool> holdBeforeCopyForTests{false};
+    std::atomic<bool> holdAfterSignalForTests{false};
     XrResult error = XR_SUCCESS;    // the runtime ended the frame loop with it
     XrResult refused = XR_SUCCESS;  // of an xrEndFrame, for the game's next one
     bool shouldRender = false;
@@ -206,6 +237,14 @@ struct Session {
     std::vector<XrSpace> goneSpaces;
     std::deque<FramePtr> pending;
     FramePtr current;
+    FramePtr untracked;  // never eligible for picking or GPU events after a failed game Signal
+    void fail_session(XrResult reason, const FramePtr& unsafe = nullptr) {  // under g.m
+        if (unsafe) untracked = unsafe;
+        error = reason;
+        lost = true;
+        quit = true;
+        changed.notify_all();
+    }
     struct Started {  // a frame the game was let into
         Pace::Frame at;
         bool shouldRender = false;
@@ -269,9 +308,32 @@ struct Session {
             if (c->h == chain) return c;
         return nullptr;
     }
+    // Under g.m. Cancelled, never presented: only the game's input copies can still use these pictures.
+    // Drop the actual references after unlocking, since a picture may have to return a ring lease.
+    void retire_withheld(uint64_t doneValue, std::vector<FramePtr>& retired) {
+        if (!doneValue || doneValue == UINT64_MAX) return;
+        for (auto it = withheld.begin(); it != withheld.end();) {
+            if (!(*it)->done || (*it)->done > doneValue) {
+                ++it;
+                continue;
+            }
+            retired.push_back(std::move(*it));
+            it = withheld.erase(it);
+        }
+    }
+    // Under g.m after stop. A failed drain retains implicit chains as well as those explicitly destroyed.
+    bool retire_frames(bool idle, bool copied, std::deque<FramePtr>& frames, std::vector<ChainPtr>& images) {
+        if (ending || untracked || !idle || !copied || endKeep) return false;
+        frames.swap(pending);
+        for (auto& frame : withheld) frames.push_back(std::move(frame));
+        withheld.clear();
+        frames.push_back(std::move(current));
+        images.swap(chains);
+        return true;
+    }
     template <class F>
     bool any_frame(F&& f) const {
-        return (current && f(*current)) ||
+        return (ending && f(*ending)) || (current && f(*current)) ||
                std::any_of(pending.begin(), pending.end(), [&](const FramePtr& p) { return f(*p); });
     }
     bool on_show(XrSwapchain chain) const {
@@ -292,15 +354,24 @@ struct Session {
     // whose image holds a moved picture: those are read again.
     std::vector<StandIn> stand_ins(const Chain& c, bool releaseCopied = false) const {
         std::vector<StandIn> out(c.images.size());
+        // Acquire ahead of EndFrame must wait for the old image, not the one about to replace it.
+        // Keep the committed index intact in case the end is cancelled.
+        int protect = c.published;
+        if (ending && endingGeneration == generation)
+            for (const auto& use : ending->uses)
+                if (use.chain.get() == &c) protect = use.image;
         for (int i = 0; i < (int)c.images.size(); ++i) {
             const bool pictured = releaseCopied && any_frame([&](const Frame& f) {
-                return f.picture && std::any_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) {
-                           return u.chain.get() == &c && u.image == i;
-                       });
-            });
+                                      return (&f == ending.get() || f.picture) &&
+                                             std::any_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) {
+                                                 return u.chain.get() == &c && u.image == i;
+                                             });
+                                  });
             const bool copied = releaseCopied && c.filled && c.heldIndex < 0 && c.shown == c.images[i].content &&
                                 !c.moved && !pictured;
-            out[i] = {uses(&c, i) && !copied, i == c.published && c.images.size() > 1, c.images[i].read};
+            const auto& image = c.images[i];
+            out[i] = {image.reserved || image.writing || (uses(&c, i) && !copied), i == protect && c.images.size() > 1,
+                      image.read};
         }
         return out;
     }

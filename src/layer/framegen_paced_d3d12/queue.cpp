@@ -17,9 +17,11 @@ constexpr int64_t kCalibrateNs = 250'000'000;  // the GPU's clock against ours, 
 
 // Waits for a fence value on the CPU; an event of the calling thread's own, and a late wake-up of an earlier wait
 // checked rather than trusted.
-bool wait_fence(ID3D12Fence* fence, uint64_t value, DWORD ms) {
-    if (!fence) return false;
-    if (fence->GetCompletedValue() >= value) return true;
+FenceStatus wait_fence(ID3D12Fence* fence, uint64_t value, DWORD ms) {
+    if (!fence) return FenceStatus::Failed;
+    const auto status = [&] { return fence_status(fence->GetCompletedValue(), value); };
+    const auto initial = status();
+    if (initial != FenceStatus::Pending || !ms) return initial;
     struct Event {
         HANDLE h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         ~Event() {
@@ -27,17 +29,17 @@ bool wait_fence(ID3D12Fence* fence, uint64_t value, DWORD ms) {
         }
     };
     static thread_local Event event;
-    if (!event.h) return false;
+    if (!event.h || !ResetEvent(event.h)) return FenceStatus::Failed;
     const int64_t until = framegen_paced::clock_ns() + (int64_t)ms * 1'000'000;
-    while (fence->GetCompletedValue() < value) {
+    if (FAILED(fence->SetEventOnCompletion(value, event.h))) return FenceStatus::Failed;
+    while (status() == FenceStatus::Pending) {
         const int64_t left = until - framegen_paced::clock_ns();
-        if (left <= 0) return false;
-        ResetEvent(event.h);
-        if (FAILED(fence->SetEventOnCompletion(value, event.h))) return false;
-        if (fence->GetCompletedValue() >= value) break;
-        WaitForSingleObject(event.h, (DWORD)(left / 1'000'000) + 1);
+        if (left <= 0) break;
+        const DWORD r = WaitForSingleObject(event.h, (DWORD)((left + 999'999) / 1'000'000));
+        if (r == WAIT_TIMEOUT) break;
+        if (r != WAIT_OBJECT_0) return FenceStatus::Failed;
     }
-    return true;
+    return status();
 }
 
 }  // namespace
@@ -90,7 +92,7 @@ void OurQueue::close() {
 }
 
 bool OurQueue::close_within(DWORD ms) {
-    const bool idle = !queue_ || !fence_ || !value_ || wait_fence(fence_.Get(), value_, ms);
+    const bool idle = !queue_ || wait(value_, ms);
     sent_.clear();
     return idle;
 }
@@ -113,26 +115,39 @@ int64_t OurQueue::gpu_to_ns(uint64_t ticks) const {
 }
 
 ID3D12GraphicsCommandList* OurQueue::begin() {
-    if (!list_) return nullptr;
+    if (!list_ || recording_ || failed()) return nullptr;
     current_ = (int)(submissions_ % kRing);
-    if (!wait_fence(fence_.Get(), allocatorValue_[current_], kAllocatorWaitMs)) return nullptr;
+    if (!wait(allocatorValue_[current_], kAllocatorWaitMs)) return nullptr;
     if (FAILED(allocators_[current_]->Reset()) || FAILED(list_->Reset(allocators_[current_].Get(), nullptr)))
         return nullptr;
+    recording_ = true;
     list_->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, current_ * 2);
     return list_.Get();
 }
 
-uint64_t OurQueue::submit() {
+void OurQueue::discard() {
+    if (recording_) {
+        recording_ = false;
+        if (FAILED(list_->Close())) untracked_ = true;  // never reset a list in an unknown state
+    }
+}
+
+uint64_t OurQueue::submit(const std::atomic<bool>* quit) {
     list_->EndQuery(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, current_ * 2 + 1);
     list_->ResolveQueryData(queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, current_ * 2, 2, readback_.Get(),
                             current_ * 2 * sizeof(uint64_t));
+    recording_ = false;
     if (FAILED(list_->Close())) return 0;
     // A slot's last times are taken before the list that reuses it is sent (its allocator was waited for in begin).
     while (sent_.size() >= kRing) sent_.pop_front();
     ID3D12CommandList* lists[] = {list_.Get()};
     const int64_t at = framegen_paced::clock_ns();
+    if (quit && quit->load()) return 0;  // even Close may have blocked across session shutdown
     queue_->ExecuteCommandLists(1, lists);
-    if (FAILED(queue_->Signal(fence_.Get(), value_ + 1))) return 0;  // (counted only once it went through)
+    if (FAILED(queue_->Signal(fence_.Get(), value_ + 1))) {
+        abandon();
+        return 0;
+    }
     ++value_;
     allocatorValue_[current_] = value_;
     sent_.push_back({value_, at, current_});
@@ -141,7 +156,13 @@ uint64_t OurQueue::submit() {
 }
 
 bool OurQueue::wait(uint64_t value, DWORD ms) {
-    return wait_fence(fence_.Get(), value, ms);
+    return wait_status(value, ms) == FenceStatus::Complete;
+}
+
+FenceStatus OurQueue::wait_status(uint64_t value, DWORD ms) {
+    if (untracked_) return FenceStatus::Failed;
+    const auto status = wait_fence(fence_.Get(), value, ms);
+    return untracked_ ? FenceStatus::Failed : status;
 }
 
 bool OurQueue::take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs) {
@@ -150,7 +171,7 @@ bool OurQueue::take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs) {
 }
 
 bool OurQueue::take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs, uint64_t& value) {
-    if (sent_.empty() || fence_->GetCompletedValue() < sent_.front().value) return false;
+    if (sent_.empty() || done() < sent_.front().value) return false;
     if (framegen_paced::clock_ns() - calAtNs_ > kCalibrateNs) calibrate();
     const Sent s = sent_.front();
     sent_.pop_front();
@@ -169,21 +190,20 @@ bool GameFence::open(ID3D12Device* device) {
 }
 
 uint64_t GameFence::signal(ID3D12CommandQueue* game) {
-    if (!fence_ || !game || FAILED(game->Signal(fence_.Get(), value_ + 1))) return 0;
+    if (untracked_ || !fence_ || !game || FAILED(game->Signal(fence_.Get(), value_ + 1))) {
+        untracked_ = true;  // earlier input copies cannot be retired against a preceding frame's value
+        return 0;
+    }
     return ++value_;
 }
 
 bool GameFence::event(uint64_t value, HANDLE event) {
-    return fence_ && event && SUCCEEDED(fence_->SetEventOnCompletion(value, event));
+    return !untracked_ && fence_ && event && value && value != UINT64_MAX &&
+           fence_->GetCompletedValue() != UINT64_MAX && SUCCEEDED(fence_->SetEventOnCompletion(value, event));
 }
 
 bool GameFence::wait(uint64_t value, DWORD ms) {
-    if (!fence_ || fence_->GetCompletedValue() >= value) return true;
-    const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!e) return false;
-    const bool done = SUCCEEDED(fence_->SetEventOnCompletion(value, e)) && WaitForSingleObject(e, ms) == WAIT_OBJECT_0;
-    CloseHandle(e);
-    return done;
+    return !untracked_ && wait_fence(fence_.Get(), value, ms) == FenceStatus::Complete && !untracked_;
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

@@ -2737,6 +2737,9 @@ set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
 set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
   framegen_paced_d3d12_presenter_refresh_test ${_hookup_tests} framegen_paced_d3d12_flow_test
   PROPERTIES RUN_SERIAL TRUE)
+# Under concurrent WARP load the volumes test intermittently reports extra GPU validation errors
+# on dispatch. Keep validation and its deliberate depth-state error enabled, and run it alone.
+set_tests_properties(vectors_volumes_d3d12_test PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).

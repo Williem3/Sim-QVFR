@@ -14,7 +14,7 @@ namespace simqvfr::mv12 {
 inline constexpr uint64_t kFgLeaseHeld = UINT64_MAX;  // read until a later call names the fence value
 
 // `resource` (a texture framegen_view handed) read on another queue until `fence` reaches `value`: kFgLeaseHeld until a
-// later call, 0 or a null fence free now. A new lease (kFgLeaseHeld) is refused when the entry was written again since
+// matching return on that reader's fence, 0 when unused. Readers may overlap. A new lease is refused on a write since
 // framegen_view handed it (a copy of the next frame came in between): its vectors would go with the wrong frame.
 enum class FgLeaseResult {
     Leased,
@@ -23,7 +23,11 @@ enum class FgLeaseResult {
 };
 // `frame` (optional): the multiview frame the ring entry holds, when leased (the picture's own frame number).
 FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value, uint64_t* frame = nullptr);
-void framegen_leases_end();  // every lease let go (the reader's session ends)
+// Reclaim only returned leases whose reader has retired. Device removal is not retirement.
+inline bool fg_lease_retired(uint64_t held, uint64_t value, uint64_t done) {
+    return !held && done != UINT64_MAX && done >= value;
+}
+void framegen_leases_end();
 
 struct FgLeaseCounts {
     uint64_t leases = 0;     // framegen_lease calls that named a ring texture

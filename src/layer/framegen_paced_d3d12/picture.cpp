@@ -162,7 +162,7 @@ Why input_of(FramePicture& out, Plan& plan, ID3D12Fence* ours, int view, int whi
     if (lease == mv12::FgLeaseResult::Rewritten) return Why::Rewritten;
     if (lease == mv12::FgLeaseResult::Leased) {
         if (view == 0 && which == 0) out.mvFrame = frame;  // (the picture's own frame: its first eye's vectors)
-        out.leased.push_back(from);
+        out.leased.emplace_back(from);
         to = from;
         toState = (D3D12_RESOURCE_STATES)state;
         return Why::Complete;
@@ -235,14 +235,15 @@ Why view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* ours
 }
 
 // One eye of the game's frame: the composed image, the views' vectors, this frame's pose and the one before's.
-Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& layer, const Gathered& mod,
-             const std::vector<PictureUse>& uses, XrTime time, ID3D12Fence* ours, FramePicture& out, Plan& plan) {
+Why take_eye(SessionPicture& sp, PictureHistory& history, int e, const XrCompositionLayerProjection& layer,
+             const Gathered& mod, const std::vector<PictureUse>& uses, XrTime time, ID3D12Fence* ours,
+             FramePicture& out, Plan& plan) {
     const XrCompositionLayerProjectionView& v = layer.views[e];
     Why why = Why::Complete;
     const int use = eye_use(sp, v.subImage, uses, why);
     if (use < 0) return why;
     const EyeRecord now = record_of(v, layer.space, mod.eyes, e, time);
-    const EyeRecord before = std::exchange(sp.record[e], now);
+    const EyeRecord before = std::exchange(history.record[e], now);
 
     const Handed &outer = mod.views[e], &focus = mod.views[2 + e];
     if (!outer.got || !outer.v.width || !outer.v.height) return Why::NoVectors;
@@ -250,18 +251,19 @@ Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& laye
     // Live eyes: a size of its own since the frame before (the view's vectors, or the eye in its swapchain) means the
     // frame before's maps and tones don't fit it: this frame shown twice, the next one moves again.
     const XrRect2Di& rect = v.subImage.imageRect;
-    const bool resized = (sp.viewW[e] && (sp.viewW[e] != outer.v.width || sp.viewH[e] != outer.v.height)) ||
-                         (sp.eyeW[e] && (sp.eyeW[e] != (uint32_t)rect.extent.width ||
-                                         sp.eyeH[e] != (uint32_t)rect.extent.height)) ||
-                         (focus.got && sp.viewW[2 + e] &&
-                          (sp.viewW[2 + e] != focus.v.width || sp.viewH[2 + e] != focus.v.height));
-    sp.viewW[e] = outer.v.width;
-    sp.viewH[e] = outer.v.height;
-    sp.eyeW[e] = (uint32_t)rect.extent.width;
-    sp.eyeH[e] = (uint32_t)rect.extent.height;
+    const bool resized =
+        (history.viewW[e] && (history.viewW[e] != outer.v.width || history.viewH[e] != outer.v.height)) ||
+        (history.eyeW[e] &&
+         (history.eyeW[e] != (uint32_t)rect.extent.width || history.eyeH[e] != (uint32_t)rect.extent.height)) ||
+        (focus.got && history.viewW[2 + e] &&
+         (history.viewW[2 + e] != focus.v.width || history.viewH[2 + e] != focus.v.height));
+    history.viewW[e] = outer.v.width;
+    history.viewH[e] = outer.v.height;
+    history.eyeW[e] = (uint32_t)rect.extent.width;
+    history.eyeH[e] = (uint32_t)rect.extent.height;
     if (focus.got) {
-        sp.viewW[2 + e] = focus.v.width;
-        sp.viewH[2 + e] = focus.v.height;
+        history.viewW[2 + e] = focus.v.width;
+        history.viewH[2 + e] = focus.v.height;
     }
     bool ignore = false;
     {
@@ -269,7 +271,7 @@ Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& laye
         ignore = g.faults.ignoreSizeChange;  // (the planted defect)
     }
     if (resized && !ignore) return Why::SizeChanged;
-    if (!before.time || before.time != sp.lastTime || before.space != now.space) return Why::FirstFrame;
+    if (!before.time || before.time != history.lastTime || before.space != now.space) return Why::FirstFrame;
     const float d[3] = {now.pose.p[0] - before.pose.p[0], now.pose.p[1] - before.pose.p[1],
                         now.pose.p[2] - before.pose.p[2]};
     if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > kRecentreM * kRecentreM) return Why::Jump;
@@ -379,6 +381,7 @@ void lost_to_fault(SessionPicture& sp) {
 // Under sp.m: a free slot and list for the frame's copies. False: none (our queue still reads them, or their copies
 // still run, or another caller's copy is being made). Retired textures whose copy and read are done go here.
 bool reserve_copy(SessionPicture& sp, ID3D12Device* device, ID3D12Fence* ours, Reserved& r) {
+    if (sp.copyUntracked) return false;
     if (sp.reservedSlot >= 0 && sp.recordFaulted) {
         lost_to_fault(sp);
     } else if (sp.reservedSlot >= 0) {  // (not a fault: a second caller while a copy is being made)
@@ -393,6 +396,7 @@ bool reserve_copy(SessionPicture& sp, ID3D12Device* device, ID3D12Fence* ours, R
         return false;
     const uint64_t copied = sp.copyFence->GetCompletedValue();
     const uint64_t read = ours ? ours->GetCompletedValue() : 0;
+    if (copied == UINT64_MAX || read == UINT64_MAX) return false;
     std::erase_if(sp.retired, [&](const SessionPicture::Retired& t) { return t.copied <= copied && t.read <= read; });
     int slotIndex = -1;
     for (int i = 0; i < kCopySlots; ++i) {
@@ -469,10 +473,15 @@ bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     sp.gameList->ResourceBarrier((UINT)back.size(), back.data());
     if (FAILED(sp.gameList->Close())) return false;
     ID3D12CommandList* lists[1] = {sp.gameList.Get()};
+    sp.copyUntracked = true;  // also covers a fault unwinding the driver call
     gameQueue->ExecuteCommandLists(1, lists);
-    gameQueue->Signal(sp.copyFence.Get(), r.value);
+    if (FAILED(gameQueue->Signal(sp.copyFence.Get(), r.value))) {
+        log_line("framegen paced d3d12: input copy Signal failed; no more reuse of the copy slots");
+        return false;
+    }
     for (uint64_t was = sp.copySent.load(); was < r.value && !sp.copySent.compare_exchange_weak(was, r.value);) {
     }
+    sp.copyUntracked = false;
     return true;
 }
 
@@ -650,7 +659,7 @@ void picture_keep_list_for_tests(bool on) {
 
 void FramePicture::give_back() {
     const uint64_t value = read.load();
-    for (ID3D12Resource* r : leased) mv12::framegen_lease(r, ours.Get(), value);
+    for (const auto& r : leased) mv12::framegen_lease(r.Get(), ours.Get(), value);
     leased.clear();
     if (slot) {
         uint64_t was = slot->read.load();
@@ -679,12 +688,15 @@ FramePicture::~FramePicture() {
 }
 
 Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
-                   const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out) {
+                   const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out,
+                   PictureHistory* staged) {
     out.reset();  // (a FramePicture used before gives back its slot and leases first)
     Gathered mod;
     if (!gatherUnderLock) gather(kept, mod);  // (quad.mutex, the mod's call, its textures: before sp.m, never with it)
     std::unique_lock lock(sp.m);
     if (gatherUnderLock) gather(kept, mod);
+    if (staged) *staged = sp;
+    PictureHistory& history = staged ? *staged : static_cast<PictureHistory&>(sp);
     ++sp.counts.frames;
     out.ours = ours;
     Why why = Why::NoComposedEyes;
@@ -696,12 +708,12 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
         kept.each_chain([&](XrSwapchain h) {
             for (size_t i = 0; i < uses.size(); ++i) out.useViews[i] += uses[i].chain->h == h;
         });
-        const Why eye[2] = {take_eye(sp, 0, l, mod, uses, time, ours, out, plan),
-                            take_eye(sp, 1, l, mod, uses, time, ours, out, plan)};
+        const Why eye[2] = {take_eye(sp, history, 0, l, mod, uses, time, ours, out, plan),
+                            take_eye(sp, history, 1, l, mod, uses, time, ours, out, plan)};
         why = input_of_why(eye[1]) > input_of_why(eye[0]) ? eye[1] : eye[0];
         for (int e = 0; e < 2; ++e) out.place[e] = l.views[e].pose.position;
     }
-    sp.lastTime = time;  // (before the copies: a fault in them leaves the history as the frames went)
+    history.lastTime = time;
     if (why == Why::Complete && plan.count) {
         Reserved r;
         bool sent = false;
@@ -725,28 +737,28 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     } else if (why == Why::Complete) {
         ++sp.counts.leased;
     }
-    sp.why = why;
+    history.why = why;
     ++sp.counts.whys[(int)why];
     const Input input = input_of_why(why);
     if (input == Input::Ready) {
         out.moves = armed;
-        const uint64_t n = ++sp.withInputs;
+        const uint64_t n = ++history.withInputs;
         const PictureSettings dumping = picture_settings();
         // framegen_paced_dump: at the start the N-th frame with inputs on; a new value later (live) the next frames
-        if (dumping.dumpFrame != sp.dumpAsked) {
-            sp.dumpAsked = dumping.dumpFrame;
-            sp.dumpFrom = !dumping.dumpFrame ? 0 : n == 1 ? dumping.dumpFrame : n;
-            if (sp.dumpFrom && n > 1)
+        if (dumping.dumpFrame != history.dumpAsked) {
+            history.dumpAsked = dumping.dumpFrame;
+            history.dumpFrom = !dumping.dumpFrame ? 0 : n == 1 ? dumping.dumpFrame : n;
+            if (history.dumpFrom && n > 1)
                 logf(
                     "framegen paced d3d12: dump: asked live (framegen_paced_dump=%llu): the next %u frame(s) with "
                     "inputs written, from frame %llu",
                     (unsigned long long)dumping.dumpFrame, dumping.dumpCount, (unsigned long long)n);
         }
-        out.dump = sp.dumpFrom && n >= sp.dumpFrom && n < sp.dumpFrom + dumping.dumpCount;
+        out.dump = history.dumpFrom && n >= history.dumpFrom && n < history.dumpFrom + dumping.dumpCount;
         out.dumpAt = n;
         ++sp.counts.ready;
-        sp.missingRow = 0;
-        if (++sp.readyRow >= kReadyFrames) sp.ready = true;
+        history.missingRow = 0;
+        if (++history.readyRow >= kReadyFrames) history.ready = true;
         if (!std::exchange(sp.firstLogged, true))
             logf(
                 "framegen paced d3d12: picture: first frame with its inputs: eyes %ux%u, vectors %ux%u (%s), focus "
@@ -757,18 +769,22 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
         return input;
     }
     if (input == Input::Skip) return input;
-    sp.readyRow = 0;
-    sp.missing = input;
-    if (++sp.missingRow >= kMissingFrames) sp.ready = false;
+    history.readyRow = 0;
+    history.missing = input;
+    if (++history.missingRow >= kMissingFrames) history.ready = false;
     return input;
+}
+
+void PictureHistory::forget_inputs() {
+    ready = false;
+    readyRow = missingRow = 0;
+    missing = Input::NoImage;
+    for (EyeRecord& r : record) r = EyeRecord{};
 }
 
 void forget_picture(SessionPicture& sp) {
     std::lock_guard lock(sp.m);
-    sp.ready = false;
-    sp.readyRow = sp.missingRow = 0;
-    sp.missing = Input::NoImage;
-    for (EyeRecord& r : sp.record) r = EyeRecord{};
+    sp.forget_inputs();
 }
 
 bool picture_ready(SessionPicture& sp, Input& missing, Why& why) {

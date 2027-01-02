@@ -112,26 +112,31 @@ struct PictureCounts {
     uint64_t warpSubmissions = 0;
 };
 
-// What the engine keeps for the picture, per session. Lock order: the layer's quad.mutex before `m`; `m` before the
-// engine's g.m and mv12's fg.lock; nothing of the engine's held while it is taken.
-struct SessionPicture {
-    SessionPicture();
-    ~SessionPicture();
-    SessionPicture(const SessionPicture&) = delete;
-    SessionPicture& operator=(const SessionPicture&) = delete;
-
-    std::mutex m;
+// Only accepted frames become predecessors. GPU ownership, poison flags and work counts stay live.
+struct PictureHistory {
     EyeRecord record[2];
     uint32_t viewW[4] = {}, viewH[4] = {}, eyeW[2] = {}, eyeH[2] = {};  // the sizes of the frame before
     XrTime lastTime = 0;  // the game's last frame's
     int readyRow = 0, missingRow = 0;
     Input missing = Input::NoImage;
     Why why = Why::NoComposedEyes;  // the last frame's
-    bool ready = false, misfitLogged = false, notShownLogged = false, formatLogged = false, copyLogged = false,
-         firstLogged = false;
+    bool ready = false;
     uint64_t withInputs = 0;  // game frames with complete inputs (framegen_paced_dump counts them)
     // framegen_paced_dump live: its value when last seen, and the first frame (withInputs) of the dump it asked for
     uint64_t dumpAsked = 0, dumpFrom = 0;
+    void forget_inputs();
+};
+
+// What the engine keeps for the picture, per session. Lock order: the layer's quad.mutex before `m`; `m` before the
+// engine's g.m and mv12's fg.lock; nothing of the engine's held while it is taken.
+struct SessionPicture : PictureHistory {
+    SessionPicture();
+    ~SessionPicture();
+    SessionPicture(const SessionPicture&) = delete;
+    SessionPicture& operator=(const SessionPicture&) = delete;
+
+    std::mutex m;
+    bool misfitLogged = false, notShownLogged = false, formatLogged = false, copyLogged = false, firstLogged = false;
     bool reactiveSaid = false, reactiveLogged = false;  // the reactive mask's lines, once each
     std::array<std::shared_ptr<CopySlot>, kCopySlots> slots;
     // The copies' lists on the game's queue: an allocator each, free once the copy fence (ours, signalled on the game's
@@ -145,6 +150,7 @@ struct SessionPicture {
     Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
     uint64_t copyValue = 0;  // the last reserved (a reservation lost to a fault or refused is never signalled)
     std::atomic<uint64_t> copySent{0};  // the last signalled on the game's queue: what the session's end waits for
+    std::atomic<bool> copyUntracked{false};  // Execute without a proven Signal: keep all affected resources
     // A slot's textures made again on a size change: kept until the game queue's last copy into them and our queue's
     // last read of them have passed.
     struct Retired {
@@ -199,7 +205,7 @@ struct FramePicture {
     std::atomic<uint64_t> read{0};
     // Let go at the end.
     Microsoft::WRL::ComPtr<ID3D12Fence> ours;
-    std::vector<ID3D12Resource*> leased;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> leased;
     std::shared_ptr<CopySlot> slot;
 };
 using FramePicturePtr = std::shared_ptr<FramePicture>;
@@ -213,9 +219,10 @@ struct PictureUse {
 // At the game's xrEndFrame, with no lock of the engine's held: the frame's inputs into `out`. The mod's framegen_view
 // and every touch of its textures run with no lock of ours held either (a fault there leaves none held for good). `uses` the frame's
 // swapchains as the engine found them; `armed` frame generation is on; `ours` our queue's fence; `gameQueue` for a
-// mod's own textures' copies. Returns what the frame had.
+// mod's own textures' copies. With `staged`, the caller publishes the history after its game Signal.
 Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
-                   const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out);
+                   const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out,
+                   PictureHistory* staged = nullptr);
 // (the tests) the controls: the mod's framegen_view called with sp.m held, as before; a copy slot's old texture let
 // go at once on a size change, as before.
 void picture_gather_under_lock_for_tests(bool on);

@@ -216,7 +216,8 @@ void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, u
     if (moved && !failed) p.moved = fraction;
     for (auto& d : sp.dumps) {
         d->submitted(value);
-        d->write_when_done(ours ? ours->GetCompletedValue() : 0);  // (once each: a diagnostic's file writes)
+        const uint64_t done = ours ? ours->GetCompletedValue() : 0;
+        if (done != UINT64_MAX) d->write_when_done(done);
     }
     std::lock_guard lock(sp.m);
     sp.counts.drawn += (uint64_t)moved;
@@ -317,13 +318,17 @@ void release_picture(SessionPicture& sp) {
     // The copies on the game's queue done first, by their own fence (not by the engine's wait for the game's fence):
     // the last one signalled, never a reserved value no Signal followed (a fault, a refused list): that one never comes.
     const uint64_t sent = sp.copySent.load();
-    bool done = !sp.copyFence || sp.copyFence->GetCompletedValue() >= sent;
-    if (!done) {
+    const auto retired = [&] {
+        return !sp.copyUntracked &&
+               (!sp.copyFence || mv12::fg_lease_retired(0, sent, sp.copyFence->GetCompletedValue()));
+    };
+    bool done = retired();
+    if (!done && !sp.copyUntracked && sp.copyFence->GetCompletedValue() != UINT64_MAX) {
         const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (event && SUCCEEDED(sp.copyFence->SetEventOnCompletion(sent, event)))
             WaitForSingleObject(event, kCopyWaitMs);
         if (event) CloseHandle(event);
-        done = sp.copyFence->GetCompletedValue() >= sent;
+        done = retired();
     }
     if (!done) {
         const uint64_t reached = sp.copyFence->GetCompletedValue();
@@ -347,6 +352,7 @@ void release_picture(SessionPicture& sp) {
     sp.copyFence.Reset();
     sp.copyValue = 0;
     sp.copySent = 0;
+    sp.copyUntracked = false;  // untracked copies, if any, now belong to abandoned_copies()
     // (a dump still writing its files isn't joined here, under the picture's lock, within the session's end: kept for
     // the process, its writer finishes on its own)
     for (auto& d : sp.dumps)

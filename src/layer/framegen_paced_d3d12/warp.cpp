@@ -972,6 +972,13 @@ bool Warp::ready(ID3D12Device* device) {
     return true;
 }
 
+ID3D12PipelineState* Warp::existing_unorm_pso_for_tests() const {
+    // Draw counts survive pipeline recreation and cannot identify a specific command list.
+    if (impl_->failed || !impl_->counts.drawn || impl_->warps.size() != 1) return nullptr;
+    const auto& entry = impl_->warps.front();
+    return entry.format == DXGI_FORMAT_R8G8B8A8_UNORM ? entry.pso.Get() : nullptr;
+}
+
 void Warp::use_sharp(bool on) {
     impl_->sharp = on;
 }

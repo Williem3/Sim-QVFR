@@ -50,12 +50,17 @@ class FakeFrames12 {
     std::atomic<bool> hang{false};              // xrWaitFrame does not return
     std::atomic<bool> hangBegin{false};         // xrBeginFrame does not return
     std::atomic<bool> hangEnd{false};           // xrEndFrame does not return
+    std::atomic<int> blockedCall{-1};
     std::atomic<int64_t> offFrom{0}, offTo{0};  // slots with shouldRender false (the headset off its head)
 
     XrResult wait(XrFrameState* st) {
         std::unique_lock lock(m_);
         if (inFlight_++) ++violations;
-        cv_.wait(lock, [&] { return !waited_ && !hang; });
+        cv_.wait(lock, [&] {
+            if (hang) blockedCall = 0;
+            return !waited_ && !hang;
+        });
+        if (blockedCall == 0) blockedCall = -1;
         int64_t j = lastSlot_ + 1;
         while (now() > time_of(j) + period_ / 2) ++j;
         lastSlot_ = j;
@@ -83,7 +88,9 @@ class FakeFrames12 {
         }
         if (blocks_ == Blocks::InBegin) hold_until(start_ + std::chrono::nanoseconds(at));
         std::unique_lock lock(m_);
+        if (hangBegin) blockedCall = 1;
         cv_.wait(lock, [&] { return !hangBegin; });
+        if (blockedCall == 1) blockedCall = -1;
         waited_ = false;
         cv_.notify_all();
         if (begun_) {
@@ -95,12 +102,15 @@ class FakeFrames12 {
     }
     XrResult end() {
         std::unique_lock lock(m_);
-        cv_.wait(lock, [&] { return !hangEnd; });
+        // Check call order at entry. A planted hang can return after the session itself has ended.
         if (!begun_) {
             ++violations;
             return XR_ERROR_CALL_ORDER_INVALID;
         }
         begun_ = false;
+        if (hangEnd) blockedCall = 2;
+        cv_.wait(lock, [&] { return !hangEnd; });
+        if (blockedCall == 2) blockedCall = -1;
         return XR_SUCCESS;
     }
     void end_session() {
@@ -240,12 +250,18 @@ struct FakeXr12 {
     ComPtr<ID3D12CommandQueue> own;
     ComPtr<ID3D12CommandAllocator> alloc;
     ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence, stall;
+    ComPtr<ID3D12Fence> fence, stall, bindingDrain;
     ComPtr<ID3D12Resource> readback;
-    uint64_t fenceValue = 0, stallValue = 0;
+    uint64_t fenceValue = 0, stallValue = 0, drainValue = 0;
     uint64_t nextHandle = 0x2000;
     int chainErrors = 0, sessions = 0, refused = 0;
+    XrResult releaseResult = XR_SUCCESS;  // return an error after relinquishing the real index
+    int releaseCalls = 0;
     bool readBack = true;
+    bool awaitProjection = false;  // history fixture only: measure pixel reads after the cold draw retires
+    int projectionWaits = 0, projectionOver5s = 0;
+    int64_t projectionTotalUs = 0, projectionMaxUs = 0;
+    std::condition_variable shownChanged;
     UINT readRowW = 0, readRowY = 0;  // a row of the left eye read back too (at most 1024 texels)
     // Each call of the frame loop and the images (the presenter's and its helper's) counted by whether it came inside the
     // presenter's runtime-call mark; null: not counted.
@@ -263,7 +279,7 @@ struct FakeXr12 {
     int readTimeouts = 0, destroyedBusy = 0;
     void (*timeoutControl)(FakeXr12&) = nullptr;
     std::mutex releaseGuard;
-    bool controlArmed = false;
+    bool controlArmed = false, heldRead = false;
     ReadOrder controlOrder;
     uint64_t controlBinding = 0;
     HRESULT controlWait = E_PENDING;
@@ -280,6 +296,18 @@ struct FakeXr12 {
         if (wait_value(fence.Get(), lastRead, 5000, what, &timedOut)) return true;
         if (!timedOut) read_failure(what);
         ++readTimeouts;
+        if (controlArmed && !timeoutControl && !heldRead) {
+            // The matching timeout can only be observed before the same planted Wait is released.
+            std::lock_guard lock(releaseGuard);
+            const auto done = fence->GetCompletedValue(), released = stall->GetCompletedValue();
+            heldRead = released == 0 && controlOrder.matches(readSubmissions, lastRead, done);
+            std::printf(
+                "  held_queue read: armed=%d wait_hr=0x%08lX stall=%llu/%llu read=%llu/%llu "
+                "boundary=%llu binding=%llu ordered=%d\n",
+                controlArmed, (unsigned long)controlWait, (unsigned long long)released,
+                (unsigned long long)controlTarget, (unsigned long long)done, (unsigned long long)lastRead,
+                (unsigned long long)controlOrder.boundary, (unsigned long long)controlOrder.binding, heldRead);
+        }
         return false;
     }
     template <class Reset>
@@ -293,7 +321,7 @@ struct FakeXr12 {
             reset_read([](ID3D12CommandAllocator* a) { return a->Reset(); }) != ReadReset::Done ||
             FAILED(list->Reset(alloc.Get(), nullptr)))
             read_failure(": queue ordering or allocator/list reset");
-        if (timeoutControl) controlBinding = fenceValue;
+        if (controlArmed) controlBinding = fenceValue;
         ++listResets;
         return true;
     }
@@ -348,19 +376,23 @@ struct FakeXr12 {
             FAILED(
                 dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) ||
             FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+            FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&bindingDrain))) ||
             FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stall))))
             return XR_ERROR_RUNTIME_FAILURE;
         // A replacement allocator and fence have no previous submission on this session.
-        lastRead = 0;
+        lastRead = drainValue = 0;
         submittedAllocator = nullptr;
         readGuard = {};
         listResets = readSubmissions = 0;
-        controlArmed = false;
+        controlArmed = heldRead = false;
+        controlWait = E_PENDING;
+        controlTarget = 0;
+        controlMs = 0;
         controlOrder = {};
         controlBinding = 0;
         alloc->SetName(L"the fake runtime's read-back allocator");
         list->SetName(L"the fake runtime's read-back list");
-        list->Close();
+        if (FAILED(list->Close())) read_failure(": initial list close");
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC rd{};
@@ -369,18 +401,23 @@ struct FakeXr12 {
         rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                     IID_PPV_ARGS(&readback));
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&readback))))
+            read_failure(": read-back buffer creation");
         *s = (XrSession)(uintptr_t)nextHandle++;
         ++sessions;
         return XR_SUCCESS;
     }
     void destroy_session() {
         std::lock_guard lock(m);
-        if (own && fence) {
-            own->Signal(fence.Get(), ++fenceValue);
-            wait_value(fence.Get(), fenceValue, 5000, ": the fake runtime's session end, our queue");
-        }
+        // Only our queue can reach this value. A failed drain must not release its allocator or list.
+        if ((!own && (list || alloc)) ||
+            (own && (!fence || FAILED(own->Signal(fence.Get(), ++fenceValue)) ||
+                     !wait_value(fence.Get(), fenceValue, 5000, ": the fake runtime's session end, our queue") ||
+                     fence->GetCompletedValue() != fenceValue)))
+            read_failure(": session end before read-back retirement");
+        // A session may also end with live chains. Keep their images just as for an explicit destroy.
+        for (Chain& c : chains) graveyard.push_back(std::move(c));
         chains.clear();
         list.Reset(), alloc.Reset(), own.Reset(), binding.Reset(), dev.Reset();
     }
@@ -404,6 +441,23 @@ struct FakeXr12 {
             if (info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
                 image_of(reinterpret_cast<const XrCompositionLayerQuad*>(info->layers[i])->subImage.swapchain);
             if (info->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION || !readBack) continue;
+            if (awaitProjection) {
+                const auto start = std::chrono::steady_clock::now();
+                const bool complete =
+                    SUCCEEDED(binding->Signal(bindingDrain.Get(), ++drainValue)) &&
+                    wait_value(bindingDrain.Get(), drainValue, 15000, ": history projection completion");
+                const auto duration = std::chrono::steady_clock::now() - start;
+                const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+                ++projectionWaits;
+                projectionTotalUs += us;
+                projectionMaxUs = std::max(projectionMaxUs, us);
+                if (duration >= std::chrono::seconds(5) || !complete) {
+                    projectionOver5s += duration >= std::chrono::seconds(5);
+                    std::printf("  history projection %d: render_wait_us=%lld completed=%d\n", projectionWaits,
+                                (long long)us, complete);
+                }
+                if (!complete) read_failure(": history projection did not complete");
+            }
             auto p = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
             if (p->viewCount) f.poseX = p->views[0].pose.position.x;
             for (int e = 0; e < 2; ++e)
@@ -414,6 +468,7 @@ struct FakeXr12 {
                     f.row = read_row(t, (UINT)p->views[0].subImage.imageRect.offset.x, readRowY, readRowW);
         }
         shown.push_back(f);
+        if (awaitProjection) shownChanged.notify_all();
         if (stallEvery && ++ends % stallEvery == 0) stall_ours();
         return r;
     }
@@ -448,11 +503,13 @@ struct FakeXr12 {
     XrResult destroy_swapchain(XrSwapchain h) {
         std::lock_guard lock(m);
         if (!of(h)) return XR_ERROR_HANDLE_INVALID;
-        // The runtime may still be reading it for a frame of ours: wait for our queue first, as a compositor does.
-        if (binding) {
-            binding->Signal(fence.Get(), ++fenceValue);
-            if (!wait_value(fence.Get(), fenceValue, 5000, ": a swapchain's destroy, our queue"))
-                ++destroyedBusy;  // (destroyed while our queue still has work)
+        // The binding's drain must never advance the read-back allocator's fence past an outstanding copy.
+        bool timedOut = false;
+        if (!binding || !bindingDrain || FAILED(binding->Signal(bindingDrain.Get(), ++drainValue)))
+            read_failure(": swapchain drain signal");
+        if (!wait_value(bindingDrain.Get(), drainValue, 5000, ": a swapchain's destroy, our queue", &timedOut)) {
+            if (!timedOut) read_failure(": swapchain drain failed");
+            ++destroyedBusy;
         }
         destroyed.push_back(h);
         // Its images kept alive (a test that destroys one too early must count it, not crash on it): any later use of
@@ -460,6 +517,8 @@ struct FakeXr12 {
         for (Chain& c : chains)
             if (c.h == h) graveyard.push_back(std::move(c));
         std::erase_if(chains, [&](const Chain& x) { return x.h == h || x.h == XR_NULL_HANDLE; });
+        // Even the early-release control observes the defect at release, not by timing out this drain.
+        if (timedOut) read_failure(": swapchain binding still busy at destroy after 5 s (images retained)");
         return XR_SUCCESS;
     }
     XrResult list_images(XrSwapchain h, uint32_t capacity, uint32_t* count, XrSwapchainImageBaseHeader* to) {
@@ -503,7 +562,8 @@ struct FakeXr12 {
         if (c->acquired < 0 || !c->waited) ++chainErrors;
         c->last = c->acquired;
         c->acquired = -1;
-        return XR_SUCCESS;
+        ++releaseCalls;
+        return releaseResult;
     }
 
   private:
@@ -585,25 +645,28 @@ struct FakeXr12 {
     }
   public:
     // Our queue held up for a while, as a long pass of the game would: copies on it are late.
-    void stall_ours(bool releaseAtEnd = false) {
+    void stall_ours(bool releaseAtEnd = false, bool trackHold = false) {
         const HRESULT queued = binding->Wait(stall.Get(), ++stallValue);
-        if (timeoutControl) {
+        const bool track = trackHold || timeoutControl;
+        if (track) {
             std::lock_guard lock(releaseGuard);
             controlWait = queued;
             controlTarget = stallValue;
             controlMs = stallMs;
+            heldRead = false;
             controlOrder = {readSubmissions, 0, lastRead, fenceValue, 0, 0};
             controlArmed = SUCCEEDED(queued) && stallMs == 6000 && stallValue == 1;
+            if (FAILED(queued)) read_failure(": queue hold");
         }
         if (releaseAtEnd) return;
         ComPtr<ID3D12Fence> f = stall;
         const uint64_t v = stallValue;
         const int ms = stallMs;
-        stallers.emplace_back([guard = timeoutControl ? &releaseGuard : nullptr, f, v, ms] {
+        stallers.emplace_back([guard = track ? &releaseGuard : nullptr, f, v, ms] {
             Sleep((DWORD)ms);
             if (guard) {
                 std::lock_guard lock(*guard);
-                f->Signal(v);
+                if (FAILED(f->Signal(v))) read_failure(": queue release");
             } else {
                 f->Signal(v);
             }

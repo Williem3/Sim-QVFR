@@ -457,6 +457,7 @@ struct Seen {
     float jx = 0, jy = 0;
     bool reset = false;
     int frame = 0;
+    bool brightDraw = false;
 };
 std::vector<Seen> seen;
 int seenFrame = 0;
@@ -511,7 +512,7 @@ bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     ComPtr<ID3D11RenderTargetView> rtv;
-    device->CreateRenderTargetView(e.output, nullptr, &rtv);
+    if (FAILED(device->CreateRenderTargetView(e.output, nullptr, &rtv))) return false;
     if (fakeMode == 0 || !fakeGpu) {
         context->ClearRenderTargetView(rtv.Get(), kResult);
         return true;
@@ -566,6 +567,7 @@ bool fake_evaluate(ID3D11DeviceContext* context, const up::testing::Eval& e) {
     dc->Draw(3, 0);
     if (FAILED(dc->FinishCommandList(FALSE, &list))) return false;
     context->ExecuteCommandList(list.Get(), TRUE);
+    if (fakeMode == 3) seen.back().brightDraw = true;
     return true;
 }
 
@@ -699,6 +701,15 @@ int SIM_QVFR_TEST_MAIN() {
     ComPtr<ID3D11Texture2D> atlas;  // the last frame's atlas (0.9.12: its focus picture read)
     float atlasUv[4][4] = {};
     uint64_t locateDiffer = 0;  // locates of one frame given different jitters
+    // Six extra passes use W3's transfer. Don't offer W4 a structural chain until the fake has actually
+    // drawn all four views in one frame and that frame's GPU event has completed.
+    constexpr auto startup_passes = [](int target, unsigned drawn, bool done) {
+        return drawn == 15 && done ? target : 6;
+    };
+    static_assert(startup_passes(2, 0, true) == 6 && startup_passes(2, 7, true) == 6 &&
+                  startup_passes(2, 15, false) == 6 && startup_passes(2, 15, true) == 2);
+    unsigned brightDrawn = 0;
+    bool brightDone = false;
     // One frame as the layer plays it: the locate (the views noted, then jittered), the game's frame from the jittered
     // FOV, xrEndFrame (the helpers' frame boundaries, the mod's frame_end, the compose, frame generation's asks).
     const auto frame = [&](Game& gm) {
@@ -743,10 +754,30 @@ int SIM_QVFR_TEST_MAIN() {
         host.d3d11_hooks_bypass(0);
         ComPtr<ID3D11Query> done;
         const D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+        bool gpuDone = false;
         if (SUCCEEDED(gpu.d->CreateQuery(&qd, &done))) {
             gpu.c->End(done.Get());
             BOOL finished = FALSE;
-            while (gpu.c->GetData(done.Get(), &finished, sizeof(finished), 0) == S_FALSE) Sleep(0);
+            HRESULT hr;
+            while ((hr = gpu.c->GetData(done.Get(), &finished, sizeof(finished), 0)) == S_FALSE) Sleep(0);
+            gpuDone = hr == S_OK && finished;
+        }
+        if (fakeMode == 3) {
+            brightDrawn = 0;
+            brightDone = gpuDone;
+            for (const Seen& x : seen) {
+                if (!x.brightDraw || x.frame != seenFrame || x.view < 0 || x.view >= 4 ||
+                    (brightDrawn & (1u << x.view))) {
+                    brightDone = false;
+                    break;
+                }
+                brightDrawn |= 1u << x.view;
+            }
+            if (!brightDone || (gm.extras != 6 && brightDrawn != 15)) {
+                std::printf("    W4 bright frame=%d extras=%d mask=%x GPU done=%d\n", seenFrame, gm.extras, brightDrawn,
+                            int(gpuDone));
+                check(false, "W4 needs successful fake draws and four completed outputs on every target frame");
+            }
         }
     };
     char what[700];
@@ -969,6 +1000,21 @@ int SIM_QVFR_TEST_MAIN() {
         gm.W = W;
         gm.H = H;
         const bool made = gm.make();
+        if (fakeMode == 3) {
+            gm.extras = startup_passes(extras, 0, false);  // never inherit the previous session's outputs
+            int cold = 0;
+            while (gm.extras == 6 && cold < 120) {
+                ++cold;
+                head[0] += 0.01f;
+                seen.clear();
+                frame(gm);
+                gm.extras = startup_passes(extras, brightDrawn, brightDone);
+            }
+            std::printf("    W4 bright startup target=%d cold=%d mask=%x done=%d\n", extras, cold, brightDrawn,
+                        int(brightDone));
+            check(gm.extras == extras, "four completed 1.25x outputs before W4's first structural frame");
+            gm.extras = extras;  // keep the entire target run even on a failed startup
+        }
         for (int f = 0; f < 120; ++f) {  // (the eye order learned, the service started, W4's chain seen)
             head[0] += 0.01f;
             seen.clear();
@@ -1115,8 +1161,9 @@ int SIM_QVFR_TEST_MAIN() {
             what, sizeof(what),
             "W4's check with the eye upscaled in place (1-3 extra passes by structure): %zu chains proven, %zu "
             "refused, the check's line names the upscaled scene: %s; control (ac_w4_check_resolve=1, the "
-            "game's resolve replayed): %zu refused, %zu proven -> FAIL as it must",
-            proven, refused, upLine ? "yes" : "NO", ctlRefused, ctlProven);
+            "game's resolve replayed): %zu refused, %zu proven -> %s",
+            proven, refused, upLine ? "yes" : "NO", ctlRefused, ctlProven,
+            ctlRefused >= 1 && ctlProven == 0 ? "FAIL as it must" : "CHECK (unexpected control verdict)");
         std::printf("    %s\n", what);
         check(proven >= 3 && refused == 0 && upLine && ctlRefused >= 1 && ctlProven == 0, what);
     }
