@@ -432,5 +432,8 @@ void set_msaa_depth_fill_own_list(bool on) {
                 : "at the producer's draw, as before",
              on ? 1 : 0);
 }
+void set_msaa_depth_room_for_tests(ID3D12Resource* depth) {
+    impl::msaaDepthRoom.store(depth);
+}
 
 }  // namespace simqvfr::mv12

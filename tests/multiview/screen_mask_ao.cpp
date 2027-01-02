@@ -293,6 +293,11 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
         changed0, changed0 == 0 ? "FAIL as it must" : "CHECK (named without a change)");
     check(changedOk && changed0 == 0,
           "screen masks: the texture behind a mask index named again when it changes, never while it stays");
+    MaskCase aa;  // ACE's under MSAA, its lists recorded apart
+    aa.msaa = true;
+    const MaskRun msaa = screen_mask_run(r, errors, aa);
+    aa.fillOwnList = false;
+    const MaskRun msaaBefore = screen_mask_run(r, errors, aa);
     MaskCase nr;
     nr.nonRoomDepth = true;
     const MaskRun nonRoom = screen_mask_run(r, errors, nr);
@@ -618,6 +623,28 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
           "eyes, from our producer twin's slice 1 through the index's table slot; the eyes untouched");
     check(off.focusWrong > 0 && off.magnifiedWrong == 0 && off.eyesWrong == 0 && off.errors == 0,
           "screen masks: control, the masks off magnify the eye's mask in the focus views (the edge off)");
+    const bool msaaPass = good(msaa) && msaa.refused == 0;
+    std::printf(
+        "d3d12 multiview gate screen masks msaa: the producer's depth made by a compute pass on a list not submitted "
+        "yet, refused=%llu producer_draws=%llu focus_wrong=%d of %u eyes_wrong=%d edge_world=%.5f,%.5f debug_errors=%d "
+        "-> %s\n",
+        static_cast<unsigned long long>(msaa.refused), static_cast<unsigned long long>(msaa.counts.producerDraws),
+        msaa.focusWrong, msaa.pixels, msaa.eyesWrong, msaa.edge[0], msaa.edge[1], msaa.errors,
+        msaaPass ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf(
+        "d3d12 multiview gate screen masks msaa control: filled only from the producer's list, refused=%llu "
+        "focus_wrong=%d magnified_wrong=%d debug_errors=%d -> %s\n",
+        static_cast<unsigned long long>(msaaBefore.refused), msaaBefore.focusWrong, msaaBefore.magnifiedWrong,
+        msaaBefore.errors, msaaBefore.focusWrong > 0 ? "FAIL as it must" : "CHECK (the control passed)");
+    std::printf("     log: %s\n     log: %s\n", log_last("MSAA depth fill in its writer's list").c_str(),
+                log_last("NOT filled, the producer refused").c_str());
+    check(msaaPass,
+          "screen masks: under MSAA the producer's depth gets its focus views in the list that writes it "
+          "(ace_msaa_depth_fill_own_list), whatever list "
+          "the producer is on; the focus views' mask edge at its analytic position, the eyes untouched");
+    check(
+        msaaBefore.refused > 0 && msaaBefore.focusWrong > 0 && msaaBefore.magnifiedWrong == 0 && msaaBefore.errors == 0,
+        "screen masks: control, under MSAA without it the producer is refused and the eye's mask magnified");
     std::printf(
         "d3d12 multiview gate screen masks other index control: the material's index changed to another (a second "
         "pass, "

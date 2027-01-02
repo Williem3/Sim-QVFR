@@ -57,10 +57,19 @@ inline bool mvl_depth_writer(bool readsMsDepth, uint32_t samples, uint32_t mips,
 inline bool mvl_room_takes_fill(uint32_t state, bool inWriter) {
     return state == kMvlStateCopyDest || !(state & ~kMvlStateGenericRead) || (inWriter && state == kMvlStateUav);
 }
-// A producer reads slice 1 as filled when its writer filled that very room this frame.
+// A producer reads slice 1 as filled when its writer filled that very room this frame or in the two before. ACE records
+// its lists on several threads: a producer's list is often recorded before the writer's of the same frame, which fills
+// it too and is submitted first. Only this frame's fill taken, most of them were refused, other ones each time.
+inline constexpr uint64_t kMvlWriterFrames = 2;
 inline bool mvl_filled_by_writer(bool on, const void* room, const void* writerRoom, uint64_t writerFrame,
                                  uint64_t frame) {
-    return on && room && room == writerRoom && writerFrame == frame;
+    return on && room && room == writerRoom && writerFrame + kMvlWriterFrames >= frame;
+}
+// A stale slice 1 of the multisampled depth refuses the fill in a producer's list only. Freshness goes by the order of
+// recording: with the depth's own draws recorded on other threads it says nothing about what the writer's dispatch
+// reads on the GPU, and there the game's own dispatch has just read that depth.
+inline bool mvl_stale_refuses(bool stale, bool inWriter) {
+    return stale && !inWriter;
 }
 
 }  // namespace simqvfr::mv12
