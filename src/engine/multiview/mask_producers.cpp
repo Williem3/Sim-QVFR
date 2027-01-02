@@ -465,7 +465,8 @@ std::atomic<bool> maskDepthFillOn{true};  // (the tests' control: off reads the 
 // [experiment] ace_msaa_depth_fill_own_list (live, 0 by default): the fill made in the list that writes the depth room
 // from the multisampled depth, right after that dispatch, where both slice-1 states are exact in that list (at the
 // producer's draw they are carried from another list, often not exactly: start 13 refused 100-140 a second). The
-// producer then reads slice 1 as filled when its writer filled it this frame. (recon: framegen/ace-msaa-vectors)
+// producer then reads slice 1 as filled when its writer filled it this frame or just before (mvl_filled_by_writer).
+// (recon: framegen/ace-msaa-vectors)
 std::atomic<bool> depthFillOwnList{false};
 std::atomic<ID3D12Resource*> ownListRoom{nullptr};
 std::atomic<uint64_t> ownListFrame{0}, ownListFills{0}, ownListRefused{0};
@@ -481,9 +482,10 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
                why = "focus textures in use (the MSAA depth fill isn't made for them yet)", false;
     // (no barrier, dispatch or copy of ours inside a render pass; nor on a texture the draw has bound as a target)
     if (s.renderPass) return why = "inside a render pass", false;
-    if (s.dsRoomResource == msDepth || s.dsRoomResource == r)
+    // (after its writer's dispatch a target still bound from the pass before is unused, no longer in its write state)
+    if (!inWriter && (s.dsRoomResource == msDepth || s.dsRoomResource == r))
         return why = "the multisampled depth or the room bound as the draw's depth target", false;
-    for (uint32_t i = 0; i < s.targetRoomsN; ++i)
+    for (uint32_t i = 0; !inWriter && i < s.targetRoomsN; ++i)
         if (s.targetRooms[i] == r || s.targetRooms[i] == msDepth)
             return why = "the room bound as one of the draw's render targets", false;
     if (!geometry_now(g) || !g.focusW || !g.focusH) return why = "no focus geometry yet", false;
@@ -494,7 +496,8 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
         AcquireSRWLockShared(&freshLock);
         if (const auto it = freshness.find(msDepth); it != freshness.end()) w = it->second;
         ReleaseSRWLockShared(&freshLock);
-        if (slice1_stale(w)) return why = "the multisampled depth's own slice 1 is stale", false;
+        if (mvl_stale_refuses(slice1_stale(w), inWriter))
+            return why = "the multisampled depth's own slice 1 is stale", false;
     }
     const D3D12_RESOURCE_DESC rd = real_desc(r);
     const UINT w = std::min<UINT>(2 * g.focusW, static_cast<UINT>(rd.Width)), h = std::min<UINT>(g.focusH, rd.Height);
@@ -677,7 +680,7 @@ bool mask_producer_room(List* l, ListState& s, ID3D12Resource* r, uint32_t bindi
     if (read == ProducerRead::kFillFromMsDepth && !maskDepthFillOn.load(std::memory_order_relaxed))
         read = ProducerRead::kSlice1, verdict = "the fill off (the tests' control): its stale slice 1 read";
     const char* fillWhy = nullptr;
-    // (filled this frame in its writer's list: read as it is now; ace_msaa_depth_fill_own_list)
+    // (filled in its writer's list: read as it is now; ace_msaa_depth_fill_own_list)
     const bool byWriter =
         read == ProducerRead::kFillFromMsDepth &&
         mvl_filled_by_writer(depthFillOwnList.load(std::memory_order_relaxed), r,

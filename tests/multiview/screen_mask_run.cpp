@@ -6,6 +6,141 @@
 
 namespace mv12test {
 
+namespace {
+
+// The multisampled depth of MaskCase::msaa, on a list of its own: a per-eye depth-only scene pass (the depth the
+// single-sample case draws, out of SV_Depth), then sample 0 written into the producer's depth by a compute pass.
+struct MsaaDepth {
+    static constexpr UINT kViews = 200, kSamples = 4;  // (its two views in the bound heap; every adapter has 4 samples)
+    ComPtr<ID3D12Resource> depth;
+    ComPtr<ID3D12DescriptorHeap> dsvs;
+    ComPtr<ID3D12RootSignature> graphicsRoot, computeRoot;
+    ComPtr<ID3D12PipelineState> draw, resolve;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+
+    bool make(Run& r, ID3D12RootSignature* depthRoot, const std::vector<uint8_t>& quadVs, ID3D12Resource* single) {
+        constexpr char kDepthPs[] = R"(
+cbuffer E : register(b0) { float4 eye; };
+float main(float4 pos : SV_Position) : SV_Depth {
+    const float x = pos.x >= eye.x ? pos.x - eye.x : pos.x;
+    return 0.5 + 0.5 * (x / eye.x * 2 - 1);
+})";
+        constexpr char kResolveCs[] = R"(
+Texture2DMS<float> ms : register(t0);
+RWTexture2D<float> o : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { o[id.xy] = ms.Load(int2(id.xy), 0); }
+)";
+        std::string err;
+        const auto ps = dxil::compile_hlsl(kDepthPs, {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        const auto cs = dxil::compile_hlsl(kResolveCs, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        graphicsRoot = depthRoot;
+        const D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                                  {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+        D3D12_ROOT_PARAMETER table{};
+        table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        table.DescriptorTable = {2, ranges};
+        const auto blob = serialize({1, &table, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+        r.device->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&computeRoot));
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC g{};
+        g.pRootSignature = depthRoot;
+        g.VS = {quadVs.data(), quadVs.size()};
+        g.PS = {ps.data(), ps.size()};
+        g.SampleMask = UINT_MAX;
+        g.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        g.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        g.RasterizerState.DepthClipEnable = TRUE;
+        g.DepthStencilState.DepthEnable = TRUE;
+        g.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        g.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        g.SampleDesc.Count = kSamples;
+        r.device->CreateGraphicsPipelineState(&g, IID_PPV_ARGS(&draw));
+        D3D12_COMPUTE_PIPELINE_STATE_DESC c{};
+        c.pRootSignature = computeRoot.Get();
+        c.CS = {cs.data(), cs.size()};
+        r.device->CreateComputePipelineState(&c, IID_PPV_ARGS(&resolve));
+        const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC d = single->GetDesc();
+        d.DepthOrArraySize = 1;  // (as the game asks: ours adds the slice)
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R32_TYPELESS;
+        d.SampleDesc.Count = kSamples;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE clear{};
+        clear.Format = DXGI_FORMAT_D32_FLOAT;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear,
+                                          IID_PPV_ARGS(&depth));
+        const D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+        r.device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&dsvs));
+        r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+        if (!draw || !resolve || !depth || !dsvs || !alloc) return false;
+        D3D12_DEPTH_STENCIL_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_D32_FLOAT;
+        v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        r.device->CreateDepthStencilView(depth.Get(), &v, dsvs->GetCPUDescriptorHandleForHeapStart());
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+        return list && SUCCEEDED(list->Close());
+    }
+    void views(Run& r, ID3D12DescriptorHeap* heap, UINT inc, ID3D12Resource* single) {
+        D3D12_CPU_DESCRIPTOR_HANDLE at = heap->GetCPUDescriptorHandleForHeapStart();
+        at.ptr += SIZE_T{kViews} * inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC s{};
+        s.Format = DXGI_FORMAT_R32_FLOAT;
+        s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        r.device->CreateShaderResourceView(depth.Get(), &s, at);
+        at.ptr += inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = DXGI_FORMAT_R32_FLOAT;
+        u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        r.device->CreateUnorderedAccessView(single, nullptr, &u, at);
+    }
+    // One frame's list, closed and not submitted. `single` comes as a render target and is left for the producer.
+    void record(ID3D12DescriptorHeap* heap, UINT inc, ID3D12Resource* single) {
+        alloc->Reset();
+        ID3D12GraphicsCommandList* l = list.Get();
+        l->Reset(alloc.Get(), nullptr);
+        l->SetDescriptorHeaps(1, &heap);
+        const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvs->GetCPUDescriptorHandleForHeapStart();
+        l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
+        l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l->SetPipelineState(draw.Get());
+        l->SetGraphicsRootSignature(graphicsRoot.Get());
+        const float eyeW[4] = {float(kEye), 0, 0, 0};
+        l->SetGraphicsRoot32BitConstants(0, 4, eyeW, 0);
+        l->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        for (UINT e = 0; e < 2; ++e) {
+            const D3D12_VIEWPORT v{float(e * kEye), 0, float(kEye), float(kEye), 0, 1};
+            const D3D12_RECT sc{LONG(e * kEye), 0, LONG((e + 1) * kEye), LONG(kEye)};
+            l->RSSetViewports(1, &v);
+            l->RSSetScissorRects(1, &sc);
+            l->DrawInstanced(12, 1, 0, 0);  // (12 vertices: a scene draw)
+        }
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Transition = {depth.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        b[1].Transition = {single, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        l->ResourceBarrier(2, b);
+        l->SetPipelineState(resolve.Get());
+        l->SetComputeRootSignature(computeRoot.Get());
+        D3D12_GPU_DESCRIPTOR_HANDLE table = heap->GetGPUDescriptorHandleForHeapStart();
+        table.ptr += UINT64{kViews} * inc;
+        l->SetComputeRootDescriptorTable(0, table);
+        l->Dispatch((kAtlasW + 7) / 8, (kEye + 7) / 8, 1);
+        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        l->ResourceBarrier(2, b);
+        l->Close();
+    }
+};
+
+}  // namespace
+
 // ---- focus screen masks on ACE's chain-off frame (WARP, real hooks, the debug layer) ----
 // Each frame: a per-eye depth pass (a scene draw: 12 vertices) writing 0.5 + 0.5 x the eye's NDC x; a deferred-shadows
 // shaped producer (a per-eye full-screen pass: TEXCOORD x k + c reads that depth, the world position rebuilt with an
@@ -23,6 +158,7 @@ MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, c
     mv::set_screen_masks(mc.on);
     mv::set_mask_writers(mc.writers);
     mv::set_tail_wanted(mc.tail);
+    mv::set_msaa_depth_fill_own_list(mc.msaa && mc.fillOwnList);
     mv::set_focus_textures(mc.focusTextures);
     mv::focus_textures_settle_ms(0);
     mv::focus_textures_scale_off(mc.scaleOff);
@@ -190,8 +326,20 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
     if (mc.dump) mv::live_eyes_for_tests(true);  // (the game's buffers seen made, as in a game started with it on)
     ComPtr<ID3D12Resource> depthRoom, maskRoom, colourRoom, cb, plainDepth;
+    if (mc.msaa) {  // (written by a compute pass, with mips as ACE's)
+        td.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        td.MipLevels = 2;
+    }
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                       IID_PPV_ARGS(&depthRoom));
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    td.MipLevels = 1;
+    MsaaDepth msaaDepth;
+    if (mc.msaa && !msaaDepth.make(r, depthRoot.Get(), quadVs, depthRoom.Get())) {
+        check(false, "screen masks msaa: the test's pipelines and depth");
+        mv::set_screen_masks(false);
+        return out;
+    }
     D3D12_RESOURCE_DESC maskDesc = td;
     maskDesc.Format = DXGI_FORMAT_R32G32_FLOAT;
     if (mc.halfRes) {  // (half the atlas each way: not a room)
@@ -319,6 +467,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                                            cpuAt(kDepthSlot));
         r.device->CreateShaderResourceView(depthRoom.Get(), &sv, cpuAt(kHizIndex));
         r.device->CreateShaderResourceView(plainDepth.Get(), &sv, cpuAt(kDepthSlot + 1));  // (normals: not a room)
+        if (mc.msaa) msaaDepth.views(r, h, inc, depthRoom.Get());
         sv.Format = DXGI_FORMAT_R32G32_FLOAT;
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex));
         r.device->CreateShaderResourceView(maskRoom.Get(), &sv, cpuAt(kMaskIndex + 1));  // (another pass's index)
@@ -350,6 +499,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                                     IID_PPV_ARGS(&lists[i]));
         lists[i]->Close();
     }
+    if (mc.msaa) mv::set_msaa_depth_room_for_tests(msaaDepth.depth.Get());
     int frameNo = 0;
     bool producerOn = true;  // (producerStops: off, the mask neither drawn nor cleared)
     auto record = [&]() {
@@ -361,6 +511,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             WaitForSingleObject(ev, INFINITE);
             CloseHandle(ev);
         }
+        if (mc.msaa)
+            msaaDepth.record(heapNow, inc, depthRoom.Get());  // (closed here, submitted with the frame's below)
         ID3D12GraphicsCommandList* l = lists[k].Get();
         alloc[k]->Reset();
         l->Reset(alloc[k].Get(), nullptr);
@@ -373,7 +525,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         };
         const float clear[4] = {-1, -1, -1, -1};
         for (const auto& h : rt)
-            if (producerOn || h.ptr != rt[1].ptr) l->ClearRenderTargetView(h, clear, 0, nullptr);
+            if ((producerOn || h.ptr != rt[1].ptr) && !(mc.msaa && h.ptr == rt[0].ptr))
+                l->ClearRenderTargetView(h, clear, 0, nullptr);
         if (mc.halfRes) l->ClearRenderTargetView(hizRtv, clear, 0, nullptr);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         auto eyes = [&](auto draw) {
@@ -385,16 +538,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 draw(e);
             }
         };
-        l->SetPipelineState(depthPso.Get());
-        l->SetGraphicsRootSignature(depthRoot.Get());
-        const float eyeW[4] = {float(kEye), 0, 0, 0};
-        l->SetGraphicsRoot32BitConstants(0, 4, eyeW, 0);
-        l->OMSetRenderTargets(1, &rt[0], FALSE, nullptr);
-        eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });  // (12 vertices: a scene draw)
+        if (!mc.msaa) {
+            l->SetPipelineState(depthPso.Get());
+            l->SetGraphicsRootSignature(depthRoot.Get());
+            const float eyeW[4] = {float(kEye), 0, 0, 0};
+            l->SetGraphicsRoot32BitConstants(0, 4, eyeW, 0);
+            l->OMSetRenderTargets(1, &rt[0], FALSE, nullptr);
+            eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });  // (12 vertices: a scene draw)
+        }
         D3D12_RESOURCE_BARRIER b{};
         b.Transition = {depthRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
-        l->ResourceBarrier(1, &b);
+        if (!mc.msaa) l->ResourceBarrier(1, &b);
         if (mc.dump) {  // (as ACE's normals: made in this list, then made shader-readable for the producer)
             D3D12_RESOURCE_BARRIER nb[2] = {};
             nb[0].Transition = {plainDepth.Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -489,8 +644,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         for (auto& x : back) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         l->ResourceBarrier(2, back);
         l->Close();
-        ID3D12CommandList* ls[] = {l};
-        r.queue->ExecuteCommandLists(1, ls);
+        ID3D12CommandList* ls[2] = {l, nullptr};
+        if (mc.msaa) ls[0] = msaaDepth.list.Get(), ls[1] = l;
+        r.queue->ExecuteCommandLists(mc.msaa ? 2 : 1, ls);
         r.queue->Signal(r.fence.Get(), ++r.value);
         done[k] = r.value;
         if (!mc.inFlight) r.wait();
@@ -743,7 +899,10 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     char when[64];
     std::snprintf(when, sizeof(when), "screen masks %s%s%s%s%s%s%s%s", mc.on ? "on" : "off", mc.stereo ? " stereo" : "",
                   mc.churn ? " churn" : "", mc.halfRes ? " half" : "", mc.hizFirst ? " hiz first" : "",
-                  mc.decoy ? " decoy" : "", mc.normals ? " normals" : "",
+                  mc.decoy ? " decoy" : "",
+                  mc.normals ? " normals"
+                  : mc.msaa  ? (mc.fillOwnList ? " msaa" : " msaa as before")
+                             : "",
                   mc.producerStops ? (mc.masksBlock ? " split stop old" : " split stop") : "");
     out.errors = errors(when);
     std::memcpy(out.quadWrong, quads, sizeof(quads));
@@ -759,6 +918,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     mv::set_tail_wanted(0);
     if (mc.split) mv::set_focus_cull(0, 0);
     mv::set_mask_writers(false);
+    mv::set_msaa_depth_fill_own_list(false);
+    mv::set_msaa_depth_room_for_tests(nullptr);
     mv::set_focus_group(true);
     if (mc.focusTextures) {
         mv::set_focus_textures(false);

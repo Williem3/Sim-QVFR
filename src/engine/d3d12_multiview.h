@@ -895,6 +895,8 @@ void set_msaa_vectors_log(bool on);
 // [experiment] ace_msaa_depth_fill_own_list (live, 0 by default): under the game's MSAA the mask producers' depth room's
 // slice 1 filled in the list that writes that room (where its state is exact), not at the producer's draw.
 void set_msaa_depth_fill_own_list(bool on);
+// (the tests) the multisampled scene depth, as a stereo pass into a multisampled scene colour names it (null: none).
+void set_msaa_depth_room_for_tests(ID3D12Resource* depth);
 // [experiment] framegen_msaa_vectors (live, 0 by default): frame generation's eye vectors under the game's MSAA from its
 // resolve's own camera rows, proven each frame on the GPU (engine/multiview/msaa_vectors.h); the cockpit (nearer than
 // cockpitCm) by the head alone; limitPpm the proof's limit (millionths of the identity's terms); a camera cut (moved

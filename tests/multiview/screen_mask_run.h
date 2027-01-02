@@ -49,6 +49,10 @@ struct MaskCase {
     // after-frame read only (the control)
     bool dump = false, dumpAfterFrame = false;
     bool dumpEyeOnlyOff = false;  // (the refused rung's control: no read after a refused producer's eye draw)
+    // ACE's under MSAA: the scene drawn into a multisampled depth, and the producer's depth made from it by a compute
+    // pass, on a list closed before the producer's is recorded and submitted only with it (ACE records on several
+    // threads), so no state is carried exactly into the producer's list. `fillOwnList` ace_msaa_depth_fill_own_list.
+    bool msaa = false, fillOwnList = true;
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
